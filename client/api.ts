@@ -234,6 +234,7 @@ export function updateBlockApi(
     durationText: string;
     costEstimate: string;
     notes: string;
+    action: 'update_block' | 'move_block';
   }>
 ): Promise<TripBlock> {
   return apiJson<TripBlock>(

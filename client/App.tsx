@@ -31,8 +31,10 @@ import type {
 import {
   COMMON_TIMEZONES,
   addDaysIso,
+  formatMinutes,
   getTimezoneOffsetMinutes,
   getTimezoneShortName,
+  utcMsToZonedParts,
   zonedLocalToUtcMs,
 } from '../shared/timezone';
 import {
@@ -103,6 +105,15 @@ export default function App() {
     }
     return 60;
   });
+  const [scheduleZoomPct, setScheduleZoomPct] = useState<number>(() => {
+    try {
+      const saved = Number(localStorage.getItem('tripcanvas_schedule_zoom_pct'));
+      if (Number.isFinite(saved) && saved >= 45 && saved <= 200) return saved;
+    } catch {
+      // ignore
+    }
+    return 90;
+  });
   const [isDraggingSplit, setIsDraggingSplit] = useState(false);
   const splitContainerRef = useRef<HTMLDivElement | null>(null);
   const toastTimerRef = useRef<number | null>(null);
@@ -113,6 +124,16 @@ export default function App() {
     setLeftPct(clamped);
     try {
       localStorage.setItem('tripcanvas_split_left_pct', String(Math.round(clamped)));
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const setAndPersistZoomPct = useCallback((next: number) => {
+    const snapped = Math.max(45, Math.min(200, Math.round(next / 5) * 5));
+    setScheduleZoomPct(snapped);
+    try {
+      localStorage.setItem('tripcanvas_schedule_zoom_pct', String(snapped));
     } catch {
       // ignore
     }
@@ -354,24 +375,23 @@ export default function App() {
     toggleNodeInOrder(`hotel:${hotel.id}`, additive);
   };
 
-  const handleMoveBlock = (blockId: string, targetDateStr: string, targetHour: number) => {
+  const handleMoveBlock = (blockId: string, newStartUtc: number, newEndUtc: number) => {
     const blk = blocks.find((b) => b.id === blockId);
     if (!blk) return;
     void runAction(async () => {
-      const durMs = blk.endUtc - blk.startUtc;
-      const newStartUtc = zonedLocalToUtcMs(
-        targetDateStr,
-        targetHour * 60,
-        session.displayTimezone
-      );
       await updateBlockApi(sessionId, blockId, {
         startUtc: newStartUtc,
-        endUtc: newStartUtc + durMs,
+        endUtc: newEndUtc,
+        action: 'move_block',
       });
       setEditorTarget({ type: 'block', id: blockId });
-      showToast(
-        `Moved "${blk.topic}" to ${targetDateStr} ${String(targetHour).padStart(2, '0')}:00`
-      );
+      const s = utcMsToZonedParts(newStartUtc, session.displayTimezone);
+      const e = utcMsToZonedParts(newEndUtc, session.displayTimezone);
+      const rangeLabel =
+        s.dateStr === e.dateStr
+          ? `${s.dateStr} ${formatMinutes(s.minutes)}–${formatMinutes(e.minutes)}`
+          : `${s.dateStr} ${formatMinutes(s.minutes)} → ${e.dateStr} ${formatMinutes(e.minutes)}`;
+      showToast(`Moved "${blk.topic}" to ${rangeLabel}`);
     });
   };
 
@@ -704,10 +724,64 @@ export default function App() {
                 )}
               </span>
             </div>
-            <div className="text-xs text-slate-500 shrink-0">
-              {(previewVersion ? previewVersion.snapshot.blocks : blocks).length} blocks ·{' '}
-              {(previewVersion ? previewVersion.snapshot.project.dates : activeProject.dates).length}{' '}
-              days
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <div
+                data-testid="schedule-zoom-controls"
+                className="flex items-center gap-1 bg-slate-50 border border-slate-200 rounded-lg px-2 py-0.5"
+                title="Vertical schedule zoom (or Ctrl/Cmd + Scroll)"
+              >
+                <span className="text-[11px] text-slate-500 font-medium">Zoom</span>
+                <button
+                  type="button"
+                  data-testid="zoom-out-btn"
+                  aria-label="Zoom out schedule vertically"
+                  onClick={() => setAndPersistZoomPct(scheduleZoomPct - 15)}
+                  className="w-5 h-5 rounded bg-white border border-slate-200 hover:border-blue-500 text-xs font-bold text-slate-700 flex items-center justify-center cursor-pointer"
+                >
+                  −
+                </button>
+                <input
+                  type="range"
+                  data-testid="zoom-slider"
+                  aria-label="Vertical schedule zoom percentage"
+                  min={45}
+                  max={200}
+                  step={5}
+                  value={scheduleZoomPct}
+                  onChange={(e) => setAndPersistZoomPct(Number(e.target.value))}
+                  className="w-16 sm:w-20 accent-blue-600 cursor-pointer"
+                />
+                <button
+                  type="button"
+                  data-testid="zoom-in-btn"
+                  aria-label="Zoom in schedule vertically"
+                  onClick={() => setAndPersistZoomPct(scheduleZoomPct + 15)}
+                  className="w-5 h-5 rounded bg-white border border-slate-200 hover:border-blue-500 text-xs font-bold text-slate-700 flex items-center justify-center cursor-pointer"
+                >
+                  +
+                </button>
+                <span
+                  data-testid="zoom-pct-label"
+                  className="text-[11px] font-mono font-semibold text-slate-700 w-9 text-right tabular-nums"
+                >
+                  {scheduleZoomPct}%
+                </span>
+                {scheduleZoomPct !== 90 && (
+                  <button
+                    type="button"
+                    data-testid="zoom-reset-btn"
+                    onClick={() => setAndPersistZoomPct(90)}
+                    className="px-1.5 py-0.5 rounded text-[10px] font-medium bg-white border border-slate-200 text-slate-600 hover:border-blue-500 cursor-pointer"
+                  >
+                    Reset
+                  </button>
+                )}
+              </div>
+              <div className="text-xs text-slate-500">
+                {(previewVersion ? previewVersion.snapshot.blocks : blocks).length} blocks ·{' '}
+                {(previewVersion ? previewVersion.snapshot.project.dates : activeProject.dates).length}{' '}
+                days
+              </div>
             </div>
           </div>
 
@@ -819,6 +893,8 @@ export default function App() {
             selectedNodes={previewVersion ? [] : session.selectedNodes}
             editorTarget={previewVersion ? null : editorTarget}
             multiSelectMode={multiSelectMode}
+            zoomPct={scheduleZoomPct}
+            onChangeZoomPct={setAndPersistZoomPct}
             readOnly={Boolean(previewVersion)}
             previewDiff={previewVersion && showPreviewDiff ? previewVersion.diff : null}
             onSelectBlock={handleSelectBlock}

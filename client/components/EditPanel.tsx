@@ -13,9 +13,11 @@ import {
   addDaysIso,
   buildGoogleMapsDirectionsUrl,
   buildGoogleMapsPlaceUrl,
+  diffDaysIso,
   formatMinutes,
   formatNiceDate,
   getTimezoneShortName,
+  ISO_DATE_RE,
   parseTimeToMinutes,
   resolveTransitionEndpoints,
   utcMsToZonedParts,
@@ -133,8 +135,9 @@ export const EditPanel: React.FC<EditPanelProps> = ({
 
   // Block form state
   const [kind, setKind] = useState<'activity' | 'transition'>('activity');
-  const [dateStr, setDateStr] = useState(project.dates[0] ?? '2026-05-14');
+  const [startDate, setStartDate] = useState(project.dates[0] ?? '2026-05-14');
   const [startTime, setStartTime] = useState('09:00');
+  const [endDate, setEndDate] = useState(project.dates[0] ?? '2026-05-14');
   const [endTime, setEndTime] = useState('10:30');
   const [topic, setTopic] = useState('');
   const [location, setLocation] = useState('');
@@ -202,12 +205,15 @@ export const EditPanel: React.FC<EditPanelProps> = ({
     }
 
     if (target.type === 'new-block') {
+      const defaultDur = target.kind === 'transition' ? 45 : 90;
+      const endTotalMin = target.startMin + defaultDur;
+      const endDayOffset = Math.floor(endTotalMin / 1440);
+      const endMinInDay = endTotalMin - endDayOffset * 1440;
       setKind(target.kind);
-      setDateStr(target.dateStr);
+      setStartDate(target.dateStr);
       setStartTime(formatMinutes(target.startMin));
-      setEndTime(
-        formatMinutes(Math.min(1430, target.startMin + (target.kind === 'transition' ? 45 : 90)))
-      );
+      setEndDate(endDayOffset > 0 ? addDaysIso(target.dateStr, endDayOffset) : target.dateStr);
+      setEndTime(formatMinutes(endMinInDay));
       setTopic('');
       setLocation('');
       setAddress('');
@@ -225,8 +231,9 @@ export const EditPanel: React.FC<EditPanelProps> = ({
       const s = utcMsToZonedParts(activeBlock.startUtc, displayTimezone);
       const e = utcMsToZonedParts(activeBlock.endUtc, displayTimezone);
       setKind(activeBlock.kind);
-      setDateStr(s.dateStr);
+      setStartDate(s.dateStr);
       setStartTime(formatMinutes(s.minutes));
+      setEndDate(e.dateStr);
       setEndTime(formatMinutes(e.minutes));
       setTopic(activeBlock.topic);
       setLocation(activeBlock.location);
@@ -286,15 +293,17 @@ export const EditPanel: React.FC<EditPanelProps> = ({
     }
   };
 
-  const computeUtcRange = (dStr: string, sStr: string, eStr: string) => {
-    if (!dStr || !sStr || !eStr) {
-      throw new Error('Date, start time, and end time are required.');
+  const computeUtcRange = (sDate: string, sStr: string, eDate: string, eStr: string) => {
+    if (!sDate || !sStr || !eDate || !eStr) {
+      throw new Error('Start date, start time, end date, and end time are required.');
     }
     const sMin = parseTimeToMinutes(sStr);
     const eMin = parseTimeToMinutes(eStr);
-    const startUtc = zonedLocalToUtcMs(dStr, sMin, displayTimezone);
-    const endDate = eMin <= sMin ? addDaysIso(dStr, 1) : dStr;
-    const endUtc = zonedLocalToUtcMs(endDate, eMin, displayTimezone);
+    const startUtc = zonedLocalToUtcMs(sDate, sMin, displayTimezone);
+    const endUtc = zonedLocalToUtcMs(eDate, eMin, displayTimezone);
+    if (endUtc <= startUtc) {
+      throw new Error('End date & time must be after Start date & time.');
+    }
     return { startUtc, endUtc };
   };
 
@@ -605,7 +614,7 @@ export const EditPanel: React.FC<EditPanelProps> = ({
     setFormError(null);
     let range: { startUtc: number; endUtc: number };
     try {
-      range = computeUtcRange(dateStr, startTime, endTime);
+      range = computeUtcRange(startDate, startTime, endDate, endTime);
     } catch (err) {
       setFormError((err as Error).message);
       return;
@@ -680,7 +689,7 @@ export const EditPanel: React.FC<EditPanelProps> = ({
             </button>
           )}
           <span className="text-xs text-slate-500">
-            {formatNiceDate(dateStr)} ({dispShort})
+            {formatNiceDate(startDate)} ({dispShort})
           </span>
         </div>
       </div>
@@ -761,37 +770,99 @@ export const EditPanel: React.FC<EditPanelProps> = ({
           </div>
         )}
 
-        {/* Date + Start/End Time */}
-        <div className="grid grid-cols-3 gap-2">
-          <div>
-            <label className="block text-slate-500 mb-1">Date ({dispShort})</label>
-            <input
-              type="date"
-              required
-              value={dateStr}
-              onChange={(e) => setDateStr(e.target.value)}
-              className="w-full px-1.5 py-1.5 rounded-lg border border-slate-300 text-xs"
-            />
+        {/* Start Date & Time + End Date & Time (explicit cross-day support) */}
+        <div className="space-y-2">
+          <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-2 space-y-1.5">
+            <div className="flex items-center justify-between">
+              <span className="font-semibold text-slate-700 text-xs">Start ({dispShort})</span>
+            </div>
+            <div className="grid grid-cols-2 gap-2">
+              <div>
+                <label className="block text-slate-500 mb-1">Start Date</label>
+                <input
+                  type="date"
+                  required
+                  data-testid="edit-start-date"
+                  value={startDate}
+                  onChange={(e) => {
+                    const nextStart = e.target.value;
+                    if (
+                      ISO_DATE_RE.test(nextStart) &&
+                      ISO_DATE_RE.test(startDate) &&
+                      ISO_DATE_RE.test(endDate)
+                    ) {
+                      try {
+                        const spanDays = Math.max(0, diffDaysIso(startDate, endDate));
+                        setEndDate(addDaysIso(nextStart, spanDays));
+                      } catch {
+                        // ignore intermediate/out-of-range calendar dates while typing
+                      }
+                    }
+                    setStartDate(nextStart);
+                  }}
+                  className="w-full px-1.5 py-1.5 rounded-lg border border-slate-300 bg-white text-xs"
+                />
+              </div>
+              <div>
+                <label className="block text-slate-500 mb-1">Start Time</label>
+                <input
+                  type="time"
+                  required
+                  data-testid="edit-start-time"
+                  value={startTime}
+                  onChange={(e) => setStartTime(e.target.value)}
+                  className="w-full px-1.5 py-1.5 rounded-lg border border-slate-300 bg-white text-xs"
+                />
+              </div>
+            </div>
           </div>
-          <div>
-            <label className="block text-slate-500 mb-1">Start</label>
-            <input
-              type="time"
-              required
-              value={startTime}
-              onChange={(e) => setStartTime(e.target.value)}
-              className="w-full px-1.5 py-1.5 rounded-lg border border-slate-300 text-xs"
-            />
-          </div>
-          <div>
-            <label className="block text-slate-500 mb-1">End</label>
-            <input
-              type="time"
-              required
-              value={endTime}
-              onChange={(e) => setEndTime(e.target.value)}
-              className="w-full px-1.5 py-1.5 rounded-lg border border-slate-300 text-xs"
-            />
+
+          <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-2 space-y-1.5">
+            <div className="flex items-center justify-between gap-1">
+              <span className="font-semibold text-slate-700 text-xs">End ({dispShort})</span>
+              {(() => {
+                if (!ISO_DATE_RE.test(startDate) || !ISO_DATE_RE.test(endDate)) return null;
+                try {
+                  const spanDays = diffDaysIso(startDate, endDate);
+                  const spansMidnight =
+                    spanDays > 1 || (spanDays === 1 && endTime !== '00:00');
+                  return spansMidnight ? (
+                    <span
+                      data-testid="cross-day-badge"
+                      className="px-1.5 py-0.5 rounded bg-blue-100 text-blue-700 font-semibold text-[11px]"
+                    >
+                      Spans across midnight
+                    </span>
+                  ) : null;
+                } catch {
+                  return null;
+                }
+              })()}
+            </div>
+            <div className="grid grid-cols-2 gap-2">
+              <div>
+                <label className="block text-slate-500 mb-1">End Date</label>
+                <input
+                  type="date"
+                  required
+                  data-testid="edit-end-date"
+                  value={endDate}
+                  onChange={(e) => setEndDate(e.target.value)}
+                  className="w-full px-1.5 py-1.5 rounded-lg border border-slate-300 bg-white text-xs"
+                />
+              </div>
+              <div>
+                <label className="block text-slate-500 mb-1">End Time</label>
+                <input
+                  type="time"
+                  required
+                  data-testid="edit-end-time"
+                  value={endTime}
+                  onChange={(e) => setEndTime(e.target.value)}
+                  className="w-full px-1.5 py-1.5 rounded-lg border border-slate-300 bg-white text-xs"
+                />
+              </div>
+            </div>
           </div>
         </div>
 
