@@ -10,9 +10,14 @@ import type {
   HotelSlot,
   HotelTzPolicy,
   Project,
+  ProjectVersionDetail,
+  ProjectVersionSnapshot,
+  ProjectVersionSummary,
   SessionState,
   TravelMode,
   TripBlock,
+  VersionActor,
+  VersionDiff,
 } from '../shared/types.js';
 import {
   ISO_DATE_RE,
@@ -23,6 +28,7 @@ import {
   parseTimeToMinutes,
   zonedLocalToUtcMs,
 } from '../shared/timezone.js';
+import { computeVersionDiff, summarizeVersionDiff } from '../shared/versioning.js';
 
 const DATA_DIR = process.env.DATA_DIR || path.join(process.cwd(), 'data');
 fs.mkdirSync(DATA_DIR, { recursive: true });
@@ -96,9 +102,25 @@ db.exec(`
     UNIQUE(project_id, slot, local_date)
   );
 
+  CREATE TABLE IF NOT EXISTS project_versions (
+    id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    version_num INTEGER NOT NULL,
+    actor TEXT NOT NULL DEFAULT 'user',
+    action TEXT NOT NULL,
+    summary TEXT NOT NULL DEFAULT '',
+    checkpoint_name TEXT,
+    snapshot_json TEXT NOT NULL,
+    diff_json TEXT NOT NULL,
+    touched_blocks_json TEXT NOT NULL DEFAULT '[]',
+    created_at TEXT NOT NULL,
+    UNIQUE(project_id, version_num)
+  );
+
   CREATE INDEX IF NOT EXISTS idx_projects_session ON projects(session_id);
   CREATE INDEX IF NOT EXISTS idx_blocks_project_start ON blocks(project_id, start_utc);
   CREATE INDEX IF NOT EXISTS idx_hotels_project ON day_hotels(project_id);
+  CREATE INDEX IF NOT EXISTS idx_versions_project_num ON project_versions(project_id, version_num DESC);
 `);
 
 function nowIso(): string {
@@ -378,6 +400,8 @@ export function createProject(
     numDays?: number;
     dates?: string[];
     switchTo?: boolean;
+    actor?: VersionActor;
+    skipInitialVersion?: boolean;
   }
 ): Project {
   const sessionId = sanitizeSessionId(rawSessionId);
@@ -432,6 +456,14 @@ export function createProject(
        SET active_project_id = ?, display_timezone = ?, selected_nodes_json = '[]', active_block_id = NULL, updated_at = ?
        WHERE session_id = ?`
     ).run(id, homeTimezone, now, sessionId);
+  }
+
+  if (!input.skipInitialVersion) {
+    recordProjectVersion(id, {
+      actor: input.actor ?? 'user',
+      action: input.actor === 'agent' ? 'mcp:create_project' : 'create_project',
+      summary: `Created project "${input.name?.trim() || 'Untitled Trip'}"`,
+    });
   }
 
   return getProject(id)!;
@@ -824,6 +856,9 @@ export function replaceProjectPlan(
     throw new Error('plan.blocks must be an array.');
   }
 
+  // Capture baseline before bulk plan replacement if project has no versions yet
+  ensureBaselineVersion(projectId);
+
   db.exec('BEGIN');
   try {
     updateProject(projectId, {
@@ -874,11 +909,443 @@ export function replaceProjectPlan(
     }
   }
 
+  recordProjectVersion(projectId, {
+    actor: 'agent',
+    action: 'mcp:build_full_plan',
+    summary: `Built full plan "${updatedProj.name}" (${listBlocks(projectId).length} blocks, ${listHotels(projectId).length} hotels)`,
+  });
+
   return {
     project: updatedProj,
     blocks: listBlocks(projectId),
     hotels: listHotels(projectId),
   };
+}
+
+// --- Versioning & Edit History ---
+
+function buildProjectVersionSnapshot(projectId: string): ProjectVersionSnapshot {
+  const proj = getProject(projectId);
+  if (!proj) throw new Error(`Project "${projectId}" not found.`);
+  return {
+    project: {
+      name: proj.name,
+      description: proj.description,
+      homeTimezone: proj.homeTimezone,
+      dates: proj.dates,
+    },
+    blocks: listBlocks(projectId),
+    hotels: listHotels(projectId),
+  };
+}
+
+function mapVersionSummary(row: Record<string, unknown>): ProjectVersionSummary {
+  let diff: VersionDiff = {
+    addedCount: 0,
+    modifiedCount: 0,
+    removedCount: 0,
+    projectChanges: [],
+    blocks: [],
+    hotels: [],
+  };
+  let touchedBlockIds: string[] = [];
+  try {
+    diff = JSON.parse(String(row.diff_json ?? '{}')) as VersionDiff;
+  } catch {
+    // fallback
+  }
+  try {
+    const parsed = JSON.parse(String(row.touched_blocks_json ?? '[]'));
+    if (Array.isArray(parsed)) touchedBlockIds = parsed.map(String);
+  } catch {
+    // fallback
+  }
+
+  return {
+    id: String(row.id),
+    projectId: String(row.project_id),
+    versionNum: Number(row.version_num),
+    actor: row.actor === 'agent' ? 'agent' : 'user',
+    action: String(row.action),
+    summary: String(row.summary ?? ''),
+    checkpointName: row.checkpoint_name ? String(row.checkpoint_name) : null,
+    addedCount: Number(diff.addedCount ?? 0),
+    modifiedCount: Number(diff.modifiedCount ?? 0),
+    removedCount: Number(diff.removedCount ?? 0),
+    touchedBlockIds,
+    createdAt: String(row.created_at),
+  };
+}
+
+function mapVersionDetail(row: Record<string, unknown>): ProjectVersionDetail {
+  const base = mapVersionSummary(row);
+  const snapshot = JSON.parse(String(row.snapshot_json)) as ProjectVersionSnapshot;
+  const diff = JSON.parse(String(row.diff_json)) as VersionDiff;
+  return {
+    ...base,
+    snapshot,
+    diff,
+  };
+}
+
+function getLatestVersionRow(projectId: string): Record<string, unknown> | undefined {
+  return db
+    .prepare(
+      'SELECT * FROM project_versions WHERE project_id = ? ORDER BY version_num DESC LIMIT 1'
+    )
+    .get(projectId) as Record<string, unknown> | undefined;
+}
+
+export function ensureBaselineVersion(projectId: string): ProjectVersionSummary | null {
+  const proj = getProject(projectId);
+  if (!proj) return null;
+  const latest = getLatestVersionRow(projectId);
+  if (latest) return mapVersionSummary(latest);
+
+  const snapshot = buildProjectVersionSnapshot(projectId);
+  const diff = computeVersionDiff(null, snapshot);
+  const id = genId('ver');
+  const now = nowIso();
+  const touched = diff.blocks.map((b) => b.id);
+  const inferredActor: VersionActor = snapshot.blocks.some((b) => b.updatedBy === 'agent')
+    ? 'agent'
+    : 'user';
+
+  db.prepare(
+    `INSERT INTO project_versions (
+       id, project_id, version_num, actor, action, summary, checkpoint_name,
+       snapshot_json, diff_json, touched_blocks_json, created_at
+     ) VALUES (?, ?, 1, ?, 'initial_snapshot', ?, NULL, ?, ?, ?, ?)`
+  ).run(
+    id,
+    projectId,
+    inferredActor,
+    snapshot.blocks.length > 0
+      ? `Initial snapshot (${snapshot.blocks.length} blocks, ${snapshot.hotels.length} hotels)`
+      : `Created project "${proj.name}"`,
+    JSON.stringify(snapshot),
+    JSON.stringify(diff),
+    JSON.stringify(touched),
+    now
+  );
+
+  return mapVersionSummary(getLatestVersionRow(projectId)!);
+}
+
+export function recordProjectVersion(
+  projectId: string,
+  opts: {
+    actor: VersionActor;
+    action: string;
+    summary?: string;
+    checkpointName?: string | null;
+  }
+): ProjectVersionSummary {
+  const prevRow = getLatestVersionRow(projectId);
+  const prevSnap = prevRow
+    ? (JSON.parse(String(prevRow.snapshot_json)) as ProjectVersionSnapshot)
+    : null;
+  const nextNum = prevRow ? Number(prevRow.version_num) + 1 : 1;
+
+  const snapshot = buildProjectVersionSnapshot(projectId);
+  const diff = computeVersionDiff(prevSnap, snapshot);
+  const summary = opts.summary?.trim() || summarizeVersionDiff(opts.action, diff);
+  const touchedBlockIds = diff.blocks.map((b) => b.id);
+  const id = genId('ver');
+  const now = nowIso();
+
+  db.prepare(
+    `INSERT INTO project_versions (
+       id, project_id, version_num, actor, action, summary, checkpoint_name,
+       snapshot_json, diff_json, touched_blocks_json, created_at
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  ).run(
+    id,
+    projectId,
+    nextNum,
+    opts.actor,
+    opts.action,
+    summary,
+    opts.checkpointName ?? null,
+    JSON.stringify(snapshot),
+    JSON.stringify(diff),
+    JSON.stringify(touchedBlockIds),
+    now
+  );
+
+  return mapVersionSummary(
+    db.prepare('SELECT * FROM project_versions WHERE id = ?').get(id) as Record<string, unknown>
+  );
+}
+
+export function listProjectVersions(
+  projectId: string,
+  filters?: {
+    actor?: VersionActor;
+    blockId?: string;
+    checkpointsOnly?: boolean;
+    limit?: number;
+  }
+): ProjectVersionSummary[] {
+  ensureBaselineVersion(projectId);
+  const rows = db
+    .prepare('SELECT * FROM project_versions WHERE project_id = ? ORDER BY version_num DESC')
+    .all(projectId) as Record<string, unknown>[];
+
+  let list = rows.map(mapVersionSummary);
+  if (filters?.actor) {
+    list = list.filter((v) => v.actor === filters.actor);
+  }
+  if (filters?.checkpointsOnly) {
+    list = list.filter((v) => Boolean(v.checkpointName));
+  }
+  if (filters?.blockId) {
+    list = list.filter((v) => v.touchedBlockIds.includes(filters.blockId!));
+  }
+  if (filters?.limit && filters.limit > 0) {
+    list = list.slice(0, filters.limit);
+  }
+  return list;
+}
+
+export function getProjectVersion(
+  projectId: string,
+  versionId: string
+): ProjectVersionDetail | null {
+  ensureBaselineVersion(projectId);
+  const row = db
+    .prepare('SELECT * FROM project_versions WHERE id = ? AND project_id = ?')
+    .get(versionId, projectId) as Record<string, unknown> | undefined;
+  return row ? mapVersionDetail(row) : null;
+}
+
+export function saveProjectCheckpoint(
+  projectId: string,
+  input: {
+    checkpointName: string | null;
+    versionId?: string;
+    actor?: VersionActor;
+  }
+): ProjectVersionSummary {
+  ensureBaselineVersion(projectId);
+  const cleanedName = input.checkpointName?.trim() ? input.checkpointName.trim().slice(0, 80) : null;
+
+  const targetRow = input.versionId
+    ? (db
+        .prepare('SELECT * FROM project_versions WHERE id = ? AND project_id = ?')
+        .get(input.versionId, projectId) as Record<string, unknown> | undefined)
+    : getLatestVersionRow(projectId);
+
+  if (!targetRow) {
+    throw new Error('Target version not found.');
+  }
+
+  db.prepare('UPDATE project_versions SET checkpoint_name = ? WHERE id = ?').run(
+    cleanedName,
+    String(targetRow.id)
+  );
+
+  return mapVersionSummary(
+    db.prepare('SELECT * FROM project_versions WHERE id = ?').get(String(targetRow.id)) as Record<
+      string,
+      unknown
+    >
+  );
+}
+
+export function restoreProjectVersion(
+  projectId: string,
+  versionId: string,
+  actor: VersionActor = 'user'
+): { restoredVersion: ProjectVersionSummary; newVersion: ProjectVersionSummary } {
+  const target = getProjectVersion(projectId, versionId);
+  if (!target) {
+    throw new Error(`Version "${versionId}" not found for project "${projectId}".`);
+  }
+
+  const snap = target.snapshot;
+  const now = nowIso();
+
+  db.exec('BEGIN');
+  try {
+    db.prepare(
+      `UPDATE projects
+       SET name = ?, description = ?, home_timezone = ?, dates_json = ?, updated_at = ?
+       WHERE id = ?`
+    ).run(
+      snap.project.name,
+      snap.project.description,
+      snap.project.homeTimezone,
+      JSON.stringify(snap.project.dates),
+      now,
+      projectId
+    );
+
+    db.prepare('DELETE FROM blocks WHERE project_id = ?').run(projectId);
+    db.prepare('DELETE FROM day_hotels WHERE project_id = ?').run(projectId);
+
+    const insertBlock = db.prepare(
+      `INSERT INTO blocks (
+         id, project_id, kind, start_utc, end_utc, topic,
+         location, address, lat, lng, category,
+         travel_mode, duration_text, cost_estimate,
+         notes, updated_by, created_at, updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    );
+    for (const b of snap.blocks) {
+      insertBlock.run(
+        b.id,
+        projectId,
+        b.kind,
+        b.startUtc,
+        b.endUtc,
+        b.topic,
+        b.location,
+        b.address,
+        b.lat,
+        b.lng,
+        b.category,
+        b.travelMode,
+        b.durationText,
+        b.costEstimate,
+        b.notes,
+        b.updatedBy,
+        b.createdAt,
+        b.updatedAt
+      );
+    }
+
+    const insertHotel = db.prepare(
+      `INSERT INTO day_hotels (
+         id, project_id, slot, local_date, local_timezone, local_time, instant_utc,
+         name, location, address, lat, lng, notes, updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    );
+    for (const h of snap.hotels) {
+      insertHotel.run(
+        h.id,
+        projectId,
+        h.slot,
+        h.localDate,
+        h.localTimezone,
+        h.localTime,
+        h.instantUtc,
+        h.name,
+        h.location,
+        h.address,
+        h.lat,
+        h.lng,
+        h.notes,
+        h.updatedAt
+      );
+    }
+
+    db.exec('COMMIT');
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
+
+  const proj = getProject(projectId)!;
+  const sess = ensureSession(proj.sessionId);
+  if (sess.activeProjectId === projectId) {
+    updateSessionState(proj.sessionId, {
+      selectedNodes: [],
+      activeBlockId: null,
+    });
+  }
+
+  // Non-destructive restore: appends a brand-new version so full history is preserved!
+  const newVersion = recordProjectVersion(projectId, {
+    actor,
+    action: actor === 'agent' ? 'mcp:restore_version' : 'restore_version',
+    summary: `Restored from v${target.versionNum}${target.checkpointName ? ` (${target.checkpointName})` : ''}`,
+  });
+
+  return { restoredVersion: target, newVersion };
+}
+
+export function branchProjectFromVersion(
+  rawSessionId: string,
+  sourceProjectId: string,
+  versionId: string,
+  newName?: string
+): Project {
+  const sessionId = sanitizeSessionId(rawSessionId);
+  const srcProj = getProject(sourceProjectId);
+  if (!srcProj || srcProj.sessionId !== sessionId) {
+    throw new Error('Source project not found in session.');
+  }
+  const target = getProjectVersion(sourceProjectId, versionId);
+  if (!target) {
+    throw new Error('Source version not found.');
+  }
+
+  const snap = target.snapshot;
+  const branchName =
+    newName?.trim() || `${snap.project.name} (from v${target.versionNum})`;
+
+  const branched = createProject(sessionId, {
+    name: branchName,
+    description: snap.project.description,
+    homeTimezone: snap.project.homeTimezone,
+    dates: snap.project.dates,
+    switchTo: true,
+    skipInitialVersion: true,
+  });
+
+  const now = nowIso();
+  db.exec('BEGIN');
+  try {
+    for (const b of snap.blocks) {
+      createBlock({
+        projectId: branched.id,
+        kind: b.kind,
+        startUtc: b.startUtc,
+        endUtc: b.endUtc,
+        topic: b.topic,
+        location: b.location,
+        address: b.address,
+        lat: b.lat,
+        lng: b.lng,
+        category: b.category,
+        travelMode: b.travelMode,
+        durationText: b.durationText,
+        costEstimate: b.costEstimate,
+        notes: b.notes,
+        updatedBy: b.updatedBy,
+      });
+    }
+    for (const h of snap.hotels) {
+      upsertDayHotel({
+        projectId: branched.id,
+        slot: h.slot,
+        localDate: h.localDate,
+        localTimezone: h.localTimezone,
+        localTime: h.localTime,
+        name: h.name,
+        location: h.location,
+        address: h.address,
+        lat: h.lat,
+        lng: h.lng,
+        notes: h.notes,
+      });
+    }
+    db.prepare('UPDATE projects SET updated_at = ? WHERE id = ?').run(now, branched.id);
+    db.exec('COMMIT');
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
+
+  recordProjectVersion(branched.id, {
+    actor: 'user',
+    action: 'branch_version',
+    summary: `Branched from "${srcProj.name}" v${target.versionNum}`,
+    checkpointName: `Branched from v${target.versionNum}`,
+  });
+
+  return getProject(branched.id)!;
 }
 
 export function getSnapshot(rawSessionId: string, preferredTz?: string): AppSnapshot {
@@ -887,12 +1354,16 @@ export function getSnapshot(rawSessionId: string, preferredTz?: string): AppSnap
   const activeProject = getProject(session.activeProjectId) ?? projects[0];
   const blocks = listBlocks(activeProject.id);
   const hotels = listHotels(activeProject.id);
+  const latestVer = ensureBaselineVersion(activeProject.id);
   return {
     session,
     projects,
     activeProject,
     blocks,
     hotels,
+    currentVersionNum: latestVer?.versionNum ?? 1,
+    latestVersionActor: latestVer?.actor ?? null,
+    latestVersionAt: latestVer?.createdAt ?? null,
   };
 }
 

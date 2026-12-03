@@ -19,6 +19,7 @@ import type {
   Project,
   TravelMode,
   TripBlock,
+  VersionDiff,
 } from '../../shared/types';
 import {
   formatMinutes,
@@ -47,6 +48,8 @@ interface ScheduleGridProps {
   selectedNodes: string[];
   editorTarget: EditorTarget;
   multiSelectMode: boolean;
+  readOnly?: boolean;
+  previewDiff?: VersionDiff | null;
   onSelectBlock: (block: TripBlock, additive: boolean) => void;
   onSelectHotel: (hotel: DayHotel, additive: boolean) => void;
   onAddHotelClick: (slot: HotelSlot, localDate: string) => void;
@@ -90,6 +93,8 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
   selectedNodes,
   editorTarget,
   multiSelectMode,
+  readOnly = false,
+  previewDiff = null,
   onSelectBlock,
   onSelectHotel,
   onAddHotelClick,
@@ -103,9 +108,31 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
     return getTimezoneShortName(displayTimezone, refMs);
   }, [displayTimezone, blocks]);
 
+  const { blockDiffStatus, hotelDiffStatus, removedBlocks } = useMemo(() => {
+    const bMap = new Map<string, 'added' | 'modified'>();
+    const hMap = new Map<string, 'added' | 'modified'>();
+    const removed: TripBlock[] = [];
+    if (previewDiff) {
+      for (const bd of previewDiff.blocks) {
+        if (bd.status === 'removed' && bd.beforeBlock) {
+          removed.push(bd.beforeBlock);
+        } else if (bd.status === 'added' || bd.status === 'modified') {
+          bMap.set(bd.id, bd.status);
+        }
+      }
+      for (const hd of previewDiff.hotels) {
+        if (hd.status === 'added' || hd.status === 'modified') {
+          hMap.set(hd.id, hd.status);
+        }
+      }
+    }
+    return { blockDiffStatus: bMap, hotelDiffStatus: hMap, removedBlocks: removed };
+  }, [previewDiff]);
+
   const {
     dates,
     segmentsByDate,
+    removedSegmentsByDate,
     startHotelsByDate,
     endHotelsByDate,
     minHour,
@@ -113,7 +140,11 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
   } = useMemo(() => {
     const dateSet = new Set<string>(project.dates);
     const allSegs = blocks.flatMap((b) => projectBlockSegments(b, displayTimezone));
+    const remSegs = removedBlocks.flatMap((b) => projectBlockSegments(b, displayTimezone));
     for (const seg of allSegs) {
+      dateSet.add(seg.dateStr);
+    }
+    for (const seg of remSegs) {
       dateSet.add(seg.dateStr);
     }
 
@@ -124,6 +155,7 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
 
     const sortedDates = Array.from(dateSet).sort();
     const segMap = new Map<string, typeof allSegs>(sortedDates.map((d) => [d, []]));
+    const remMap = new Map<string, typeof remSegs>(sortedDates.map((d) => [d, []]));
     let lo = 7;
     let hi = 22;
 
@@ -132,7 +164,15 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
       lo = Math.min(lo, Math.floor(seg.startMin / 60));
       hi = Math.max(hi, Math.ceil(seg.endMin / 60));
     }
+    for (const seg of remSegs) {
+      remMap.get(seg.dateStr)?.push(seg);
+      lo = Math.min(lo, Math.floor(seg.startMin / 60));
+      hi = Math.max(hi, Math.ceil(seg.endMin / 60));
+    }
     for (const list of segMap.values()) {
+      list.sort((a, b) => a.startMin - b.startMin);
+    }
+    for (const list of remMap.values()) {
       list.sort((a, b) => a.startMin - b.startMin);
     }
 
@@ -153,12 +193,13 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
     return {
       dates: sortedDates,
       segmentsByDate: segMap,
+      removedSegmentsByDate: remMap,
       startHotelsByDate: startMap,
       endHotelsByDate: endMap,
       minHour: lo,
       maxHour: hi,
     };
-  }, [project.dates, blocks, hotels, displayTimezone, hotelTzPolicy]);
+  }, [project.dates, blocks, removedBlocks, hotels, displayTimezone, hotelTzPolicy]);
 
   const totalHours = maxHour - minHour;
   const totalWidth = TIME_COL_WIDTH + dates.length * DAY_COL_WIDTH;
@@ -205,7 +246,7 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
                     {dateStr} · {stopCount} stops{trCount > 0 ? ` · ${trCount} tr` : ''}
                   </div>
                 </div>
-                {isBaseDate && project.dates.length > 1 && (
+                {!readOnly && isBaseDate && project.dates.length > 1 && (
                   <button
                     onClick={() => onDeleteDate(dateStr)}
                     title={`Remove ${dateStr}`}
@@ -236,39 +277,62 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
                 className="p-1.5 border-r border-slate-200 last:border-r-0 space-y-1"
               >
                 {items.length === 0 ? (
-                  <button
-                    type="button"
-                    onClick={() => onAddHotelClick('start', dateStr)}
-                    className="w-full text-left rounded-lg border border-dashed border-slate-300 px-2 py-1.5 text-xs text-slate-400 hover:text-blue-600 hover:border-blue-400 hover:bg-blue-50/40 transition flex items-center gap-1 cursor-pointer"
-                  >
-                    <Plus className="w-3 h-3" />
-                    <span>Set start / hotel</span>
-                  </button>
+                  readOnly ? (
+                    <div className="rounded-lg border border-dashed border-slate-200 px-2 py-1.5 text-xs text-slate-300">
+                      No start hotel
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => onAddHotelClick('start', dateStr)}
+                      className="w-full text-left rounded-lg border border-dashed border-slate-300 px-2 py-1.5 text-xs text-slate-400 hover:text-blue-600 hover:border-blue-400 hover:bg-blue-50/40 transition flex items-center gap-1 cursor-pointer"
+                    >
+                      <Plus className="w-3 h-3" />
+                      <span>Set start / hotel</span>
+                    </button>
+                  )
                 ) : (
                   items.map(({ hotel, displayTime, subTag }) => {
                     const key = `hotel:${hotel.id}`;
                     const orderIdx = selectedNodes.indexOf(key);
-                    const isEditing = editorTarget?.type === 'hotel' && editorTarget.id === hotel.id;
+                    const isEditing = !readOnly && editorTarget?.type === 'hotel' && editorTarget.id === hotel.id;
+                    const hDiff = hotelDiffStatus.get(hotel.id);
                     return (
                       <div
                         key={hotel.id}
                         onClick={(e) => {
+                          if (readOnly) return;
                           const additive =
                             multiSelectMode || e.shiftKey || e.metaKey || e.ctrlKey;
                           onSelectHotel(hotel, additive);
                         }}
-                        className={`rounded-lg border px-2 py-1.5 cursor-pointer bg-white transition flex items-center justify-between gap-1.5 ${
-                          isEditing
-                            ? 'border-blue-500 ring-2 ring-blue-500/30'
-                            : orderIdx >= 0
-                              ? 'border-emerald-500 ring-2 ring-emerald-500/25'
-                              : 'border-slate-200 hover:border-blue-400'
+                        className={`rounded-lg border px-2 py-1.5 ${readOnly ? '' : 'cursor-pointer'} bg-white transition flex items-center justify-between gap-1.5 ${
+                          hDiff === 'added'
+                            ? 'border-emerald-500 ring-2 ring-emerald-500/35 bg-emerald-50/40'
+                            : hDiff === 'modified'
+                              ? 'border-amber-500 ring-2 ring-amber-500/35 bg-amber-50/40'
+                              : isEditing
+                                ? 'border-blue-500 ring-2 ring-blue-500/30'
+                                : orderIdx >= 0
+                                  ? 'border-emerald-500 ring-2 ring-emerald-500/25'
+                                  : 'border-slate-200 hover:border-blue-400'
                         }`}
                       >
                         <div className="min-w-0">
                           <div className="text-xs font-semibold text-slate-900 truncate flex items-center gap-1">
                             <BedDouble className="w-3 h-3 text-rose-500 shrink-0" />
                             <span className="truncate">{hotel.name}</span>
+                            {hDiff && (
+                              <span
+                                className={`text-[10px] px-1 rounded font-semibold shrink-0 ${
+                                  hDiff === 'added'
+                                    ? 'bg-emerald-100 text-emerald-800'
+                                    : 'bg-amber-100 text-amber-800'
+                                }`}
+                              >
+                                {hDiff === 'added' ? '+New' : '~Edit'}
+                              </span>
+                            )}
                           </div>
                           <div className="text-[11px] text-slate-500 truncate">
                             Depart {displayTime}
@@ -318,6 +382,7 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
           {/* Day Columns */}
           {dates.map((dateStr) => {
             const segs = segmentsByDate.get(dateStr) ?? [];
+            const remSegs = removedSegmentsByDate.get(dateStr) ?? [];
 
             return (
               <div
@@ -329,17 +394,56 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
                   <div
                     key={h}
                     style={{ height: ROW_HEIGHT }}
-                    onClick={() => onEmptySlotClick(dateStr, h)}
-                    onDragOver={(e) => e.preventDefault()}
+                    onClick={() => {
+                      if (!readOnly) onEmptySlotClick(dateStr, h);
+                    }}
+                    onDragOver={(e) => {
+                      if (!readOnly) e.preventDefault();
+                    }}
                     onDrop={(e) => {
+                      if (readOnly) return;
                       e.preventDefault();
                       const blockId = e.dataTransfer.getData('text/plain');
                       if (blockId) onMoveBlock(blockId, dateStr, h);
                     }}
-                    title={`Click to add block on ${dateStr} at ${String(h).padStart(2, '0')}:00 ${dispShort}`}
-                    className="border-b border-slate-100 hover:bg-blue-50/40 cursor-pointer transition-colors"
+                    title={
+                      readOnly
+                        ? 'Historical preview (read-only)'
+                        : `Click to add block on ${dateStr} at ${String(h).padStart(2, '0')}:00 ${dispShort}`
+                    }
+                    className={`border-b border-slate-100 ${readOnly ? '' : 'hover:bg-blue-50/40 cursor-pointer'} transition-colors`}
                   />
                 ))}
+
+                {/* Removed Ghost Blocks (visible during History Diff Preview) */}
+                {remSegs.map((seg) => {
+                  const b = seg.block;
+                  const top = ((seg.startMin - minHour * 60) / 60) * ROW_HEIGHT;
+                  const height = Math.max(
+                    26,
+                    ((seg.endMin - seg.startMin) / 60) * ROW_HEIGHT - 3
+                  );
+                  return (
+                    <div
+                      key={`rem_${b.id}_${seg.part}_${seg.dateStr}`}
+                      style={{ top: top + 1, height }}
+                      data-testid={`diff-removed-${b.id}`}
+                      className="absolute left-1.5 right-1.5 rounded-lg border-2 border-dashed border-rose-400 bg-rose-50/75 px-2 py-1 overflow-hidden pointer-events-none opacity-85"
+                    >
+                      <div className="flex items-center justify-between gap-1">
+                        <span className="text-[11px] font-mono text-rose-700/80">
+                          {formatMinutes(seg.startMin)}–{formatMinutes(seg.endMin)}
+                        </span>
+                        <span className="text-[10px] px-1 py-0.5 rounded bg-rose-200 text-rose-900 font-semibold">
+                          - Removed
+                        </span>
+                      </div>
+                      <div className="text-xs font-semibold text-rose-900 line-through truncate">
+                        {b.topic}
+                      </div>
+                    </div>
+                  );
+                })}
 
                 {/* Rendered Activity & Transition Blocks */}
                 {segs.map((seg) => {
@@ -347,7 +451,8 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
                   const top = ((seg.startMin - minHour * 60) / 60) * ROW_HEIGHT;
                   const rawHeight = ((seg.endMin - seg.startMin) / 60) * ROW_HEIGHT - 3;
                   const height = Math.max(24, rawHeight);
-                  const isEditing = editorTarget?.type === 'block' && editorTarget.id === b.id;
+                  const isEditing = !readOnly && editorTarget?.type === 'block' && editorTarget.id === b.id;
+                  const diffBadge = blockDiffStatus.get(b.id);
                   const partPrefix =
                     seg.part === 'cont' ? '(cont.) ' : seg.part === 'start' ? '' : '';
                   const partSuffix = seg.part === 'start' ? ' → next day' : '';
@@ -358,17 +463,23 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
                     return (
                       <div
                         key={`${b.id}_${seg.part}_${seg.dateStr}`}
-                        draggable
-                        onDragStart={(e) => e.dataTransfer.setData('text/plain', b.id)}
+                        draggable={!readOnly}
+                        onDragStart={(e) => {
+                          if (!readOnly) e.dataTransfer.setData('text/plain', b.id);
+                        }}
                         onClick={(e) => {
                           e.stopPropagation();
-                          onSelectBlock(b, false);
+                          if (!readOnly) onSelectBlock(b, false);
                         }}
                         style={{ top: top + 1, height }}
-                        className={`absolute left-2 right-2 rounded-lg border border-dashed px-2 py-0.5 cursor-pointer overflow-hidden transition bg-indigo-50/85 ${
-                          isEditing
-                            ? 'border-blue-600 ring-2 ring-blue-500/35 z-10'
-                            : 'border-indigo-400 hover:border-indigo-600'
+                        className={`absolute left-2 right-2 rounded-lg border border-dashed px-2 py-0.5 ${readOnly ? '' : 'cursor-pointer'} overflow-hidden transition bg-indigo-50/85 ${
+                          diffBadge === 'added'
+                            ? 'border-emerald-500 ring-2 ring-emerald-500/40 bg-emerald-50/75 z-10'
+                            : diffBadge === 'modified'
+                              ? 'border-amber-500 ring-2 ring-amber-500/40 bg-amber-50/75 z-10'
+                              : isEditing
+                                ? 'border-blue-600 ring-2 ring-blue-500/35 z-10'
+                                : 'border-indigo-400 hover:border-indigo-600'
                         }`}
                       >
                         <div className="flex items-center justify-between gap-1">
@@ -382,20 +493,33 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
                             </span>
                           </div>
                           <div className="flex items-center gap-0.5 shrink-0">
+                            {diffBadge && (
+                              <span
+                                className={`text-[10px] px-1 py-0.5 rounded font-semibold ${
+                                  diffBadge === 'added'
+                                    ? 'bg-emerald-100 text-emerald-800'
+                                    : 'bg-amber-100 text-amber-800'
+                                }`}
+                              >
+                                {diffBadge === 'added' ? '+Added' : '~Edited'}
+                              </span>
+                            )}
                             <span className="text-[10px] font-mono text-indigo-700/80">
                               {formatMinutes(seg.startMin)}–{formatMinutes(seg.endMin)}
                             </span>
-                            <button
-                              type="button"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                onDeleteBlock(b.id);
-                              }}
-                              title="Delete transition"
-                              className="p-0.5 text-indigo-400 hover:text-rose-600 cursor-pointer"
-                            >
-                              <X className="w-3 h-3" />
-                            </button>
+                            {!readOnly && (
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  onDeleteBlock(b.id);
+                                }}
+                                title="Delete transition"
+                                className="p-0.5 text-indigo-400 hover:text-rose-600 cursor-pointer"
+                              >
+                                <X className="w-3 h-3" />
+                              </button>
+                            )}
                           </div>
                         </div>
                         {height >= 34 && (
@@ -424,21 +548,28 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
                   return (
                     <div
                       key={`${b.id}_${seg.part}_${seg.dateStr}`}
-                      draggable
-                      onDragStart={(e) => e.dataTransfer.setData('text/plain', b.id)}
+                      draggable={!readOnly}
+                      onDragStart={(e) => {
+                        if (!readOnly) e.dataTransfer.setData('text/plain', b.id);
+                      }}
                       onClick={(e) => {
                         e.stopPropagation();
+                        if (readOnly) return;
                         const additive =
                           multiSelectMode || e.shiftKey || e.metaKey || e.ctrlKey;
                         onSelectBlock(b, additive);
                       }}
                       style={{ top: top + 1, height }}
-                      className={`absolute left-1.5 right-1.5 rounded-lg bg-white border border-l-4 ${borderAccent} px-2 py-1.5 cursor-pointer overflow-hidden shadow-xs transition ${
-                        isEditing
-                          ? 'border-blue-500 ring-2 ring-blue-500/30 z-10'
-                          : orderIdx >= 0
-                            ? 'border-emerald-500 ring-2 ring-emerald-500/25'
-                            : 'border-slate-200 hover:border-slate-400'
+                      className={`absolute left-1.5 right-1.5 rounded-lg bg-white border border-l-4 ${borderAccent} px-2 py-1.5 ${readOnly ? '' : 'cursor-pointer'} overflow-hidden shadow-xs transition ${
+                        diffBadge === 'added'
+                          ? 'border-emerald-500 ring-2 ring-emerald-500/40 bg-emerald-50/40 z-10'
+                          : diffBadge === 'modified'
+                            ? 'border-amber-500 ring-2 ring-amber-500/40 bg-amber-50/40 z-10'
+                            : isEditing
+                              ? 'border-blue-500 ring-2 ring-blue-500/30 z-10'
+                              : orderIdx >= 0
+                                ? 'border-emerald-500 ring-2 ring-emerald-500/25'
+                                : 'border-slate-200 hover:border-slate-400'
                       }`}
                     >
                       <div className="flex items-center justify-between gap-1">
@@ -446,6 +577,17 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
                           {formatMinutes(seg.startMin)}–{formatMinutes(seg.endMin)} {dispShort}
                         </span>
                         <div className="flex items-center gap-1 shrink-0">
+                          {diffBadge && (
+                            <span
+                              className={`text-[10px] px-1 py-0.5 rounded font-semibold ${
+                                diffBadge === 'added'
+                                  ? 'bg-emerald-100 text-emerald-800'
+                                  : 'bg-amber-100 text-amber-800'
+                              }`}
+                            >
+                              {diffBadge === 'added' ? '+Added' : '~Edited'}
+                            </span>
+                          )}
                           {b.updatedBy === 'agent' && (
                             <span className="text-[10px] px-1 py-0.5 rounded bg-violet-100 text-violet-700 font-semibold">
                               MCP
@@ -456,17 +598,19 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
                               {orderIdx + 1}
                             </span>
                           )}
-                          <button
-                            type="button"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              onDeleteBlock(b.id);
-                            }}
-                            title="Delete block"
-                            className="p-0.5 text-slate-400 hover:text-rose-600 cursor-pointer"
-                          >
-                            <X className="w-3 h-3" />
-                          </button>
+                          {!readOnly && (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onDeleteBlock(b.id);
+                              }}
+                              title="Delete block"
+                              className="p-0.5 text-slate-400 hover:text-rose-600 cursor-pointer"
+                            >
+                              <X className="w-3 h-3" />
+                            </button>
+                          )}
                         </div>
                       </div>
                       <div className="text-xs font-semibold text-slate-900 truncate mt-0.5">
@@ -510,39 +654,62 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
                 className="p-1.5 border-r border-slate-200 last:border-r-0 space-y-1"
               >
                 {items.length === 0 ? (
-                  <button
-                    type="button"
-                    onClick={() => onAddHotelClick('end', dateStr)}
-                    className="w-full text-left rounded-lg border border-dashed border-slate-300 px-2 py-1.5 text-xs text-slate-400 hover:text-indigo-600 hover:border-indigo-400 hover:bg-indigo-50/40 transition flex items-center gap-1 cursor-pointer"
-                  >
-                    <Plus className="w-3 h-3" />
-                    <span>Set end / hotel</span>
-                  </button>
+                  readOnly ? (
+                    <div className="rounded-lg border border-dashed border-slate-200 px-2 py-1.5 text-xs text-slate-300">
+                      No end hotel
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => onAddHotelClick('end', dateStr)}
+                      className="w-full text-left rounded-lg border border-dashed border-slate-300 px-2 py-1.5 text-xs text-slate-400 hover:text-indigo-600 hover:border-indigo-400 hover:bg-indigo-50/40 transition flex items-center gap-1 cursor-pointer"
+                    >
+                      <Plus className="w-3 h-3" />
+                      <span>Set end / hotel</span>
+                    </button>
+                  )
                 ) : (
                   items.map(({ hotel, displayTime, subTag }) => {
                     const key = `hotel:${hotel.id}`;
                     const orderIdx = selectedNodes.indexOf(key);
-                    const isEditing = editorTarget?.type === 'hotel' && editorTarget.id === hotel.id;
+                    const isEditing = !readOnly && editorTarget?.type === 'hotel' && editorTarget.id === hotel.id;
+                    const hDiff = hotelDiffStatus.get(hotel.id);
                     return (
                       <div
                         key={hotel.id}
                         onClick={(e) => {
+                          if (readOnly) return;
                           const additive =
                             multiSelectMode || e.shiftKey || e.metaKey || e.ctrlKey;
                           onSelectHotel(hotel, additive);
                         }}
-                        className={`rounded-lg border px-2 py-1.5 cursor-pointer bg-white transition flex items-center justify-between gap-1.5 ${
-                          isEditing
-                            ? 'border-blue-500 ring-2 ring-blue-500/30'
-                            : orderIdx >= 0
-                              ? 'border-emerald-500 ring-2 ring-emerald-500/25'
-                              : 'border-slate-200 hover:border-indigo-400'
+                        className={`rounded-lg border px-2 py-1.5 ${readOnly ? '' : 'cursor-pointer'} bg-white transition flex items-center justify-between gap-1.5 ${
+                          hDiff === 'added'
+                            ? 'border-emerald-500 ring-2 ring-emerald-500/35 bg-emerald-50/40'
+                            : hDiff === 'modified'
+                              ? 'border-amber-500 ring-2 ring-amber-500/35 bg-amber-50/40'
+                              : isEditing
+                                ? 'border-blue-500 ring-2 ring-blue-500/30'
+                                : orderIdx >= 0
+                                  ? 'border-emerald-500 ring-2 ring-emerald-500/25'
+                                  : 'border-slate-200 hover:border-indigo-400'
                         }`}
                       >
                         <div className="min-w-0">
                           <div className="text-xs font-semibold text-slate-900 truncate flex items-center gap-1">
                             <Moon className="w-3 h-3 text-indigo-500 shrink-0" />
                             <span className="truncate">{hotel.name}</span>
+                            {hDiff && (
+                              <span
+                                className={`text-[10px] px-1 rounded font-semibold shrink-0 ${
+                                  hDiff === 'added'
+                                    ? 'bg-emerald-100 text-emerald-800'
+                                    : 'bg-amber-100 text-amber-800'
+                                }`}
+                              >
+                                {hDiff === 'added' ? '+New' : '~Edit'}
+                              </span>
+                            )}
                           </div>
                           <div className="text-[11px] text-slate-500 truncate">
                             Arrive {displayTime}

@@ -6,8 +6,11 @@ import type {
   HotelSlot,
   HotelTzPolicy,
   Project,
+  ProjectVersionDetail,
+  ProjectVersionSummary,
   TravelMode,
   TripBlock,
+  VersionActor,
 } from '../shared/types';
 
 const STORAGE_KEY = 'tripcanvas_session_id';
@@ -281,6 +284,80 @@ export function deleteHotelApi(sessionId: string, hotelId: string): Promise<void
   return apiJson(
     `/api/hotels/${encodeURIComponent(hotelId)}`,
     { method: 'DELETE' },
+    sessionId
+  );
+}
+
+// --- Version History & Checkpoints ---
+
+export function listVersionsApi(
+  sessionId: string,
+  projectId: string,
+  filters?: { actor?: VersionActor; blockId?: string; checkpointsOnly?: boolean }
+): Promise<ProjectVersionSummary[]> {
+  const params = new URLSearchParams();
+  if (filters?.actor) params.set('actor', filters.actor);
+  if (filters?.blockId) params.set('blockId', filters.blockId);
+  if (filters?.checkpointsOnly) params.set('checkpointsOnly', 'true');
+  const qs = params.toString() ? `?${params.toString()}` : '';
+  return apiJson<ProjectVersionSummary[]>(
+    `/api/projects/${encodeURIComponent(projectId)}/versions${qs}`,
+    undefined,
+    sessionId
+  );
+}
+
+export function getVersionDetailApi(
+  sessionId: string,
+  projectId: string,
+  versionId: string
+): Promise<ProjectVersionDetail> {
+  return apiJson<ProjectVersionDetail>(
+    `/api/projects/${encodeURIComponent(projectId)}/versions/${encodeURIComponent(versionId)}`,
+    undefined,
+    sessionId
+  );
+}
+
+export function saveCheckpointApi(
+  sessionId: string,
+  projectId: string,
+  input: { checkpointName: string | null; versionId?: string }
+): Promise<ProjectVersionSummary> {
+  return apiJson<ProjectVersionSummary>(
+    `/api/projects/${encodeURIComponent(projectId)}/checkpoints`,
+    {
+      method: 'POST',
+      body: JSON.stringify(input),
+    },
+    sessionId
+  );
+}
+
+export function restoreVersionApi(
+  sessionId: string,
+  projectId: string,
+  versionId: string
+): Promise<{ restoredVersion: ProjectVersionSummary; newVersion: ProjectVersionSummary }> {
+  return apiJson(
+    `/api/projects/${encodeURIComponent(projectId)}/versions/${encodeURIComponent(versionId)}/restore`,
+    { method: 'POST', body: JSON.stringify({}) },
+    sessionId
+  );
+}
+
+export function branchVersionApi(
+  sessionId: string,
+  projectId: string,
+  versionId: string,
+  name?: string
+): Promise<Project> {
+  return apiJson<Project>(
+    `/api/projects/${encodeURIComponent(projectId)}/versions/${encodeURIComponent(versionId)}/branch`,
+    {
+      method: 'POST',
+      body: JSON.stringify(name ? { name } : {}),
+    },
     sessionId
   );
 }
