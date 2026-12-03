@@ -6,20 +6,27 @@ import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/
 import {
   DATA_DIR,
   DB_PATH,
+  branchProjectFromVersion,
   closeDatabase,
   createBlock,
   createProject,
   deleteBlock,
   deleteDayHotel,
   deleteProject,
+  ensureBaselineVersion,
   ensureSession,
   getBlock,
   getHotel,
   getProject,
+  getProjectVersion,
   getSnapshot,
+  listProjectVersions,
   listProjects,
+  recordProjectVersion,
   replaceProjectPlan,
+  restoreProjectVersion,
   sanitizeSessionId,
+  saveProjectCheckpoint,
   updateBlock,
   updateProject,
   updateSessionState,
@@ -28,7 +35,7 @@ import {
 import { broadcastSessionUpdate, getSseStats, registerSseClient } from './events.js';
 import { fetchOsrmMultiRoute, geocodeLocation } from './geo.js';
 import { createTripPlannerMcpServer } from './mcp.js';
-import type { TravelMode } from '../shared/types.js';
+import type { TravelMode, VersionActor } from '../shared/types.js';
 
 const PORT = Number(process.env.PORT || 3001);
 const ALLOWED_TRAVEL_MODES = new Set<TravelMode>(['transit', 'walking', 'driving', 'bicycling']);
@@ -117,7 +124,12 @@ app.patch('/api/projects/:id', (req, res) => {
     return res.status(404).json({ error: 'Project not found' });
   }
   try {
+    ensureBaselineVersion(existing.id);
     const updated = updateProject(req.params.id, req.body ?? {});
+    recordProjectVersion(existing.id, {
+      actor: 'user',
+      action: 'update_project',
+    });
     broadcastSessionUpdate(existing.sessionId, 'ui:update_project');
     res.json(updated);
   } catch (err) {
@@ -142,7 +154,10 @@ app.post('/api/projects/:id/plan', (req, res) => {
     return res.status(404).json({ error: 'Project not found' });
   }
   try {
-    const result = replaceProjectPlan(req.params.id, req.body);
+    const result = replaceProjectPlan(req.params.id, {
+      ...req.body,
+      actor: 'user',
+    });
     broadcastSessionUpdate(existing.sessionId, 'ui:replace_plan');
     res.json(result);
   } catch (err) {
@@ -159,10 +174,15 @@ app.post('/api/projects/:id/blocks', (req, res) => {
     return res.status(404).json({ error: 'Project not found' });
   }
   try {
+    ensureBaselineVersion(proj.id);
     const block = createBlock({
       ...req.body,
       projectId: proj.id,
       updatedBy: 'user',
+    });
+    recordProjectVersion(proj.id, {
+      actor: 'user',
+      action: block.kind === 'transition' ? 'create_transition' : 'create_block',
     });
     broadcastSessionUpdate(proj.sessionId, 'ui:create_block');
     res.status(201).json(block);
@@ -181,9 +201,19 @@ app.patch('/api/blocks/:id', (req, res) => {
     return res.status(404).json({ error: 'Block not found' });
   }
   try {
+    ensureBaselineVersion(proj.id);
     const updated = updateBlock(req.params.id, {
       ...req.body,
       updatedBy: req.body?.updatedBy ?? 'user',
+    });
+    const allowedBlockActions = new Set(['update_block', 'move_block']);
+    const action =
+      typeof req.body?.action === 'string' && allowedBlockActions.has(req.body.action)
+        ? req.body.action
+        : 'update_block';
+    recordProjectVersion(proj.id, {
+      actor: req.body?.updatedBy === 'agent' ? 'agent' : 'user',
+      action,
     });
     broadcastSessionUpdate(proj.sessionId, 'ui:update_block');
     res.json(updated);
@@ -201,7 +231,14 @@ app.delete('/api/blocks/:id', (req, res) => {
   if (!proj || proj.sessionId !== sessionId) {
     return res.status(404).json({ error: 'Block not found' });
   }
+  ensureBaselineVersion(proj.id);
   const result = deleteBlock(req.params.id);
+  if (result.deleted) {
+    recordProjectVersion(proj.id, {
+      actor: 'user',
+      action: 'delete_block',
+    });
+  }
   if (result.sessionId) broadcastSessionUpdate(result.sessionId, 'ui:delete_block');
   res.json({ deleted: true });
 });
@@ -215,9 +252,14 @@ app.put('/api/projects/:id/hotels', (req, res) => {
     return res.status(404).json({ error: 'Project not found' });
   }
   try {
+    ensureBaselineVersion(proj.id);
     const hotel = upsertDayHotel({
       ...req.body,
       projectId: proj.id,
+    });
+    recordProjectVersion(proj.id, {
+      actor: 'user',
+      action: 'set_day_hotel',
     });
     broadcastSessionUpdate(proj.sessionId, 'ui:upsert_hotel');
     res.json(hotel);
@@ -235,9 +277,106 @@ app.delete('/api/hotels/:id', (req, res) => {
   if (!proj || proj.sessionId !== sessionId) {
     return res.status(404).json({ error: 'Hotel not found' });
   }
+  ensureBaselineVersion(proj.id);
   const resDel = deleteDayHotel(req.params.id);
+  if (resDel.deleted) {
+    recordProjectVersion(proj.id, {
+      actor: 'user',
+      action: 'delete_day_hotel',
+    });
+  }
   if (resDel.sessionId) broadcastSessionUpdate(resDel.sessionId, 'ui:delete_hotel');
   res.json({ deleted: resDel.deleted });
+});
+
+// --- Project Version History, Checkpoints, Restore & Branching ---
+app.get('/api/projects/:id/versions', (req, res) => {
+  const sessionId = requireSessionId(req, res);
+  if (!sessionId) return;
+  const proj = getProject(req.params.id);
+  if (!proj || proj.sessionId !== sessionId) {
+    return res.status(404).json({ error: 'Project not found' });
+  }
+  const actorRaw = typeof req.query.actor === 'string' ? req.query.actor : undefined;
+  const actor: VersionActor | undefined =
+    actorRaw === 'user' || actorRaw === 'agent' ? actorRaw : undefined;
+  const blockId = typeof req.query.blockId === 'string' && req.query.blockId.trim()
+    ? req.query.blockId.trim()
+    : undefined;
+  const checkpointsOnly = req.query.checkpointsOnly === 'true';
+
+  res.json(listProjectVersions(proj.id, { actor, blockId, checkpointsOnly }));
+});
+
+app.get('/api/projects/:id/versions/:versionId', (req, res) => {
+  const sessionId = requireSessionId(req, res);
+  if (!sessionId) return;
+  const proj = getProject(req.params.id);
+  if (!proj || proj.sessionId !== sessionId) {
+    return res.status(404).json({ error: 'Project not found' });
+  }
+  const detail = getProjectVersion(proj.id, req.params.versionId);
+  if (!detail) return res.status(404).json({ error: 'Version not found' });
+  res.json(detail);
+});
+
+app.post('/api/projects/:id/checkpoints', (req, res) => {
+  const sessionId = requireSessionId(req, res);
+  if (!sessionId) return;
+  const proj = getProject(req.params.id);
+  if (!proj || proj.sessionId !== sessionId) {
+    return res.status(404).json({ error: 'Project not found' });
+  }
+  try {
+    const checkpointName =
+      typeof req.body?.checkpointName === 'string' ? req.body.checkpointName : null;
+    const versionId =
+      typeof req.body?.versionId === 'string' && req.body.versionId.trim()
+        ? req.body.versionId.trim()
+        : undefined;
+    const updated = saveProjectCheckpoint(proj.id, {
+      checkpointName,
+      versionId,
+      actor: 'user',
+    });
+    broadcastSessionUpdate(proj.sessionId, 'ui:checkpoint');
+    res.json(updated);
+  } catch (err) {
+    res.status(400).json({ error: (err as Error).message });
+  }
+});
+
+app.post('/api/projects/:id/versions/:versionId/restore', (req, res) => {
+  const sessionId = requireSessionId(req, res);
+  if (!sessionId) return;
+  const proj = getProject(req.params.id);
+  if (!proj || proj.sessionId !== sessionId) {
+    return res.status(404).json({ error: 'Project not found' });
+  }
+  try {
+    const result = restoreProjectVersion(proj.id, req.params.versionId, 'user');
+    broadcastSessionUpdate(proj.sessionId, 'ui:restore_version');
+    res.json(result);
+  } catch (err) {
+    res.status(400).json({ error: (err as Error).message });
+  }
+});
+
+app.post('/api/projects/:id/versions/:versionId/branch', (req, res) => {
+  const sessionId = requireSessionId(req, res);
+  if (!sessionId) return;
+  const proj = getProject(req.params.id);
+  if (!proj || proj.sessionId !== sessionId) {
+    return res.status(404).json({ error: 'Project not found' });
+  }
+  try {
+    const name = typeof req.body?.name === 'string' ? req.body.name : undefined;
+    const created = branchProjectFromVersion(sessionId, proj.id, req.params.versionId, name);
+    broadcastSessionUpdate(sessionId, 'ui:branch_version');
+    res.status(201).json(created);
+  } catch (err) {
+    res.status(400).json({ error: (err as Error).message });
+  }
 });
 
 // --- Zero-Key Geocoding & OSRM Multi-Stop Route Preview ---

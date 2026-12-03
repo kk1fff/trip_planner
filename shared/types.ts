@@ -13,6 +13,8 @@ export type HotelSlot = 'start' | 'end';
 
 export type HotelTzPolicy = 'follow-tz' | 'pin-local';
 
+export type VersionActor = 'user' | 'agent';
+
 export interface Project {
   id: string;
   sessionId: string;
@@ -41,7 +43,7 @@ export interface TripBlock {
   durationText: string;
   costEstimate: string;
   notes: string;
-  updatedBy: 'user' | 'agent';
+  updatedBy: VersionActor;
   createdAt: string;
   updatedAt: string;
 }
@@ -75,12 +77,82 @@ export interface SessionState {
   updatedAt: string;
 }
 
+export interface FieldChange {
+  field: string;
+  before: string;
+  after: string;
+}
+
+export interface VersionBlockDiff {
+  id: string;
+  kind: BlockKind;
+  topic: string;
+  status: 'added' | 'modified' | 'removed';
+  changes?: FieldChange[];
+  beforeBlock?: TripBlock;
+  afterBlock?: TripBlock;
+}
+
+export interface VersionHotelDiff {
+  id: string;
+  slot: HotelSlot;
+  localDate: string;
+  name: string;
+  status: 'added' | 'modified' | 'removed';
+  changes?: FieldChange[];
+  beforeHotel?: DayHotel;
+  afterHotel?: DayHotel;
+}
+
+export interface VersionDiff {
+  addedCount: number;
+  modifiedCount: number;
+  removedCount: number;
+  projectChanges: FieldChange[];
+  blocks: VersionBlockDiff[];
+  hotels: VersionHotelDiff[];
+}
+
+export interface ProjectVersionSnapshot {
+  project: {
+    name: string;
+    description: string;
+    homeTimezone: string;
+    dates: string[];
+  };
+  blocks: TripBlock[];
+  hotels: DayHotel[];
+}
+
+export interface ProjectVersionSummary {
+  id: string;
+  projectId: string;
+  versionNum: number;
+  actor: VersionActor;
+  action: string;
+  summary: string;
+  checkpointName: string | null;
+  addedCount: number;
+  modifiedCount: number;
+  removedCount: number;
+  touchedBlockIds: string[];
+  createdAt: string;
+}
+
+export interface ProjectVersionDetail extends ProjectVersionSummary {
+  snapshot: ProjectVersionSnapshot;
+  diff: VersionDiff;
+}
+
 export interface AppSnapshot {
   session: SessionState;
   projects: Project[];
   activeProject: Project;
   blocks: TripBlock[];
   hotels: DayHotel[];
+  currentVersionNum: number;
+  latestVersionActor: VersionActor | null;
+  latestVersionAt: string | null;
 }
 
 export interface ResolvedEndpoint {

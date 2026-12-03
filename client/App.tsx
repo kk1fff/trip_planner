@@ -1,15 +1,21 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Bot,
   CalendarPlus,
   Check,
   Copy,
+  Eye,
+  GitBranch,
   Globe,
+  History,
   Layers,
   Link2,
   Plus,
   RefreshCw,
+  RotateCcw,
   Route,
   Settings,
+  User,
   Wifi,
   WifiOff,
 } from 'lucide-react';
@@ -17,6 +23,8 @@ import type {
   AppSnapshot,
   DayHotel,
   HotelSlot,
+  ProjectVersionDetail,
+  ProjectVersionSummary,
   TravelMode,
   TripBlock,
 } from '../shared/types';
@@ -28,6 +36,7 @@ import {
   zonedLocalToUtcMs,
 } from '../shared/timezone';
 import {
+  branchVersionApi,
   createBlockApi,
   createProjectApi,
   deleteBlockApi,
@@ -36,8 +45,12 @@ import {
   fetchSnapshot,
   generateSessionKey,
   getInitialSessionKey,
+  getVersionDetailApi,
+  listVersionsApi,
   patchSessionState,
+  restoreVersionApi,
   sanitizeClientSessionKey,
+  saveCheckpointApi,
   subscribeSessionEvents,
   syncUrlSession,
   updateBlockApi,
@@ -47,6 +60,7 @@ import {
 import { ScheduleGrid, type EditorTarget } from './components/ScheduleGrid';
 import { MapPanel } from './components/MapPanel';
 import { EditPanel } from './components/EditPanel';
+import { HistoryPanel, type HistoryFilter } from './components/HistoryPanel';
 import { McpConnectModal } from './components/McpConnectModal';
 
 export default function App() {
@@ -67,6 +81,18 @@ export default function App() {
   const [showMcpModal, setShowMcpModal] = useState(false);
   const [copiedSession, setCopiedSession] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
+
+  // Version History & Preview State
+  const [showHistory, setShowHistory] = useState(false);
+  const [historyFilter, setHistoryFilter] = useState<HistoryFilter>('all');
+  const [historyBlockFilter, setHistoryBlockFilter] = useState<{ id: string; topic: string } | null>(null);
+  const [versions, setVersions] = useState<ProjectVersionSummary[]>([]);
+  const [loadingVersions, setLoadingVersions] = useState(false);
+  const [previewVersion, setPreviewVersion] = useState<ProjectVersionDetail | null>(null);
+  const [showPreviewDiff, setShowPreviewDiff] = useState(true);
+  const [historyRefreshTick, setHistoryRefreshTick] = useState(0);
+  const versionsReqIdRef = useRef(0);
+  const previewReqIdRef = useRef(0);
 
   const [leftPct, setLeftPct] = useState<number>(() => {
     try {
@@ -127,6 +153,9 @@ export default function App() {
         setSessionId(snap.session.sessionId);
       }
       setSnapshot(snap);
+      if (reason === 'ui:checkpoint') {
+        setHistoryRefreshTick((t) => t + 1);
+      }
       if (reason && reason.startsWith('mcp:')) {
         showToast(`MCP Agent updated workspace (${reason.slice(4)})`);
       }
@@ -150,6 +179,71 @@ export default function App() {
       unsub();
     };
   }, [sessionId, browserTz, showToast]);
+
+  // Refresh version list whenever history is open, project changes, filter changes, or a new version arrives via SSE
+  const activeProjectIdForHistory = snapshot?.activeProject.id ?? null;
+  const currentVersionNumForHistory = snapshot?.currentVersionNum ?? 0;
+
+  const refreshVersions = useCallback(async () => {
+    if (!activeProjectIdForHistory) return;
+    const reqId = ++versionsReqIdRef.current;
+    setLoadingVersions(true);
+    try {
+      const list = await listVersionsApi(sessionId, activeProjectIdForHistory, {
+        actor:
+          historyFilter === 'agent'
+            ? 'agent'
+            : historyFilter === 'user'
+              ? 'user'
+              : undefined,
+        checkpointsOnly: historyFilter === 'checkpoints',
+        blockId: historyBlockFilter?.id,
+      });
+      if (reqId === versionsReqIdRef.current) {
+        setVersions(list);
+      }
+    } catch (err) {
+      if (reqId === versionsReqIdRef.current) {
+        showToast(`Failed to load history: ${(err as Error).message}`);
+      }
+    } finally {
+      if (reqId === versionsReqIdRef.current) {
+        setLoadingVersions(false);
+      }
+    }
+  }, [sessionId, activeProjectIdForHistory, historyFilter, historyBlockFilter, showToast]);
+
+  useEffect(() => {
+    if (!showHistory) return;
+    void refreshVersions();
+  }, [showHistory, currentVersionNumForHistory, historyRefreshTick, refreshVersions]);
+
+  // Clear preview & invalidate in-flight history/preview requests if project or session changes
+  useEffect(() => {
+    versionsReqIdRef.current += 1;
+    previewReqIdRef.current += 1;
+    setPreviewVersion(null);
+    setHistoryBlockFilter(null);
+  }, [activeProjectIdForHistory, sessionId]);
+
+  const exitVersionPreview = useCallback(() => {
+    previewReqIdRef.current += 1;
+    setPreviewVersion(null);
+  }, []);
+
+  const handleSelectVersionPreview = useCallback(
+    (versionId: string) => {
+      if (!activeProjectIdForHistory) return;
+      const reqId = ++previewReqIdRef.current;
+      void runAction(async () => {
+        const detail = await getVersionDetailApi(sessionId, activeProjectIdForHistory, versionId);
+        if (reqId === previewReqIdRef.current) {
+          setPreviewVersion(detail);
+        }
+      });
+    },
+    [sessionId, activeProjectIdForHistory, runAction]
+  );
 
   // Sync global cursor while dragging split pane
   useEffect(() => {
@@ -359,11 +453,53 @@ export default function App() {
             </button>
             <button
               type="button"
-              onClick={() => setEditorTarget({ type: 'project' })}
+              onClick={() => {
+                setShowHistory(false);
+                setPreviewVersion(null);
+                setEditorTarget({ type: 'project' });
+              }}
               className="inline-flex items-center gap-1 px-2 py-1.5 rounded-lg text-xs font-medium bg-white text-slate-700 border border-slate-300 hover:border-blue-500 cursor-pointer"
             >
               <Settings className="w-3.5 h-3.5" />
               Settings
+            </button>
+            <button
+              type="button"
+              data-testid="history-toggle-btn"
+              onClick={() => {
+                setShowHistory((prev) => {
+                  const next = !prev;
+                  if (!next) {
+                    setPreviewVersion(null);
+                    setHistoryBlockFilter(null);
+                  }
+                  return next;
+                });
+              }}
+              title="View edit history (Human & MCP Agent revisions)"
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium border cursor-pointer ${
+                showHistory
+                  ? 'bg-blue-600 text-white border-blue-600'
+                  : 'bg-white text-slate-700 border-slate-300 hover:border-blue-500'
+              }`}
+            >
+              <History className="w-3.5 h-3.5" />
+              <span>History</span>
+              <span
+                className={`px-1.5 py-0.5 rounded text-[10px] font-mono font-bold ${
+                  showHistory
+                    ? 'bg-blue-500 text-white'
+                    : 'bg-slate-100 text-slate-700'
+                }`}
+              >
+                v{snapshot.currentVersionNum}
+              </span>
+              {snapshot.latestVersionActor === 'agent' && !showHistory && (
+                <span
+                  title="Latest edit made by MCP Agent"
+                  className="w-2 h-2 rounded-full bg-violet-500"
+                />
+              )}
             </button>
           </div>
 
@@ -466,15 +602,17 @@ export default function App() {
         <div className="flex flex-wrap items-center gap-1.5">
           <button
             type="button"
-            onClick={() =>
+            disabled={Boolean(previewVersion)}
+            onClick={() => {
+              setShowHistory(false);
               setEditorTarget({
                 type: 'new-block',
                 kind: 'activity',
                 dateStr: activeProject.dates[0] ?? '2026-05-14',
                 startMin: 540,
-              })
-            }
-            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-blue-600 text-white hover:bg-blue-700 cursor-pointer"
+              });
+            }}
+            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-blue-600 text-white hover:bg-blue-700 disabled:opacity-40 cursor-pointer"
           >
             <Plus className="w-3.5 h-3.5" />
             Activity Block
@@ -482,15 +620,17 @@ export default function App() {
 
           <button
             type="button"
-            onClick={() =>
+            disabled={Boolean(previewVersion)}
+            onClick={() => {
+              setShowHistory(false);
               setEditorTarget({
                 type: 'new-block',
                 kind: 'transition',
                 dateStr: activeProject.dates[0] ?? '2026-05-14',
                 startMin: 660,
-              })
-            }
-            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-indigo-50 text-indigo-700 border border-dashed border-indigo-400 hover:bg-indigo-100 cursor-pointer"
+              });
+            }}
+            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-indigo-50 text-indigo-700 border border-dashed border-indigo-400 hover:bg-indigo-100 disabled:opacity-40 cursor-pointer"
           >
             <Route className="w-3.5 h-3.5" />
             Transition Block
@@ -498,8 +638,9 @@ export default function App() {
 
           <button
             type="button"
+            disabled={Boolean(previewVersion)}
             onClick={handleAddDay}
-            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-white text-slate-700 border border-slate-300 hover:border-blue-500 cursor-pointer"
+            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-white text-slate-700 border border-slate-300 hover:border-blue-500 disabled:opacity-40 cursor-pointer"
           >
             <CalendarPlus className="w-3.5 h-3.5" />
             Add Day
@@ -551,26 +692,135 @@ export default function App() {
           <div className="px-3.5 py-2 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 bg-white">
             <div className="min-w-0 flex items-center gap-2">
               <h2 className="text-sm font-semibold text-slate-900 truncate">
-                {activeProject.name}
+                {previewVersion ? previewVersion.snapshot.project.name : activeProject.name}
               </h2>
               <span className="text-[11px] px-2 py-0.5 rounded-full bg-slate-100 border border-slate-200 text-slate-600 shrink-0">
-                Home: {getTimezoneShortName(activeProject.homeTimezone, tripRefMs)}
+                Home:{' '}
+                {getTimezoneShortName(
+                  previewVersion
+                    ? previewVersion.snapshot.project.homeTimezone
+                    : activeProject.homeTimezone,
+                  tripRefMs
+                )}
               </span>
             </div>
             <div className="text-xs text-slate-500 shrink-0">
-              {blocks.length} blocks · {activeProject.dates.length} days
+              {(previewVersion ? previewVersion.snapshot.blocks : blocks).length} blocks ·{' '}
+              {(previewVersion ? previewVersion.snapshot.project.dates : activeProject.dates).length}{' '}
+              days
             </div>
           </div>
 
+          {/* Historical Version Preview Banner */}
+          {previewVersion && (
+            <div
+              data-testid="history-preview-banner"
+              className="px-3.5 py-2 border-b border-blue-200 bg-blue-50 flex flex-wrap items-center justify-between gap-2 text-xs"
+            >
+              <div className="flex flex-wrap items-center gap-2 text-blue-950">
+                <Eye className="w-4 h-4 text-blue-600 shrink-0" />
+                <span className="font-semibold">
+                  Previewing v{previewVersion.versionNum}
+                </span>
+                <span
+                  className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded font-semibold text-[11px] ${
+                    previewVersion.actor === 'agent'
+                      ? 'bg-violet-100 text-violet-800'
+                      : 'bg-sky-100 text-sky-800'
+                  }`}
+                >
+                  {previewVersion.actor === 'agent' ? (
+                    <Bot className="w-3 h-3" />
+                  ) : (
+                    <User className="w-3 h-3" />
+                  )}
+                  {previewVersion.actor === 'agent' ? 'MCP Agent' : 'Human'}
+                </span>
+                <span className="text-blue-800/90 truncate max-w-[300px]">
+                  {previewVersion.summary}
+                </span>
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setShowPreviewDiff((v) => !v)}
+                  className={`px-2 py-1 rounded-md text-xs font-medium border cursor-pointer ${
+                    showPreviewDiff
+                      ? 'bg-amber-100 text-amber-900 border-amber-300'
+                      : 'bg-white text-slate-700 border-slate-300'
+                  }`}
+                >
+                  Diff Overlay: {showPreviewDiff ? 'ON' : 'OFF'}
+                </button>
+                {previewVersion.versionNum !== snapshot.currentVersionNum && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void runAction(async () => {
+                        const res = await restoreVersionApi(
+                          sessionId,
+                          activeProject.id,
+                          previewVersion.id
+                        );
+                        exitVersionPreview();
+                        setEditorTarget(null);
+                        showToast(
+                          `Restored v${previewVersion.versionNum} as new v${res.newVersion.versionNum}`
+                        );
+                      });
+                    }}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-blue-600 text-white font-medium hover:bg-blue-700 cursor-pointer"
+                  >
+                    <RotateCcw className="w-3 h-3" />
+                    Restore v{previewVersion.versionNum}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => {
+                    void runAction(async () => {
+                      const branched = await branchVersionApi(
+                        sessionId,
+                        activeProject.id,
+                        previewVersion.id
+                      );
+                      exitVersionPreview();
+                      setEditorTarget(null);
+                      setShowHistory(false);
+                      showToast(`Branched into "${branched.name}"`);
+                    });
+                  }}
+                  className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-white border border-slate-300 text-slate-700 font-medium hover:border-blue-500 cursor-pointer"
+                >
+                  <GitBranch className="w-3 h-3" />
+                  Branch
+                </button>
+                <button
+                  type="button"
+                  onClick={exitVersionPreview}
+                  className="px-2 py-1 rounded-md bg-white border border-slate-300 text-slate-700 font-medium hover:bg-slate-100 cursor-pointer"
+                >
+                  Exit Preview
+                </button>
+              </div>
+            </div>
+          )}
+
           <ScheduleGrid
-            project={activeProject}
-            blocks={blocks}
-            hotels={hotels}
+            project={
+              previewVersion
+                ? { ...activeProject, ...previewVersion.snapshot.project }
+                : activeProject
+            }
+            blocks={previewVersion ? previewVersion.snapshot.blocks : blocks}
+            hotels={previewVersion ? previewVersion.snapshot.hotels : hotels}
             displayTimezone={session.displayTimezone}
             hotelTzPolicy={session.hotelTzPolicy}
-            selectedNodes={session.selectedNodes}
-            editorTarget={editorTarget}
+            selectedNodes={previewVersion ? [] : session.selectedNodes}
+            editorTarget={previewVersion ? null : editorTarget}
             multiSelectMode={multiSelectMode}
+            readOnly={Boolean(previewVersion)}
+            previewDiff={previewVersion && showPreviewDiff ? previewVersion.diff : null}
             onSelectBlock={handleSelectBlock}
             onSelectHotel={handleSelectHotel}
             onAddHotelClick={(slot: HotelSlot, localDate: string) =>
@@ -658,27 +908,92 @@ export default function App() {
           }`}
         >
           <MapPanel
-            project={activeProject}
-            blocks={blocks}
-            hotels={hotels}
-            selectedNodes={session.selectedNodes}
+            project={
+              previewVersion
+                ? { ...activeProject, ...previewVersion.snapshot.project }
+                : activeProject
+            }
+            blocks={previewVersion ? previewVersion.snapshot.blocks : blocks}
+            hotels={previewVersion ? previewVersion.snapshot.hotels : hotels}
+            selectedNodes={previewVersion ? [] : session.selectedNodes}
             travelMode={travelMode}
             mapWidthPct={Math.round(100 - leftPct)}
             onResizeMapWidthPct={(mapPct) => setAndPersistLeftPct(100 - mapPct)}
             onChangeTravelMode={setTravelMode}
-            onUpdateSelectedNodes={updateSelectedNodes}
+            onUpdateSelectedNodes={previewVersion ? () => {} : updateSelectedNodes}
           />
 
-          <EditPanel
-            project={activeProject}
-            projectsCount={projects.length}
-            blocks={blocks}
-            hotels={hotels}
-            displayTimezone={session.displayTimezone}
-            tripRefMs={tripRefMs}
-            selectedNodes={session.selectedNodes}
-            target={editorTarget}
-            onChangeTarget={setEditorTarget}
+          {showHistory ? (
+            <HistoryPanel
+              versions={versions}
+              loading={loadingVersions}
+              filter={historyFilter}
+              blockFilter={historyBlockFilter}
+              previewVersion={previewVersion}
+              currentVersionNum={snapshot.currentVersionNum}
+              onChangeFilter={setHistoryFilter}
+              onClearBlockFilter={() => setHistoryBlockFilter(null)}
+              onSelectVersion={handleSelectVersionPreview}
+              onExitPreview={exitVersionPreview}
+              onSaveCheckpoint={async (checkpointName, versionId) => {
+                await runAction(async () => {
+                  const saved = await saveCheckpointApi(sessionId, activeProject.id, {
+                    checkpointName,
+                    versionId,
+                  });
+                  await refreshVersions();
+                  if (previewVersion && previewVersion.id === saved.id) {
+                    setPreviewVersion({ ...previewVersion, checkpointName: saved.checkpointName });
+                  }
+                  showToast(
+                    saved.checkpointName
+                      ? `Saved checkpoint "${saved.checkpointName}" on v${saved.versionNum}`
+                      : `Cleared checkpoint on v${saved.versionNum}`
+                  );
+                });
+              }}
+              onRestoreVersion={async (versionId) => {
+                await runAction(async () => {
+                  const res = await restoreVersionApi(sessionId, activeProject.id, versionId);
+                  exitVersionPreview();
+                  setEditorTarget(null);
+                  await refreshVersions();
+                  showToast(
+                    `Restored v${res.restoredVersion.versionNum} as new v${res.newVersion.versionNum}`
+                  );
+                });
+              }}
+              onBranchVersion={async (versionId) => {
+                await runAction(async () => {
+                  const branched = await branchVersionApi(sessionId, activeProject.id, versionId);
+                  exitVersionPreview();
+                  setEditorTarget(null);
+                  setShowHistory(false);
+                  showToast(`Branched into "${branched.name}"`);
+                });
+              }}
+              onClose={() => {
+                setShowHistory(false);
+                exitVersionPreview();
+                setHistoryBlockFilter(null);
+              }}
+            />
+          ) : (
+            <EditPanel
+              project={activeProject}
+              projectsCount={projects.length}
+              blocks={blocks}
+              hotels={hotels}
+              displayTimezone={session.displayTimezone}
+              tripRefMs={tripRefMs}
+              selectedNodes={session.selectedNodes}
+              target={editorTarget}
+              onChangeTarget={setEditorTarget}
+              onOpenBlockHistory={(blk) => {
+                setHistoryFilter('all');
+                setHistoryBlockFilter({ id: blk.id, topic: blk.topic });
+                setShowHistory(true);
+              }}
             onCreateBlock={async (input) => {
               await runAction(async () => {
                 const created = await createBlockApi(sessionId, activeProject.id, input);
@@ -741,8 +1056,9 @@ export default function App() {
                 showToast('Project deleted');
               });
             }}
-            onToggleMapNode={(nodeKey) => toggleNodeInOrder(nodeKey, true)}
-          />
+              onToggleMapNode={(nodeKey) => toggleNodeInOrder(nodeKey, true)}
+            />
+          )}
         </aside>
       </main>
 

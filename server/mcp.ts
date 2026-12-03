@@ -5,14 +5,18 @@ import {
   createProject,
   deleteBlock,
   deleteDayHotel,
+  ensureBaselineVersion,
   ensureSession,
   getBlock,
   getHotel,
   getProject,
   listBlocks,
   listHotels,
+  listProjectVersions,
   listProjects,
+  recordProjectVersion,
   replaceProjectPlan,
+  restoreProjectVersion,
   sanitizeSessionId,
   updateBlock,
   updateSessionState,
@@ -362,6 +366,7 @@ export function createTripPlannerMcpServer(defaultSessionId?: string): McpServer
         startDate: args.startDate,
         numDays: args.numDays ?? 3,
         switchTo: args.switchTo ?? true,
+        actor: 'agent',
       });
       broadcastSessionUpdate(sid, 'mcp:create_project');
       return jsonText({ sessionId: sid, created: project });
@@ -480,6 +485,7 @@ export function createTripPlannerMcpServer(defaultSessionId?: string): McpServer
           timezone: tz,
         });
 
+        ensureBaselineVersion(project.id);
         const created = createBlock({
           projectId: project.id,
           kind: (args.kind ?? 'activity') as BlockKind,
@@ -496,6 +502,10 @@ export function createTripPlannerMcpServer(defaultSessionId?: string): McpServer
           costEstimate: args.costEstimate ?? '',
           notes: args.notes ?? '',
           updatedBy: 'agent',
+        });
+        recordProjectVersion(project.id, {
+          actor: 'agent',
+          action: 'mcp:create_block',
         });
         broadcastSessionUpdate(sid, 'mcp:create_block');
         const blocks = listBlocks(project.id);
@@ -583,6 +593,7 @@ export function createTripPlannerMcpServer(defaultSessionId?: string): McpServer
           endUtc = computed.endUtc;
         }
 
+        ensureBaselineVersion(project.id);
         const updated = updateBlock(targetId, {
           startUtc,
           endUtc,
@@ -600,6 +611,10 @@ export function createTripPlannerMcpServer(defaultSessionId?: string): McpServer
           updatedBy: 'agent',
         });
 
+        recordProjectVersion(project.id, {
+          actor: 'agent',
+          action: 'mcp:augment_block',
+        });
         broadcastSessionUpdate(sid, 'mcp:augment_block');
         const blocks = listBlocks(project.id);
         const hotels = listHotels(project.id);
@@ -633,8 +648,15 @@ export function createTripPlannerMcpServer(defaultSessionId?: string): McpServer
       if (!proj || proj.sessionId !== sid) {
         return jsonText({ deleted: false, error: 'Block does not belong to this session' });
       }
+      ensureBaselineVersion(proj.id);
       const res = deleteBlock(blockId);
-      if (res.deleted) broadcastSessionUpdate(sid, 'mcp:delete_block');
+      if (res.deleted) {
+        recordProjectVersion(proj.id, {
+          actor: 'agent',
+          action: 'mcp:delete_block',
+        });
+        broadcastSessionUpdate(sid, 'mcp:delete_block');
+      }
       return jsonText({ sessionId: sid, deleted: res.deleted, blockId });
     }
   );
@@ -678,6 +700,7 @@ export function createTripPlannerMcpServer(defaultSessionId?: string): McpServer
         return jsonText({ error: `Project "${targetId}" not found in session "${sid}".` });
       }
       try {
+        ensureBaselineVersion(project.id);
         const hotel = upsertDayHotel({
           projectId: project.id,
           slot: args.slot as HotelSlot,
@@ -690,6 +713,10 @@ export function createTripPlannerMcpServer(defaultSessionId?: string): McpServer
           lat: args.lat ?? null,
           lng: args.lng ?? null,
           notes: args.notes,
+        });
+        recordProjectVersion(project.id, {
+          actor: 'agent',
+          action: 'mcp:set_day_hotel',
         });
         broadcastSessionUpdate(sid, 'mcp:set_day_hotel');
         return jsonText({ sessionId: sid, hotel });
@@ -717,8 +744,15 @@ export function createTripPlannerMcpServer(defaultSessionId?: string): McpServer
       if (!proj || proj.sessionId !== sid) {
         return jsonText({ deleted: false, error: 'Hotel does not belong to this session' });
       }
+      ensureBaselineVersion(proj.id);
       const res = deleteDayHotel(hotelId);
-      if (res.deleted) broadcastSessionUpdate(sid, 'mcp:remove_day_hotel');
+      if (res.deleted) {
+        recordProjectVersion(proj.id, {
+          actor: 'agent',
+          action: 'mcp:remove_day_hotel',
+        });
+        broadcastSessionUpdate(sid, 'mcp:remove_day_hotel');
+      }
       return jsonText({ sessionId: sid, deleted: res.deleted, hotelId });
     }
   );
@@ -837,6 +871,66 @@ export function createTripPlannerMcpServer(defaultSessionId?: string): McpServer
           hotelsCreated: result.hotels.length,
           blocksCreated: result.blocks.length,
         });
+      } catch (err) {
+        return jsonText({ error: (err as Error).message });
+      }
+    }
+  );
+
+  // --- Version History Tools ---
+
+  server.tool(
+    'list_project_versions',
+    'List the edit history / versions of a project, showing whether each edit was made by the human user or an MCP agent.',
+    {
+      sessionId: z.string().optional().describe('User Session Key'),
+      projectId: z.string().optional().describe('Optional project ID; defaults to active project'),
+      actor: z.enum(['user', 'agent']).optional().describe('Optional filter by actor'),
+      limit: z.number().int().min(1).max(100).optional().describe('Max versions to return (default 25)'),
+    },
+    async (args) => {
+      const resolved = resolveTargetSessionId(args.sessionId, scopedSessionId);
+      if ('error' in resolved) return jsonText({ error: resolved.error });
+      const sid = resolved.sessionId;
+
+      const sess = ensureSession(sid);
+      const targetId = args.projectId ?? sess.activeProjectId;
+      const project = getProject(targetId);
+      if (!project || project.sessionId !== sid) {
+        return jsonText({ error: `Project "${targetId}" not found in session "${sid}".` });
+      }
+
+      const versions = listProjectVersions(project.id, {
+        actor: args.actor,
+        limit: args.limit ?? 25,
+      });
+      return jsonText({ sessionId: sid, projectId: project.id, versions });
+    }
+  );
+
+  server.tool(
+    'restore_project_version',
+    'Non-destructively restore a project to a prior versionId (creates a new version preserving full history).',
+    {
+      sessionId: z.string().optional().describe('User Session Key'),
+      projectId: z.string().optional().describe('Optional project ID; defaults to active project'),
+      versionId: z.string().describe('Version ID from list_project_versions'),
+    },
+    async (args) => {
+      const resolved = resolveTargetSessionId(args.sessionId, scopedSessionId);
+      if ('error' in resolved) return jsonText({ error: resolved.error });
+      const sid = resolved.sessionId;
+
+      const sess = ensureSession(sid);
+      const targetId = args.projectId ?? sess.activeProjectId;
+      const project = getProject(targetId);
+      if (!project || project.sessionId !== sid) {
+        return jsonText({ error: `Project "${targetId}" not found in session "${sid}".` });
+      }
+      try {
+        const res = restoreProjectVersion(project.id, args.versionId, 'agent');
+        broadcastSessionUpdate(sid, 'mcp:restore_version');
+        return jsonText({ sessionId: sid, ...res });
       } catch (err) {
         return jsonText({ error: (err as Error).message });
       }

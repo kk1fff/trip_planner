@@ -8,7 +8,8 @@ import {
   utcMsToZonedParts,
   zonedLocalToUtcMs,
 } from '../shared/timezone.js';
-import type { DayHotel, Project, TripBlock } from '../shared/types.js';
+import { computeVersionDiff, summarizeVersionDiff } from '../shared/versioning.js';
+import type { DayHotel, Project, ProjectVersionSnapshot, TripBlock } from '../shared/types.js';
 
 test('IANA timezone conversion and midnight block splitting', () => {
   const startUtc = zonedLocalToUtcMs('2026-05-14', 9 * 60, 'Asia/Tokyo');
@@ -246,4 +247,94 @@ test('Multi-day Transition endpoints resolve to each day’s Start/End hotels in
   assert.equal(d2Res.from.source, 'Day Start Hotel');
   assert.equal(d2Res.to.label, 'Fushimi Inari');
   assert.equal(d2Res.to.source, 'Next Block');
+});
+
+test('Version diff engine tracks added, modified, and removed blocks/hotels accurately', () => {
+  const b1: TripBlock = {
+    id: 'blk_a',
+    projectId: 'proj_1',
+    kind: 'activity',
+    startUtc: zonedLocalToUtcMs('2026-05-14', 540, 'Asia/Tokyo'),
+    endUtc: zonedLocalToUtcMs('2026-05-14', 660, 'Asia/Tokyo'),
+    topic: 'Senso-ji',
+    location: 'Asakusa',
+    address: '',
+    lat: 35.7148,
+    lng: 139.7967,
+    category: 'sightseeing',
+    travelMode: 'transit',
+    durationText: '',
+    costEstimate: '',
+    notes: 'Original note',
+    updatedBy: 'user',
+    createdAt: '',
+    updatedAt: '',
+  };
+  const b2: TripBlock = {
+    ...b1,
+    id: 'blk_b',
+    startUtc: zonedLocalToUtcMs('2026-05-14', 720, 'Asia/Tokyo'),
+    endUtc: zonedLocalToUtcMs('2026-05-14', 840, 'Asia/Tokyo'),
+    topic: 'Tsukiji Market',
+  };
+  const b3: TripBlock = {
+    ...b1,
+    id: 'blk_c',
+    startUtc: zonedLocalToUtcMs('2026-05-14', 900, 'Asia/Tokyo'),
+    endUtc: zonedLocalToUtcMs('2026-05-14', 1020, 'Asia/Tokyo'),
+    topic: 'teamLab Planets',
+    updatedBy: 'agent',
+  };
+
+  const prevSnap: ProjectVersionSnapshot = {
+    project: { name: 'Tokyo', description: '', homeTimezone: 'Asia/Tokyo', dates: ['2026-05-14'] },
+    blocks: [b1, b2],
+    hotels: [],
+  };
+  const nextSnap: ProjectVersionSnapshot = {
+    project: { name: 'Tokyo', description: '', homeTimezone: 'Asia/Tokyo', dates: ['2026-05-14'] },
+    blocks: [{ ...b1, notes: 'Agent enriched note', updatedBy: 'agent' }, b3],
+    hotels: [],
+  };
+
+  const diff = computeVersionDiff(prevSnap, nextSnap);
+  assert.equal(diff.addedCount, 1);
+  assert.equal(diff.modifiedCount, 1);
+  assert.equal(diff.removedCount, 1);
+  assert.equal(diff.blocks.find((d) => d.id === 'blk_c')?.status, 'added');
+  assert.equal(diff.blocks.find((d) => d.id === 'blk_b')?.status, 'removed');
+  const mod = diff.blocks.find((d) => d.id === 'blk_a');
+  assert.equal(mod?.status, 'modified');
+  assert.equal(mod?.changes?.[0].field, 'notes');
+  assert.match(summarizeVersionDiff('mcp:augment_block', diff), /\+1 blocks/);
+
+  // Coordinate-only update on a block and address/coordinate update on a hotel must be detected
+  const hotelBefore: DayHotel = {
+    id: 'htl_1',
+    projectId: 'proj_1',
+    slot: 'start',
+    localDate: '2026-05-14',
+    localTimezone: 'Asia/Tokyo',
+    localTime: '08:30',
+    instantUtc: null,
+    name: 'Conrad Tokyo',
+    location: 'Shiodome',
+    address: '',
+    lat: null,
+    lng: null,
+    notes: '',
+    updatedAt: '',
+  };
+  const coordDiff = computeVersionDiff(
+    { ...prevSnap, blocks: [b1], hotels: [hotelBefore] },
+    {
+      ...prevSnap,
+      blocks: [{ ...b1, lat: 35.715, lng: 139.797 }],
+      hotels: [{ ...hotelBefore, address: '1-9-1 Higashi-Shinbashi', lat: 35.6628, lng: 139.7611 }],
+    }
+  );
+  assert.equal(coordDiff.modifiedCount, 2);
+  assert.equal(coordDiff.blocks[0].changes?.[0].field, 'coordinates');
+  assert.equal(coordDiff.hotels[0].changes?.some((c) => c.field === 'address'), true);
+  assert.equal(coordDiff.hotels[0].changes?.some((c) => c.field === 'coordinates'), true);
 });
