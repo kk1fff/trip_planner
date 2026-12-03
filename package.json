@@ -23,6 +23,7 @@
     "zod": "^3.25.0"
   },
   "devDependencies": {
+    "@maplibre/maplibre-gl-leaflet": "^0.1.4",
     "@tailwindcss/vite": "^4.1.0",
     "@types/cors": "^2.8.17",
     "@types/express": "^5.0.1",
@@ -32,6 +33,7 @@
     "@types/react-dom": "^19.1.2",
     "@vitejs/plugin-react": "^4.4.1",
     "concurrently": "^9.1.2",
+    "maplibre-gl": "^6.20.0",
     "tailwindcss": "^4.1.0",
     "tsx": "^4.19.3",
     "typescript": "^5.8.3",

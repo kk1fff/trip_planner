@@ -1,5 +1,8 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import L from 'leaflet';
+import { setWorkerUrl } from 'maplibre-gl';
+import maplibreWorkerUrl from 'maplibre-gl/dist/maplibre-gl-worker.mjs?url';
+import { maplibreGL } from '@maplibre/maplibre-gl-leaflet';
 import {
   ArrowLeftRight,
   Bike,
@@ -22,6 +25,22 @@ import {
   buildGoogleMapsPlaceUrl,
   utcMsToZonedParts,
 } from '../../shared/timezone';
+
+setWorkerUrl(maplibreWorkerUrl);
+
+const OPENFREEMAP_LIBERTY_STYLE = 'https://tiles.openfreemap.org/styles/liberty';
+
+function supportsWebGL2(): boolean {
+  try {
+    const canvas = document.createElement('canvas');
+    const gl = canvas.getContext('webgl2');
+    if (!gl) return false;
+    gl.getExtension('WEBGL_lose_context')?.loseContext();
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 export interface MapNode {
   key: string;
@@ -217,7 +236,7 @@ export const MapPanel: React.FC<MapPanelProps> = ({
     [selectedWithCoords]
   );
 
-  // Initialize Leaflet map once with clean CartoDB Voyager (@2x retina) basemap
+  // Initialize Leaflet map once with free OpenFreeMap Liberty vector tiles via MapLibre GL
   useEffect(() => {
     const container = mapContainerRef.current;
     if (!container || mapRef.current) return;
@@ -225,17 +244,65 @@ export const MapPanel: React.FC<MapPanelProps> = ({
     const map = L.map(container, {
       center: [35.6812, 139.7671],
       zoom: 12,
+      minZoom: 1,
+      maxZoom: 19,
+      maxBounds: [
+        [-85, -Infinity],
+        [85, Infinity],
+      ],
+      maxBoundsViscosity: 1,
       zoomControl: false,
       scrollWheelZoom: true,
       wheelDebounceTime: 40,
       wheelPxPerZoomLevel: 60,
     });
 
-    L.tileLayer('https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png', {
-      maxZoom: 20,
-      subdomains: 'abcd',
-      attribution: '&copy; OpenStreetMap contributors &copy; CARTO',
-    }).addTo(map);
+    const addOsmFallback = () => {
+      L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
+        maxZoom: 19,
+        attribution: '&copy; OpenStreetMap contributors',
+      }).addTo(map);
+    };
+
+    let glLayer: L.MaplibreGL | null = null;
+    if (supportsWebGL2()) {
+      const candidate = maplibreGL({
+        style: OPENFREEMAP_LIBERTY_STYLE,
+      });
+      try {
+        candidate.addTo(map);
+        glLayer = candidate;
+        const glMap = candidate.getMaplibreMap();
+        let styleLoaded = false;
+        let fellBack = false;
+        glMap?.once('load', () => {
+          styleLoaded = true;
+        });
+        glMap?.on('error', () => {
+          if (styleLoaded || fellBack || mapRef.current !== map) return;
+          fellBack = true;
+          try {
+            map.removeLayer(candidate);
+          } catch {
+            // ignore cleanup error
+          }
+          glLayer = null;
+          addOsmFallback();
+        });
+      } catch {
+        // Ensure any partially-attached layer is cleaned up before adding raster fallback
+        try {
+          if (map.hasLayer(candidate)) {
+            map.removeLayer(candidate);
+          }
+        } catch {
+          // ignore cleanup error
+        }
+        addOsmFallback();
+      }
+    } else {
+      addOsmFallback();
+    }
 
     const group = L.layerGroup().addTo(map);
     map.on('zoomend', () => setZoomLevel(map.getZoom()));
@@ -250,9 +317,13 @@ export const MapPanel: React.FC<MapPanelProps> = ({
 
     return () => {
       ro.disconnect();
-      map.remove();
-      mapRef.current = null;
-      layerGroupRef.current = null;
+      void glLayer;
+      try {
+        map.remove();
+      } finally {
+        mapRef.current = null;
+        layerGroupRef.current = null;
+      }
     };
   }, []);
 
