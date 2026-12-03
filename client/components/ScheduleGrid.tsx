@@ -56,7 +56,9 @@ interface ScheduleGridProps {
   previewDiff?: VersionDiff | null;
   onChangeZoomPct?: (nextPct: number) => void;
   onSelectBlock: (block: TripBlock, additive: boolean) => void;
+  onDoubleClickBlock?: (block: TripBlock) => void;
   onSelectHotel: (hotel: DayHotel, additive: boolean) => void;
+  onDoubleClickHotel?: (hotel: DayHotel) => void;
   onAddHotelClick: (slot: HotelSlot, localDate: string) => void;
   onEmptySlotClick: (dateStr: string, hour: number) => void;
   onMoveBlock: (blockId: string, newStartUtc: number, newEndUtc: number) => void;
@@ -164,7 +166,9 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
   previewDiff = null,
   onChangeZoomPct,
   onSelectBlock,
+  onDoubleClickBlock,
   onSelectHotel,
+  onDoubleClickHotel,
   onAddHotelClick,
   onEmptySlotClick,
   onMoveBlock,
@@ -877,6 +881,10 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
                               multiSelectMode || e.shiftKey || e.metaKey || e.ctrlKey;
                             onSelectHotel(hotel, additive);
                           }}
+                          onDoubleClick={() => {
+                            if (readOnly) return;
+                            onDoubleClickHotel?.(hotel);
+                          }}
                           className={`rounded-lg border px-2 py-1.5 ${readOnly ? '' : 'cursor-pointer'} bg-white transition flex items-center justify-between gap-1.5 ${
                             hDiff === 'added'
                               ? 'border-emerald-500 ring-2 ring-emerald-500/35 bg-emerald-50/40'
@@ -1101,6 +1109,10 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
                           data-testid={`block-seg-${b.id}-${seg.dateStr}`}
                           data-block-id={b.id}
                           onPointerDown={(e) => handleSegmentPointerDown(e, seg)}
+                          onDoubleClick={(e) => {
+                            if (readOnly || (e.target as HTMLElement).closest('button')) return;
+                            onDoubleClickBlock?.(b);
+                          }}
                           style={{ top: top + topOffset, height }}
                           className={`schedule-block-draggable absolute left-2 right-2 ${radiusClass} border border-dashed px-2 py-0.5 ${
                             readOnly ? '' : 'cursor-grab active:cursor-grabbing'
@@ -1188,6 +1200,10 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
                         data-testid={`block-seg-${b.id}-${seg.dateStr}`}
                         data-block-id={b.id}
                         onPointerDown={(e) => handleSegmentPointerDown(e, seg)}
+                        onDoubleClick={(e) => {
+                          if (readOnly || (e.target as HTMLElement).closest('button')) return;
+                          onDoubleClickBlock?.(b);
+                        }}
                         style={{ top: top + topOffset, height }}
                         className={`schedule-block-draggable absolute left-1.5 right-1.5 ${radiusClass} bg-white border border-l-4 ${borderAccent} px-2 py-1 ${
                           readOnly ? '' : 'cursor-grab active:cursor-grabbing'
@@ -1408,6 +1424,10 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
                             const additive =
                               multiSelectMode || e.shiftKey || e.metaKey || e.ctrlKey;
                             onSelectHotel(hotel, additive);
+                          }}
+                          onDoubleClick={() => {
+                            if (readOnly) return;
+                            onDoubleClickHotel?.(hotel);
                           }}
                           className={`rounded-lg border px-2 py-1.5 ${readOnly ? '' : 'cursor-pointer'} bg-white transition flex items-center justify-between gap-1.5 ${
                             hDiff === 'added'
