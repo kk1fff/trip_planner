@@ -1,0 +1,13 @@
+services:
+  trip-planner:
+    build: .
+    container_name: trip-planner-mcp
+    ports:
+      - "3001:3001"
+    environment:
+      - PORT=3001
+      - DATA_DIR=/app/data
+    volumes:
+      # Persist SQLite database cleanly inside this single folder
+      - ./data:/app/data
+    restart: unless-stopped
