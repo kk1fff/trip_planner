@@ -1,5 +1,6 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Check, Copy, Link2, Terminal, X } from 'lucide-react';
+import { sanitizeClientSessionKey } from '../api';
 
 interface McpConnectModalProps {
   sessionId: string;
@@ -14,9 +15,20 @@ export const McpConnectModal: React.FC<McpConnectModalProps> = ({
 }) => {
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [joinInput, setJoinInput] = useState('');
+  const copyTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      if (copyTimerRef.current) window.clearTimeout(copyTimerRef.current);
+    };
+  }, [onClose]);
 
   const origin = window.location.origin;
-  // In Vite dev (port 5173) or Docker/prod (3001), /mcp works through same origin or directly on 3001
   const mcpBaseUrl =
     window.location.port === '5173' ? 'http://localhost:3001/mcp' : `${origin}/mcp`;
   const scopedMcpUrl = `${mcpBaseUrl}?session=${encodeURIComponent(sessionId)}`;
@@ -42,7 +54,8 @@ export const McpConnectModal: React.FC<McpConnectModalProps> = ({
       // ignore clipboard errors in headless environments
     }
     setCopiedKey(id);
-    setTimeout(() => setCopiedKey(null), 1800);
+    if (copyTimerRef.current) window.clearTimeout(copyTimerRef.current);
+    copyTimerRef.current = window.setTimeout(() => setCopiedKey(null), 1800);
   };
 
   return (
@@ -60,6 +73,7 @@ export const McpConnectModal: React.FC<McpConnectModalProps> = ({
             <h3 className="font-semibold text-sm text-slate-900">Connect an AI Agent via MCP</h3>
           </div>
           <button
+            type="button"
             onClick={onClose}
             className="p-1 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-100 cursor-pointer"
           >
@@ -68,7 +82,6 @@ export const McpConnectModal: React.FC<McpConnectModalProps> = ({
         </div>
 
         <div className="p-5 space-y-4 text-xs text-slate-700">
-          {/* Session Key */}
           <div className="space-y-1.5">
             <div className="font-semibold text-slate-900">1. Your Isolated Session Key</div>
             <p className="text-slate-500">
@@ -76,12 +89,13 @@ export const McpConnectModal: React.FC<McpConnectModalProps> = ({
               and selected map stops without affecting other users.
             </p>
             <div className="flex items-center gap-2">
-              <code className="flex-1 px-3 py-2 rounded-lg bg-slate-100 border border-slate-200 font-mono text-sm font-semibold text-slate-900">
+              <code className="flex-1 px-3 py-2 rounded-lg bg-slate-100 border border-slate-200 font-mono text-sm font-semibold text-slate-900 truncate">
                 {sessionId}
               </code>
               <button
+                type="button"
                 onClick={() => copyText('key', sessionId)}
-                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-blue-600 text-white font-medium hover:bg-blue-700 cursor-pointer"
+                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-blue-600 text-white font-medium hover:bg-blue-700 cursor-pointer shrink-0"
               >
                 {copiedKey === 'key' ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
                 {copiedKey === 'key' ? 'Copied' : 'Copy Key'}
@@ -89,7 +103,6 @@ export const McpConnectModal: React.FC<McpConnectModalProps> = ({
             </div>
           </div>
 
-          {/* MCP Streamable HTTP Endpoint */}
           <div className="space-y-1.5">
             <div className="font-semibold text-slate-900">2. MCP Server Endpoint (Streamable HTTP)</div>
             <div className="flex items-center gap-2">
@@ -97,6 +110,7 @@ export const McpConnectModal: React.FC<McpConnectModalProps> = ({
                 {scopedMcpUrl}
               </code>
               <button
+                type="button"
                 onClick={() => copyText('url', scopedMcpUrl)}
                 className="inline-flex items-center gap-1 px-3 py-2 rounded-lg bg-slate-900 text-white font-medium hover:bg-slate-800 cursor-pointer shrink-0"
               >
@@ -106,7 +120,6 @@ export const McpConnectModal: React.FC<McpConnectModalProps> = ({
             </div>
           </div>
 
-          {/* Client Config */}
           <div className="space-y-1.5">
             <div className="flex items-center justify-between">
               <span className="font-semibold text-slate-900 flex items-center gap-1.5">
@@ -114,6 +127,7 @@ export const McpConnectModal: React.FC<McpConnectModalProps> = ({
                 MCP Client Config Snippet
               </span>
               <button
+                type="button"
                 onClick={() => copyText('cfg', mcpConfigJson)}
                 className="text-blue-600 hover:underline font-medium cursor-pointer"
               >
@@ -125,11 +139,11 @@ export const McpConnectModal: React.FC<McpConnectModalProps> = ({
             </pre>
           </div>
 
-          {/* Prompt Paste */}
           <div className="space-y-1.5">
             <div className="flex items-center justify-between">
               <span className="font-semibold text-slate-900">Quick Agent Prompt</span>
               <button
+                type="button"
                 onClick={() => copyText('prompt', promptHint)}
                 className="text-blue-600 hover:underline font-medium cursor-pointer"
               >
@@ -141,15 +155,15 @@ export const McpConnectModal: React.FC<McpConnectModalProps> = ({
             </div>
           </div>
 
-          {/* Join existing session */}
           <div className="pt-2 border-t border-slate-200 space-y-1.5">
             <div className="font-semibold text-slate-900">Open Existing Session Key</div>
             <form
               className="flex gap-2"
               onSubmit={(e) => {
                 e.preventDefault();
-                if (joinInput.trim()) {
-                  onSwitchSession(joinInput.trim());
+                const clean = sanitizeClientSessionKey(joinInput);
+                if (clean) {
+                  onSwitchSession(clean);
                   onClose();
                 }
               }}
@@ -158,7 +172,7 @@ export const McpConnectModal: React.FC<McpConnectModalProps> = ({
                 type="text"
                 value={joinInput}
                 onChange={(e) => setJoinInput(e.target.value)}
-                placeholder="Paste another session key (e.g. sess_a1b2c3d4)"
+                placeholder="Paste another session key (e.g. sess_...)"
                 className="flex-1 px-3 py-1.5 rounded-lg border border-slate-300 text-xs focus:outline-none focus:border-blue-500"
               />
               <button

@@ -132,6 +132,9 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
       lo = Math.min(lo, Math.floor(seg.startMin / 60));
       hi = Math.max(hi, Math.ceil(seg.endMin / 60));
     }
+    for (const list of segMap.values()) {
+      list.sort((a, b) => a.startMin - b.startMin);
+    }
 
     lo = Math.max(0, lo);
     hi = Math.min(24, Math.max(lo + 12, hi));
@@ -314,9 +317,7 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
 
           {/* Day Columns */}
           {dates.map((dateStr) => {
-            const segs = (segmentsByDate.get(dateStr) ?? []).sort(
-              (a, b) => a.startMin - b.startMin
-            );
+            const segs = segmentsByDate.get(dateStr) ?? [];
 
             return (
               <div
@@ -446,7 +447,7 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
                         </span>
                         <div className="flex items-center gap-1 shrink-0">
                           {b.updatedBy === 'agent' && (
-                            <span className="text-[10px] px-1 py-0.2 rounded bg-violet-100 text-violet-700 font-semibold">
+                            <span className="text-[10px] px-1 py-0.5 rounded bg-violet-100 text-violet-700 font-semibold">
                               MCP
                             </span>
                           )}

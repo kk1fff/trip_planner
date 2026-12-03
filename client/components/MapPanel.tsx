@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import L from 'leaflet';
 import {
   ArrowLeftRight,
@@ -44,6 +44,12 @@ const TRAVEL_MODES: Array<{ id: TravelMode; label: string }> = [
   { id: 'bicycling', label: 'Bike' },
 ];
 
+function safeTooltipEl(text: string): HTMLElement {
+  const el = document.createElement('span');
+  el.textContent = text;
+  return el;
+}
+
 export const MapPanel: React.FC<MapPanelProps> = ({
   project,
   blocks,
@@ -56,10 +62,12 @@ export const MapPanel: React.FC<MapPanelProps> = ({
   const mapContainerRef = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<L.Map | null>(null);
   const layerGroupRef = useRef<L.LayerGroup | null>(null);
+  const onUpdateRef = useRef(onUpdateSelectedNodes);
+  onUpdateRef.current = onUpdateSelectedNodes;
+
   const [zoomLevel, setZoomLevel] = useState<number>(12);
   const [osrmRoute, setOsrmRoute] = useState<OsrmRouteResult | null>(null);
 
-  // Build map lookup of all selectable nodes (activity blocks + daily hotels)
   const { nodeByKey, allNodes } = useMemo(() => {
     const map = new Map<string, MapNode>();
     const list: MapNode[] = [];
@@ -106,6 +114,11 @@ export const MapPanel: React.FC<MapPanelProps> = ({
     [orderedSelected]
   );
 
+  const selectedCoordsKey = useMemo(
+    () => selectedWithCoords.map((n) => `${n.lat!.toFixed(5)},${n.lng!.toFixed(5)}`).join(';'),
+    [selectedWithCoords]
+  );
+
   // Initialize Leaflet map once
   useEffect(() => {
     const container = mapContainerRef.current;
@@ -114,7 +127,7 @@ export const MapPanel: React.FC<MapPanelProps> = ({
     const map = L.map(container, {
       center: [35.6812, 139.7671],
       zoom: 12,
-      zoomControl: false, // we render our own custom crisp + / - / Fit / Reset bar
+      zoomControl: false,
     });
 
     L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
@@ -128,7 +141,6 @@ export const MapPanel: React.FC<MapPanelProps> = ({
     mapRef.current = map;
     layerGroupRef.current = group;
 
-    // Keep Leaflet properly sized whenever the split-pane resizer moves!
     const ro = new ResizeObserver(() => {
       map.invalidateSize({ animate: false });
     });
@@ -142,13 +154,11 @@ export const MapPanel: React.FC<MapPanelProps> = ({
     };
   }, []);
 
-  // Fetch OSRM route preview whenever selected coordinate stops or travelMode change
+  // Fetch OSRM route preview whenever actual coordinate sequence or travelMode changes
   useEffect(() => {
     let cancelled = false;
-    if (selectedWithCoords.length < 2) {
-      setOsrmRoute(null);
-      return;
-    }
+    setOsrmRoute(null);
+    if (selectedWithCoords.length < 2) return;
 
     const pts = selectedWithCoords.map((n) => ({ lat: n.lat!, lng: n.lng! }));
     fetchOsrmRouteApi(pts, travelMode).then((res) => {
@@ -158,16 +168,16 @@ export const MapPanel: React.FC<MapPanelProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [selectedWithCoords, travelMode]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedCoordsKey, travelMode]);
 
-  // Render markers and ordered route polyline on Leaflet
+  // Render markers and ordered polyline on Leaflet (safe DOM tooltips, no callback churn)
   useEffect(() => {
     const map = mapRef.current;
     const group = layerGroupRef.current;
     if (!map || !group) return;
 
     group.clearLayers();
-
     const selectedSet = new Set(selectedNodes);
 
     // 1. Ordered route polyline
@@ -185,7 +195,7 @@ export const MapPanel: React.FC<MapPanelProps> = ({
       }).addTo(group);
     }
 
-    // 2. Unselected context pins (click to append to visit order)
+    // 2. Unselected context pins
     allNodes.forEach((n) => {
       if (selectedSet.has(n.key) || n.lat === null || n.lng === null) return;
       const isHotel = n.type !== 'block';
@@ -196,13 +206,15 @@ export const MapPanel: React.FC<MapPanelProps> = ({
         iconAnchor: [8, 8],
       });
       const marker = L.marker([n.lat, n.lng], { icon }).addTo(group);
-      marker.bindTooltip(`${n.title} (click to add to order)`, { direction: 'top' });
+      marker.bindTooltip(safeTooltipEl(`${n.title} (click to add to order)`), {
+        direction: 'top',
+      });
       marker.on('click', () => {
-        onUpdateSelectedNodes([...selectedNodes, n.key]);
+        onUpdateRef.current([...selectedNodes, n.key]);
       });
     });
 
-    // 3. Ordered selected pins (#1, #2, #3...) — combine co-located stops (e.g. same Start & End hotel -> "1·4")
+    // 3. Ordered selected pins (co-located stops combined into e.g. "1·4")
     const coordGroups = new Map<string, Array<{ node: MapNode; order: number }>>();
     orderedSelected.forEach((n, idx) => {
       if (n.lat === null || n.lng === null) return;
@@ -229,16 +241,15 @@ export const MapPanel: React.FC<MapPanelProps> = ({
         zIndexOffset: 500 + entries[entries.length - 1].order,
       }).addTo(group);
       const tooltipText = entries.map((e) => `#${e.order}: ${e.node.title}`).join(' / ');
-      marker.bindTooltip(tooltipText, { direction: 'top' });
+      marker.bindTooltip(safeTooltipEl(tooltipText), { direction: 'top' });
       marker.on('click', () => {
         const removeKeys = new Set(entries.map((e) => e.node.key));
-        onUpdateSelectedNodes(selectedNodes.filter((k) => !removeKeys.has(k)));
+        onUpdateRef.current(selectedNodes.filter((k) => !removeKeys.has(k)));
       });
     });
-  }, [allNodes, orderedSelected, selectedWithCoords, selectedNodes, osrmRoute, onUpdateSelectedNodes]);
+  }, [allNodes, orderedSelected, selectedWithCoords, selectedNodes, osrmRoute]);
 
-  // Auto-fit when selection changes cleanly and has coordinates
-  const fitBounds = () => {
+  const fitBounds = useCallback(() => {
     const map = mapRef.current;
     if (!map) return;
     const pts =
@@ -252,14 +263,14 @@ export const MapPanel: React.FC<MapPanelProps> = ({
     }
     const bounds = L.latLngBounds(pts.map((p) => [p.lat!, p.lng!] as [number, number]));
     map.fitBounds(bounds, { padding: [36, 36], maxZoom: 15 });
-  };
+  }, [selectedWithCoords, allNodes]);
 
   useEffect(() => {
-    if (selectedWithCoords.length > 0) {
+    if (selectedCoordsKey) {
       fitBounds();
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectedNodes.join(',')]);
+  }, [selectedCoordsKey, project.id]);
 
   const googleMapsUrl = useMemo(() => {
     const locs = orderedSelected.map((n) => n.location).filter(Boolean);
@@ -317,19 +328,19 @@ export const MapPanel: React.FC<MapPanelProps> = ({
       <div className="p-3 space-y-2.5">
         {/* Quick Day Path + Reverse / Clear */}
         <div className="flex flex-wrap items-center justify-between gap-1.5">
-          <div className="flex flex-wrap items-center gap-1">
-            {project.dates.slice(0, 6).map((d, idx) => (
+          <div className="flex items-center gap-1 overflow-x-auto max-w-full pb-0.5">
+            {project.dates.map((d, idx) => (
               <button
                 key={d}
                 type="button"
                 onClick={() => handleSelectDayPath(d)}
-                className="px-2 py-1 rounded-md text-xs bg-slate-50 border border-slate-200 text-slate-700 hover:border-emerald-500 hover:text-emerald-700 cursor-pointer"
+                className="px-2 py-1 rounded-md text-xs bg-slate-50 border border-slate-200 text-slate-700 hover:border-emerald-500 hover:text-emerald-700 cursor-pointer shrink-0"
               >
                 Day {idx + 1}
               </button>
             ))}
           </div>
-          <div className="flex items-center gap-1">
+          <div className="flex items-center gap-1 shrink-0">
             <button
               type="button"
               onClick={() => onUpdateSelectedNodes([...selectedNodes].reverse())}
@@ -356,7 +367,6 @@ export const MapPanel: React.FC<MapPanelProps> = ({
         <div className="relative rounded-lg border border-slate-200 overflow-hidden bg-slate-100">
           <div ref={mapContainerRef} className="w-full h-[250px]" data-testid="leaflet-map" />
 
-          {/* Zoom Controls (+, -, Fit, Reset) */}
           <div className="absolute top-2 right-2 z-20 flex flex-col gap-1 bg-white/95 border border-slate-200 rounded-lg p-1 shadow-sm">
             <button
               type="button"
@@ -429,7 +439,10 @@ export const MapPanel: React.FC<MapPanelProps> = ({
                     </span>
                     <span className="max-w-[120px] truncate">{node.title}</span>
                     {node.lat === null && (
-                      <span title="No coordinates yet — click Locate in editor" className="text-amber-600">
+                      <span
+                        title="No coordinates yet — click Locate in editor"
+                        className="text-amber-600"
+                      >
                         •
                       </span>
                     )}

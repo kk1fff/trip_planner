@@ -37,6 +37,7 @@ import {
   generateSessionKey,
   getInitialSessionKey,
   patchSessionState,
+  sanitizeClientSessionKey,
   subscribeSessionEvents,
   syncUrlSession,
   updateBlockApi,
@@ -67,11 +68,11 @@ export default function App() {
   const [copiedSession, setCopiedSession] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
 
-  // Resizable split pane percentage (desktop)
   const [leftPct, setLeftPct] = useState<number>(62);
   const [isDraggingSplit, setIsDraggingSplit] = useState(false);
   const splitContainerRef = useRef<HTMLDivElement | null>(null);
   const toastTimerRef = useRef<number | null>(null);
+  const copyTimerRef = useRef<number | null>(null);
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -79,27 +80,48 @@ export default function App() {
     toastTimerRef.current = window.setTimeout(() => setToast(null), 2600);
   }, []);
 
+  const runAction = useCallback(
+    async (fn: () => Promise<void>) => {
+      try {
+        await fn();
+      } catch (err) {
+        showToast(`Error: ${(err as Error).message}`);
+      }
+    },
+    [showToast]
+  );
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+      if (copyTimerRef.current) window.clearTimeout(copyTimerRef.current);
+    };
+  }, []);
+
   // Load initial snapshot & subscribe to per-session SSE
   useEffect(() => {
     syncUrlSession(sessionId);
     let cancelled = false;
 
+    const applySnapshot = (snap: AppSnapshot, reason?: string) => {
+      if (cancelled) return;
+      if (snap.session.sessionId !== sessionId) {
+        setSessionId(snap.session.sessionId);
+      }
+      setSnapshot(snap);
+      if (reason && reason.startsWith('mcp:')) {
+        showToast(`MCP Agent updated workspace (${reason.slice(4)})`);
+      }
+    };
+
     fetchSnapshot(sessionId, browserTz)
-      .then((snap) => {
-        if (!cancelled) setSnapshot(snap);
-      })
+      .then((snap) => applySnapshot(snap))
       .catch((err) => showToast(`Failed to load session: ${(err as Error).message}`));
 
     const unsub = subscribeSessionEvents(
       sessionId,
       browserTz,
-      (snap, reason) => {
-        if (cancelled) return;
-        setSnapshot(snap);
-        if (reason && reason.startsWith('mcp:')) {
-          showToast(`MCP Agent updated workspace (${reason.slice(4)})`);
-        }
-      },
+      applySnapshot,
       (ok) => {
         if (!cancelled) setSseConnected(ok);
       }
@@ -143,26 +165,45 @@ export default function App() {
     }
     setCopiedSession(true);
     showToast(`Copied Session Key: ${sessionId}`);
-    setTimeout(() => setCopiedSession(false), 1800);
+    if (copyTimerRef.current) window.clearTimeout(copyTimerRef.current);
+    copyTimerRef.current = window.setTimeout(() => setCopiedSession(false), 1800);
   };
 
   const handleNewSession = () => {
     const fresh = generateSessionKey();
     setEditorTarget(null);
+    setSnapshot(null);
     setSessionId(fresh);
     showToast(`Started new isolated session ${fresh}`);
   };
 
   const handleSwitchSession = (nextId: string) => {
+    const clean = sanitizeClientSessionKey(nextId);
+    if (!clean) return;
     setEditorTarget(null);
-    setSessionId(nextId);
-    showToast(`Switched to session ${nextId}`);
+    setSnapshot(null);
+    setSessionId(clean);
+    showToast(`Switched to session ${clean}`);
   };
 
-  if (!snapshot) {
+  const updateSelectedNodes = useCallback(
+    (nextNodes: string[], activeBlockId?: string | null) => {
+      void runAction(async () => {
+        await patchSessionState(sessionId, {
+          selectedNodes: nextNodes,
+          ...(activeBlockId !== undefined ? { activeBlockId } : {}),
+        });
+      });
+    },
+    [sessionId, runAction]
+  );
+
+  // Never render stale snapshot from a previous session while switching
+  if (!snapshot || snapshot.session.sessionId !== sessionId) {
     return (
       <div className="min-h-screen flex items-center justify-center bg-slate-50 text-slate-600 text-sm">
-        Connecting to TripCanvas session <code className="ml-1.5 font-mono font-semibold">{sessionId}</code>…
+        Connecting to TripCanvas session{' '}
+        <code className="ml-1.5 font-mono font-semibold">{sessionId}</code>…
       </div>
     );
   }
@@ -184,72 +225,90 @@ export default function App() {
       getTimezoneOffsetMinutes(activeProject.homeTimezone, tripRefMs)) /
     60;
 
-  const updateSelectedNodes = async (nextNodes: string[], activeBlockId?: string | null) => {
-    await patchSessionState(sessionId, {
-      selectedNodes: nextNodes,
-      ...(activeBlockId !== undefined ? { activeBlockId } : {}),
-    });
-  };
-
-  const toggleNodeInOrder = async (nodeKey: string, additive: boolean, activeBlockId?: string | null) => {
+  const toggleNodeInOrder = (
+    nodeKey: string,
+    additive: boolean,
+    activeBlockId?: string | null
+  ) => {
     const cur = session.selectedNodes;
     const next = additive
       ? cur.includes(nodeKey)
         ? cur.filter((k) => k !== nodeKey)
         : [...cur, nodeKey]
       : [nodeKey];
-    await updateSelectedNodes(next, activeBlockId);
+    updateSelectedNodes(next, activeBlockId);
   };
 
-  const handleSelectBlock = async (block: TripBlock, additive: boolean) => {
+  const handleSelectBlock = (block: TripBlock, additive: boolean) => {
     setEditorTarget({ type: 'block', id: block.id });
     if (block.kind === 'activity') {
-      await toggleNodeInOrder(`blk:${block.id}`, additive, block.id);
+      toggleNodeInOrder(`blk:${block.id}`, additive, block.id);
     } else {
-      await patchSessionState(sessionId, { activeBlockId: block.id });
+      void runAction(async () => {
+        await patchSessionState(sessionId, { activeBlockId: block.id });
+      });
     }
   };
 
-  const handleSelectHotel = async (hotel: DayHotel, additive: boolean) => {
+  const handleSelectHotel = (hotel: DayHotel, additive: boolean) => {
     if (!additive) {
       setEditorTarget({ type: 'hotel', id: hotel.id });
     }
-    await toggleNodeInOrder(`hotel:${hotel.id}`, additive);
+    toggleNodeInOrder(`hotel:${hotel.id}`, additive);
   };
 
-  const handleMoveBlock = async (blockId: string, targetDateStr: string, targetHour: number) => {
+  const handleMoveBlock = (blockId: string, targetDateStr: string, targetHour: number) => {
     const blk = blocks.find((b) => b.id === blockId);
     if (!blk) return;
-    const durMs = blk.endUtc - blk.startUtc;
-    const newStartUtc = zonedLocalToUtcMs(targetDateStr, targetHour * 60, session.displayTimezone);
-    await updateBlockApi(blockId, { startUtc: newStartUtc, endUtc: newStartUtc + durMs });
-    setEditorTarget({ type: 'block', id: blockId });
-    showToast(`Moved "${blk.topic}" to ${targetDateStr} ${String(targetHour).padStart(2, '0')}:00`);
+    void runAction(async () => {
+      const durMs = blk.endUtc - blk.startUtc;
+      const newStartUtc = zonedLocalToUtcMs(
+        targetDateStr,
+        targetHour * 60,
+        session.displayTimezone
+      );
+      await updateBlockApi(sessionId, blockId, {
+        startUtc: newStartUtc,
+        endUtc: newStartUtc + durMs,
+      });
+      setEditorTarget({ type: 'block', id: blockId });
+      showToast(
+        `Moved "${blk.topic}" to ${targetDateStr} ${String(targetHour).padStart(2, '0')}:00`
+      );
+    });
   };
 
-  const handleAddDay = async () => {
-    const last = activeProject.dates[activeProject.dates.length - 1];
-    const next = last ? addDaysIso(last, 1) : '2026-05-14';
-    await updateProjectApi(activeProject.id, { dates: [...activeProject.dates, next] });
-    showToast(`Added day ${next}`);
+  const handleAddDay = () => {
+    void runAction(async () => {
+      const last = activeProject.dates[activeProject.dates.length - 1];
+      const next = last ? addDaysIso(last, 1) : '2026-05-14';
+      await updateProjectApi(sessionId, activeProject.id, {
+        dates: [...activeProject.dates, next],
+      });
+      showToast(`Added day ${next}`);
+    });
   };
 
-  const handleDeleteDate = async (dateStr: string) => {
+  const handleDeleteDate = (dateStr: string) => {
     const remaining = activeProject.dates.filter((d) => d !== dateStr);
     if (remaining.length === 0) return;
-    await updateProjectApi(activeProject.id, { dates: remaining });
-    showToast(`Removed date ${dateStr}`);
+    void runAction(async () => {
+      await updateProjectApi(sessionId, activeProject.id, { dates: remaining });
+      showToast(`Removed date ${dateStr}`);
+    });
   };
 
-  const handleCreateNewProject = async () => {
-    const created = await createProjectApi(sessionId, {
-      name: `Untitled Trip #${projects.length + 1}`,
-      description: 'Blank trip plan — add blocks or let your MCP agent design it.',
-      homeTimezone: session.displayTimezone,
-      numDays: 3,
+  const handleCreateNewProject = () => {
+    void runAction(async () => {
+      const created = await createProjectApi(sessionId, {
+        name: `Untitled Trip #${projects.length + 1}`,
+        description: 'Blank trip plan — add blocks or let your MCP agent design it.',
+        homeTimezone: session.displayTimezone,
+        numDays: 3,
+      });
+      setEditorTarget({ type: 'project' });
+      showToast(`Created blank project "${created.name}"`);
     });
-    setEditorTarget({ type: 'project' });
-    showToast(`Created blank project "${created.name}"`);
   };
 
   return (
@@ -257,7 +316,6 @@ export default function App() {
       {/* Top Header */}
       <header className="bg-white border-b border-slate-200 px-4 py-2.5 flex flex-wrap items-center justify-between gap-2.5">
         <div className="flex flex-wrap items-center gap-2.5 min-w-0">
-          {/* Brand */}
           <div className="flex items-center gap-2 pr-3 border-r border-slate-200">
             <div className="w-7 h-7 rounded-lg bg-blue-600 text-white flex items-center justify-center font-bold text-sm shadow-xs">
               T
@@ -273,9 +331,12 @@ export default function App() {
             <select
               aria-label="Active Project"
               value={activeProject.id}
-              onChange={async (e) => {
+              onChange={(e) => {
+                const nextProjId = e.target.value;
                 setEditorTarget(null);
-                await patchSessionState(sessionId, { activeProjectId: e.target.value });
+                void runAction(async () => {
+                  await patchSessionState(sessionId, { activeProjectId: nextProjId });
+                });
               }}
               className="bg-slate-50 border border-slate-300 rounded-lg px-2.5 py-1.5 text-xs font-medium text-slate-900"
             >
@@ -309,9 +370,12 @@ export default function App() {
             <select
               aria-label="Display Timezone"
               value={session.displayTimezone}
-              onChange={async (e) => {
-                await patchSessionState(sessionId, { displayTimezone: e.target.value });
-                showToast(`Viewing in ${e.target.value}`);
+              onChange={(e) => {
+                const nextTz = e.target.value;
+                void runAction(async () => {
+                  await patchSessionState(sessionId, { displayTimezone: nextTz });
+                  showToast(`Viewing in ${nextTz}`);
+                });
               }}
               className="bg-transparent text-xs font-semibold text-slate-900 focus:outline-none cursor-pointer"
             >
@@ -324,14 +388,16 @@ export default function App() {
             <span className="h-3.5 w-px bg-slate-300" />
             <button
               type="button"
-              onClick={async () => {
+              onClick={() => {
                 const next = session.hotelTzPolicy === 'follow-tz' ? 'pin-local' : 'follow-tz';
-                await patchSessionState(sessionId, { hotelTzPolicy: next });
-                showToast(
-                  next === 'follow-tz'
-                    ? 'Timed hotels shift with timezone'
-                    : 'Hotels pinned to destination date'
-                );
+                void runAction(async () => {
+                  await patchSessionState(sessionId, { hotelTzPolicy: next });
+                  showToast(
+                    next === 'follow-tz'
+                      ? 'Timed hotels shift with timezone'
+                      : 'Hotels pinned to destination date'
+                  );
+                });
               }}
               title="Toggle how Start/End hotels handle timezone day-boundary changes"
               className="px-2 py-0.5 rounded text-[11px] font-medium bg-white border border-slate-300 text-slate-700 hover:border-blue-500 cursor-pointer"
@@ -358,7 +424,8 @@ export default function App() {
             <span className="text-xs text-slate-500">Session:</span>
             <code
               data-testid="session-key-value"
-              className="text-xs font-mono font-semibold text-slate-900"
+              className="text-xs font-mono font-semibold text-slate-900 max-w-[140px] truncate"
+              title={sessionId}
             >
               {sessionId}
             </code>
@@ -480,7 +547,7 @@ export default function App() {
                 {activeProject.name}
               </h2>
               <span className="text-[11px] px-2 py-0.5 rounded-full bg-slate-100 border border-slate-200 text-slate-600 shrink-0">
-                Home: {getTimezoneShortName(activeProject.homeTimezone)}
+                Home: {getTimezoneShortName(activeProject.homeTimezone, tripRefMs)}
               </span>
             </div>
             <div className="text-xs text-slate-500 shrink-0">
@@ -511,12 +578,14 @@ export default function App() {
               })
             }
             onMoveBlock={handleMoveBlock}
-            onDeleteBlock={async (id) => {
-              await deleteBlockApi(id);
-              if (editorTarget?.type === 'block' && editorTarget.id === id) {
-                setEditorTarget(null);
-              }
-              showToast('Block deleted');
+            onDeleteBlock={(id) => {
+              void runAction(async () => {
+                await deleteBlockApi(sessionId, id);
+                if (editorTarget?.type === 'block' && editorTarget.id === id) {
+                  setEditorTarget(null);
+                }
+                showToast('Block deleted');
+              });
             }}
             onDeleteDate={handleDeleteDate}
           />
@@ -547,7 +616,7 @@ export default function App() {
             selectedNodes={session.selectedNodes}
             travelMode={travelMode}
             onChangeTravelMode={setTravelMode}
-            onUpdateSelectedNodes={(nextNodes) => updateSelectedNodes(nextNodes)}
+            onUpdateSelectedNodes={updateSelectedNodes}
           />
 
           <EditPanel
@@ -556,56 +625,71 @@ export default function App() {
             blocks={blocks}
             hotels={hotels}
             displayTimezone={session.displayTimezone}
+            tripRefMs={tripRefMs}
             selectedNodes={session.selectedNodes}
             target={editorTarget}
             onChangeTarget={setEditorTarget}
             onCreateBlock={async (input) => {
-              const created = await createBlockApi(activeProject.id, input);
-              setEditorTarget({ type: 'block', id: created.id });
-              if (created.kind === 'activity') {
-                await updateSelectedNodes(
-                  [...session.selectedNodes, `blk:${created.id}`],
-                  created.id
-                );
-              } else {
-                await patchSessionState(sessionId, { activeBlockId: created.id });
-              }
-              showToast(created.kind === 'transition' ? 'Transition added' : 'Activity added');
+              await runAction(async () => {
+                const created = await createBlockApi(sessionId, activeProject.id, input);
+                setEditorTarget({ type: 'block', id: created.id });
+                if (created.kind === 'activity') {
+                  await patchSessionState(sessionId, {
+                    selectedNodes: [...session.selectedNodes, `blk:${created.id}`],
+                    activeBlockId: created.id,
+                  });
+                } else {
+                  await patchSessionState(sessionId, { activeBlockId: created.id });
+                }
+                showToast(created.kind === 'transition' ? 'Transition added' : 'Activity added');
+              });
             }}
             onUpdateBlock={async (blockId, patch) => {
-              await updateBlockApi(blockId, patch);
-              showToast('Saved changes');
+              await runAction(async () => {
+                await updateBlockApi(sessionId, blockId, patch);
+                showToast('Saved changes');
+              });
             }}
             onDeleteBlock={async (blockId) => {
-              await deleteBlockApi(blockId);
-              setEditorTarget(null);
-              showToast('Block deleted');
+              await runAction(async () => {
+                await deleteBlockApi(sessionId, blockId);
+                setEditorTarget(null);
+                showToast('Block deleted');
+              });
             }}
             onSaveHotel={async (input, applyToAllDays) => {
-              if (applyToAllDays) {
-                for (const d of activeProject.dates) {
-                  await upsertHotelApi(activeProject.id, { ...input, localDate: d });
+              await runAction(async () => {
+                if (applyToAllDays) {
+                  for (const d of activeProject.dates) {
+                    await upsertHotelApi(sessionId, activeProject.id, { ...input, localDate: d });
+                  }
+                  showToast(`Applied ${input.name} to all ${activeProject.dates.length} days`);
+                } else {
+                  const saved = await upsertHotelApi(sessionId, activeProject.id, input);
+                  setEditorTarget({ type: 'hotel', id: saved.id });
+                  showToast(`Saved ${input.slot} hotel: ${saved.name}`);
                 }
-                showToast(`Applied ${input.name} to all ${activeProject.dates.length} days`);
-              } else {
-                const saved = await upsertHotelApi(activeProject.id, input);
-                setEditorTarget({ type: 'hotel', id: saved.id });
-                showToast(`Saved ${input.slot} hotel: ${saved.name}`);
-              }
+              });
             }}
             onDeleteHotel={async (hotelId) => {
-              await deleteHotelApi(hotelId);
-              setEditorTarget(null);
-              showToast('Hotel removed');
+              await runAction(async () => {
+                await deleteHotelApi(sessionId, hotelId);
+                setEditorTarget(null);
+                showToast('Hotel removed');
+              });
             }}
             onUpdateProject={async (patch) => {
-              await updateProjectApi(activeProject.id, patch);
-              showToast('Project settings updated');
+              await runAction(async () => {
+                await updateProjectApi(sessionId, activeProject.id, patch);
+                showToast('Project settings updated');
+              });
             }}
             onDeleteProject={async () => {
-              await deleteProjectApi(sessionId, activeProject.id);
-              setEditorTarget(null);
-              showToast('Project deleted');
+              await runAction(async () => {
+                await deleteProjectApi(sessionId, activeProject.id);
+                setEditorTarget(null);
+                showToast('Project deleted');
+              });
             }}
             onToggleMapNode={(nodeKey) => toggleNodeInOrder(nodeKey, true)}
           />
