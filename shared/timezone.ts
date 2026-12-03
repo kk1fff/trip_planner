@@ -102,6 +102,16 @@ export function addDaysIso(dateStr: string, delta: number): string {
   return dt.toISOString().slice(0, 10);
 }
 
+export function diffDaysIso(fromDateStr: string, toDateStr: string): number {
+  assertIsoDate(fromDateStr);
+  assertIsoDate(toDateStr);
+  const [y1, m1, d1] = fromDateStr.split('-').map(Number);
+  const [y2, m2, d2] = toDateStr.split('-').map(Number);
+  const t1 = Date.UTC(y1, m1 - 1, d1);
+  const t2 = Date.UTC(y2, m2 - 1, d2);
+  return Math.round((t2 - t1) / 86400000);
+}
+
 export function formatNiceDate(isoDate: string): string {
   if (!isoDate || !ISO_DATE_RE.test(isoDate)) return isoDate || 'No date';
   const [y, m, d] = isoDate.split('-').map(Number);
@@ -210,6 +220,7 @@ export interface ProjectedBlockSegment {
   startMin: number;
   endMin: number;
   part: 'single' | 'start' | 'cont';
+  isLast: boolean;
 }
 
 export function projectBlockSegments(block: TripBlock, displayTz: string): ProjectedBlockSegment[] {
@@ -224,8 +235,9 @@ export function projectBlockSegments(block: TripBlock, displayTz: string): Proje
         block,
         dateStr: startL.dateStr,
         startMin: startL.minutes,
-        endMin: Math.min(1440, Math.max(startL.minutes + 15, rawEndMin)),
+        endMin: Math.min(1440, Math.max(startL.minutes + 1, rawEndMin)),
         part: 'single',
+        isLast: true,
       },
     ];
   }
@@ -238,6 +250,7 @@ export function projectBlockSegments(block: TripBlock, displayTz: string): Proje
       startMin: startL.minutes,
       endMin: 1440,
       part: 'start',
+      isLast: false,
     },
   ];
   let curDate = addDaysIso(startL.dateStr, 1);
@@ -248,17 +261,19 @@ export function projectBlockSegments(block: TripBlock, displayTz: string): Proje
       startMin: 0,
       endMin: 1440,
       part: 'cont',
+      isLast: false,
     });
     curDate = addDaysIso(curDate, 1);
   }
   const tailEnd =
-    endExact.dateStr !== endMinusOne.dateStr ? 1440 : Math.min(1440, Math.max(15, endExact.minutes));
+    endExact.dateStr !== endMinusOne.dateStr ? 1440 : Math.min(1440, Math.max(1, endExact.minutes));
   segments.push({
     block,
     dateStr: endMinusOne.dateStr,
     startMin: 0,
     endMin: tailEnd,
     part: 'cont',
+    isLast: true,
   });
   return segments;
 }

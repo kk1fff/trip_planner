@@ -1,4 +1,4 @@
-import React, { useMemo } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowRight,
   BedDouble,
@@ -22,6 +22,7 @@ import type {
   VersionDiff,
 } from '../../shared/types';
 import {
+  addDaysIso,
   formatMinutes,
   formatNiceDate,
   getTimezoneShortName,
@@ -29,6 +30,8 @@ import {
   projectHotel,
   resolveTransitionEndpoints,
   utcMsToZonedParts,
+  zonedLocalToUtcMs,
+  type ProjectedBlockSegment,
 } from '../../shared/timezone';
 
 export type EditorTarget =
@@ -48,20 +51,33 @@ interface ScheduleGridProps {
   selectedNodes: string[];
   editorTarget: EditorTarget;
   multiSelectMode: boolean;
+  zoomPct?: number;
   readOnly?: boolean;
   previewDiff?: VersionDiff | null;
+  onChangeZoomPct?: (nextPct: number) => void;
   onSelectBlock: (block: TripBlock, additive: boolean) => void;
   onSelectHotel: (hotel: DayHotel, additive: boolean) => void;
   onAddHotelClick: (slot: HotelSlot, localDate: string) => void;
   onEmptySlotClick: (dateStr: string, hour: number) => void;
-  onMoveBlock: (blockId: string, targetDateStr: string, targetHour: number) => void;
+  onMoveBlock: (blockId: string, newStartUtc: number, newEndUtc: number) => void;
   onDeleteBlock: (blockId: string) => void;
   onDeleteDate: (dateStr: string) => void;
 }
 
-const ROW_HEIGHT = 54;
+const START_HOUR = 0;
+const END_HOUR = 24;
+const TOTAL_HOURS = END_HOUR - START_HOUR;
+const BASE_ROW_HEIGHT = 60;
 const DAY_COL_WIDTH = 236;
 const TIME_COL_WIDTH = 68;
+const SNAP_MINUTES = 15;
+const DRAG_THRESHOLD_PX = 6;
+
+// Pointer-only tight adaptive edge auto-scroll constants
+const MAX_EDGE_ZONE_PX = 34;
+const SLOW_MIN_PX = 1.2;
+const SLOW_MAX_PX = 6.5;
+const FAST_MAX_PX = 24;
 
 const CATEGORY_BORDER: Record<BlockCategory, string> = {
   sightseeing: 'border-l-blue-500',
@@ -84,6 +100,55 @@ function ModeIcon({ mode }: { mode: TravelMode }) {
   }
 }
 
+function formatShortMonthDay(isoDate: string): string {
+  const nice = formatNiceDate(isoDate);
+  const commaIdx = nice.indexOf(', ');
+  return commaIdx >= 0 ? nice.slice(commaIdx + 2) : nice;
+}
+
+function getAdaptiveEdgeZone(visibleSize: number): number {
+  const minCalmZone = Math.min(visibleSize * 0.8, Math.max(visibleSize * 0.72, 220));
+  const maxAllowedEdge = Math.max(12, Math.floor((visibleSize - minCalmZone) / 2));
+  return Math.min(MAX_EDGE_ZONE_PX, maxAllowedEdge);
+}
+
+function computeEdgeSpeed(distInside: number, edgeZone: number): number {
+  if (distInside >= edgeZone) return 0;
+  if (distInside > 0) {
+    const t = 1 - distInside / edgeZone;
+    return SLOW_MIN_PX + t * t * (SLOW_MAX_PX - SLOW_MIN_PX);
+  }
+  const overshoot = Math.min(120, -distInside);
+  const t = overshoot / 120;
+  return SLOW_MAX_PX + t * (FAST_MAX_PX - SLOW_MAX_PX);
+}
+
+interface ActiveDragState {
+  blockId: string;
+  block: TripBlock;
+  durationMin: number;
+  targetStartUtc: number;
+  targetEndUtc: number;
+  ghostWidth: number;
+}
+
+interface DragSession {
+  block: TripBlock;
+  durationMs: number;
+  durationMin: number;
+  grabOffsetMin: number;
+  pointerOffsetX: number;
+  ghostWidth: number;
+  downX: number;
+  downY: number;
+  lastX: number;
+  lastY: number;
+  additive: boolean;
+  activated: boolean;
+  targetStartUtc: number;
+  targetEndUtc: number;
+}
+
 export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
   project,
   blocks,
@@ -93,8 +158,10 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
   selectedNodes,
   editorTarget,
   multiSelectMode,
+  zoomPct = 90,
   readOnly = false,
   previewDiff = null,
+  onChangeZoomPct,
   onSelectBlock,
   onSelectHotel,
   onAddHotelClick,
@@ -103,6 +170,41 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
   onDeleteBlock,
   onDeleteDate,
 }) => {
+  const rowHeight = Math.round((BASE_ROW_HEIGHT * zoomPct) / 100);
+  const showQuarterLabels = rowHeight >= 80;
+  const showHalfLabels = rowHeight >= 48;
+
+  const scrollWrapRef = useRef<HTMLDivElement | null>(null);
+  const stickyHeaderRef = useRef<HTMLDivElement | null>(null);
+  const gridBodyRef = useRef<HTMLDivElement | null>(null);
+  const ghostRef = useRef<HTMLDivElement | null>(null);
+  const glowTopRef = useRef<HTMLDivElement | null>(null);
+  const glowBottomRef = useRef<HTMLDivElement | null>(null);
+  const glowLeftRef = useRef<HTMLDivElement | null>(null);
+  const glowRightRef = useRef<HTMLDivElement | null>(null);
+
+  const [activeDrag, setActiveDrag] = useState<ActiveDragState | null>(null);
+  const [stickyHeaderHeight, setStickyHeaderHeight] = useState(54);
+
+  const dragSessionRef = useRef<DragSession | null>(null);
+  const autoScrollRafRef = useRef<number | null>(null);
+  const prevRowHeightRef = useRef<number>(rowHeight);
+  const initialScrolledProjectRef = useRef<string | null>(null);
+
+  // Latest prop refs so window pointer listeners & RAF never read stale closures
+  const rowHeightRef = useRef(rowHeight);
+  rowHeightRef.current = rowHeight;
+  const displayTzRef = useRef(displayTimezone);
+  displayTzRef.current = displayTimezone;
+  const onSelectBlockRef = useRef(onSelectBlock);
+  onSelectBlockRef.current = onSelectBlock;
+  const onMoveBlockRef = useRef(onMoveBlock);
+  onMoveBlockRef.current = onMoveBlock;
+  const onChangeZoomPctRef = useRef(onChangeZoomPct);
+  onChangeZoomPctRef.current = onChangeZoomPct;
+  const zoomPctRef = useRef(zoomPct);
+  zoomPctRef.current = zoomPct;
+
   const dispShort = useMemo(() => {
     const refMs = blocks[0]?.startUtc ?? Date.now();
     return getTimezoneShortName(displayTimezone, refMs);
@@ -135,8 +237,7 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
     removedSegmentsByDate,
     startHotelsByDate,
     endHotelsByDate,
-    minHour,
-    maxHour,
+    earliestStartMin,
   } = useMemo(() => {
     const dateSet = new Set<string>(project.dates);
     const allSegs = blocks.flatMap((b) => projectBlockSegments(b, displayTimezone));
@@ -154,20 +255,18 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
     }
 
     const sortedDates = Array.from(dateSet).sort();
-    const segMap = new Map<string, typeof allSegs>(sortedDates.map((d) => [d, []]));
-    const remMap = new Map<string, typeof remSegs>(sortedDates.map((d) => [d, []]));
-    let lo = 7;
-    let hi = 22;
+    const segMap = new Map<string, ProjectedBlockSegment[]>(sortedDates.map((d) => [d, []]));
+    const remMap = new Map<string, ProjectedBlockSegment[]>(sortedDates.map((d) => [d, []]));
 
+    let earliest: number | null = null;
     for (const seg of allSegs) {
       segMap.get(seg.dateStr)?.push(seg);
-      lo = Math.min(lo, Math.floor(seg.startMin / 60));
-      hi = Math.max(hi, Math.ceil(seg.endMin / 60));
+      if (seg.part === 'single' || seg.part === 'start') {
+        if (earliest === null || seg.startMin < earliest) earliest = seg.startMin;
+      }
     }
     for (const seg of remSegs) {
       remMap.get(seg.dateStr)?.push(seg);
-      lo = Math.min(lo, Math.floor(seg.startMin / 60));
-      hi = Math.max(hi, Math.ceil(seg.endMin / 60));
     }
     for (const list of segMap.values()) {
       list.sort((a, b) => a.startMin - b.startMin);
@@ -175,9 +274,6 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
     for (const list of remMap.values()) {
       list.sort((a, b) => a.startMin - b.startMin);
     }
-
-    lo = Math.max(0, lo);
-    hi = Math.min(24, Math.max(lo + 12, hi));
 
     const startMap = new Map<string, typeof projectedHotels>(sortedDates.map((d) => [d, []]));
     const endMap = new Map<string, typeof projectedHotels>(sortedDates.map((d) => [d, []]));
@@ -196,303 +292,885 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
       removedSegmentsByDate: remMap,
       startHotelsByDate: startMap,
       endHotelsByDate: endMap,
-      minHour: lo,
-      maxHour: hi,
+      earliestStartMin: earliest,
     };
   }, [project.dates, blocks, removedBlocks, hotels, displayTimezone, hotelTzPolicy]);
 
-  const totalHours = maxHour - minHour;
+  const datesRef = useRef(dates);
+  datesRef.current = dates;
+
   const totalWidth = TIME_COL_WIDTH + dates.length * DAY_COL_WIDTH;
   const gridTemplateColumns = `${TIME_COL_WIDTH}px repeat(${dates.length}, ${DAY_COL_WIDTH}px)`;
 
   const hours = useMemo(
-    () => Array.from({ length: totalHours }, (_, i) => minHour + i),
-    [minHour, totalHours]
+    () => Array.from({ length: TOTAL_HOURS }, (_, i) => START_HOUR + i),
+    []
   );
 
+  // Measure sticky header height for accurate top edge-glow & auto-scroll offset
+  useLayoutEffect(() => {
+    const hdr = stickyHeaderRef.current;
+    if (hdr) {
+      setStickyHeaderHeight(hdr.offsetHeight || 54);
+    }
+  }, [dates.length]);
+
+  // Initial scroll to morning / earliest block when switching projects so 00:00–24:00 starts at a useful view
+  useEffect(() => {
+    if (initialScrolledProjectRef.current === project.id) return;
+    const wrap = scrollWrapRef.current;
+    const body = gridBodyRef.current;
+    if (!wrap || !body) return;
+    initialScrolledProjectRef.current = project.id;
+
+    const focusHour =
+      earliestStartMin !== null
+        ? Math.max(0, Math.min(8.5, Math.floor(earliestStartMin / 60) - 0.5))
+        : 7.5;
+    const bodyOffsetTop = body.offsetTop;
+    wrap.scrollTop = Math.max(0, Math.round(bodyOffsetTop + focusHour * rowHeightRef.current - 60));
+  }, [project.id, earliestStartMin]);
+
+  // Preserve vertical center time when zooming vertically
+  useLayoutEffect(() => {
+    const oldRowH = prevRowHeightRef.current;
+    if (oldRowH === rowHeight) return;
+    prevRowHeightRef.current = rowHeight;
+
+    const wrap = scrollWrapRef.current;
+    const body = gridBodyRef.current;
+    if (!wrap || !body || oldRowH <= 0) return;
+
+    const bodyTop = body.offsetTop;
+    const centerPxInGrid = wrap.scrollTop + wrap.clientHeight / 2 - bodyTop;
+    const centerHourRatio = centerPxInGrid / (oldRowH * TOTAL_HOURS);
+    const nextScrollTop = bodyTop + centerHourRatio * (rowHeight * TOTAL_HOURS) - wrap.clientHeight / 2;
+    wrap.scrollTop = Math.max(0, nextScrollTop);
+  }, [rowHeight]);
+
+  // Ctrl/Cmd + Wheel vertical zoom over schedule container
+  useEffect(() => {
+    const wrap = scrollWrapRef.current;
+    if (!wrap) return;
+    const onWheel = (e: WheelEvent) => {
+      if (!(e.ctrlKey || e.metaKey) || !onChangeZoomPctRef.current) return;
+      e.preventDefault();
+      const delta = e.deltaY < 0 ? 10 : -10;
+      onChangeZoomPctRef.current(zoomPctRef.current + delta);
+    };
+    wrap.addEventListener('wheel', onWheel, { passive: false });
+    return () => wrap.removeEventListener('wheel', onWheel);
+  }, []);
+
+  const setEdgeGlows = useCallback((vx: number, vy: number) => {
+    glowTopRef.current?.classList.toggle('active', vy < -0.5);
+    glowBottomRef.current?.classList.toggle('active', vy > 0.5);
+    glowLeftRef.current?.classList.toggle('active', vx < -0.5);
+    glowRightRef.current?.classList.toggle('active', vx > 0.5);
+  }, []);
+
+  const stopAutoScroll = useCallback(() => {
+    if (autoScrollRafRef.current !== null) {
+      cancelAnimationFrame(autoScrollRafRef.current);
+      autoScrollRafRef.current = null;
+    }
+    setEdgeGlows(0, 0);
+  }, [setEdgeGlows]);
+
+  const updateDragPosition = useCallback((clientX: number, clientY: number) => {
+    const session = dragSessionRef.current;
+    const wrap = scrollWrapRef.current;
+    const gridBody = gridBodyRef.current;
+    const curDates = datesRef.current;
+    if (!session || !session.activated || !wrap || !gridBody || curDates.length === 0) return;
+
+    const rowH = rowHeightRef.current;
+    const tz = displayTzRef.current;
+
+    // Update floating ghost smoothly without React re-render
+    if (ghostRef.current) {
+      ghostRef.current.style.left = `${clientX - Math.min(80, session.pointerOffsetX)}px`;
+      ghostRef.current.style.top = `${clientY - 18}px`;
+    }
+
+    // Determine day column under pointer
+    const wrapRect = wrap.getBoundingClientRect();
+    const clampedX = Math.max(
+      wrapRect.left + TIME_COL_WIDTH + 4,
+      Math.min(wrapRect.right - 4, clientX)
+    );
+    const cols = Array.from(gridBody.querySelectorAll<HTMLElement>('[data-day-date]'));
+    let pointerDateStr = utcMsToZonedParts(session.targetStartUtc, tz).dateStr;
+    for (const col of cols) {
+      const r = col.getBoundingClientRect();
+      if (clampedX >= r.left && clampedX <= r.right && col.dataset.dayDate) {
+        pointerDateStr = col.dataset.dayDate;
+        break;
+      }
+    }
+
+    // Compute exact minute inside day, subtract grab offset, snap to 15-min ticks
+    const bodyRect = gridBody.getBoundingClientRect();
+    const pointerMinInDay = ((clientY - bodyRect.top) / rowH) * 60;
+    const rawStartMin = pointerMinInDay - session.grabOffsetMin;
+    const snappedMin = Math.round(rawStartMin / SNAP_MINUTES) * SNAP_MINUTES;
+
+    const dayDelta = Math.floor(snappedMin / 1440);
+    let minInDay = snappedMin - dayDelta * 1440;
+    let targetDateStr = dayDelta === 0 ? pointerDateStr : addDaysIso(pointerDateStr, dayDelta);
+
+    // Keep start within visible date columns (block tail may cleanly cross past 24:00!)
+    const firstDate = curDates[0];
+    const lastDate = curDates[curDates.length - 1];
+    if (targetDateStr < firstDate) {
+      targetDateStr = firstDate;
+      minInDay = 0;
+    } else if (targetDateStr > lastDate) {
+      targetDateStr = lastDate;
+      minInDay = 23 * 60 + 45;
+    }
+
+    const nextStartUtc = zonedLocalToUtcMs(targetDateStr, minInDay, tz);
+    const nextEndUtc = nextStartUtc + session.durationMs;
+
+    if (nextStartUtc !== session.targetStartUtc) {
+      session.targetStartUtc = nextStartUtc;
+      session.targetEndUtc = nextEndUtc;
+      setActiveDrag({
+        blockId: session.block.id,
+        block: session.block,
+        durationMin: session.durationMin,
+        targetStartUtc: nextStartUtc,
+        targetEndUtc: nextEndUtc,
+        ghostWidth: session.ghostWidth,
+      });
+    }
+  }, []);
+
+  const autoScrollStep = useCallback(() => {
+    const session = dragSessionRef.current;
+    const wrap = scrollWrapRef.current;
+    if (!session || !session.activated || !wrap) {
+      stopAutoScroll();
+      return;
+    }
+
+    const rect = wrap.getBoundingClientRect();
+    const hdrRect = stickyHeaderRef.current?.getBoundingClientRect();
+    const effectiveTop = hdrRect ? Math.max(rect.top, hdrRect.bottom) : rect.top + 54;
+    const effectiveBottom = rect.bottom;
+    const effectiveLeft = rect.left + TIME_COL_WIDTH;
+    const effectiveRight = rect.right;
+
+    const vEdgeZone = getAdaptiveEdgeZone(Math.max(40, effectiveBottom - effectiveTop));
+    const hEdgeZone = getAdaptiveEdgeZone(Math.max(40, effectiveRight - effectiveLeft));
+
+    const x = session.lastX;
+    const y = session.lastY;
+
+    let vy = 0;
+    const distTop = y - effectiveTop;
+    const distBottom = effectiveBottom - y;
+    if (distTop < vEdgeZone && wrap.scrollTop > 0) {
+      vy = -computeEdgeSpeed(distTop, vEdgeZone);
+    } else if (distBottom < vEdgeZone && wrap.scrollTop < wrap.scrollHeight - wrap.clientHeight) {
+      vy = computeEdgeSpeed(distBottom, vEdgeZone);
+    }
+
+    let vx = 0;
+    const distLeft = x - effectiveLeft;
+    const distRight = effectiveRight - x;
+    if (distLeft < hEdgeZone && wrap.scrollLeft > 0) {
+      vx = -computeEdgeSpeed(distLeft, hEdgeZone);
+    } else if (distRight < hEdgeZone && wrap.scrollLeft < wrap.scrollWidth - wrap.clientWidth) {
+      vx = computeEdgeSpeed(distRight, hEdgeZone);
+    }
+
+    setEdgeGlows(vx, vy);
+    if (vx !== 0 || vy !== 0) {
+      const prevLeft = wrap.scrollLeft;
+      const prevTop = wrap.scrollTop;
+      wrap.scrollLeft += vx;
+      wrap.scrollTop += vy;
+      if (wrap.scrollLeft !== prevLeft || wrap.scrollTop !== prevTop) {
+        updateDragPosition(x, y);
+      }
+    }
+
+    autoScrollRafRef.current = requestAnimationFrame(autoScrollStep);
+  }, [setEdgeGlows, stopAutoScroll, updateDragPosition]);
+
+  const cancelDrag = useCallback(() => {
+    stopAutoScroll();
+    dragSessionRef.current = null;
+    document.body.style.cursor = '';
+    setActiveDrag(null);
+  }, [stopAutoScroll]);
+
+  // Cancel active drag if entering read-only preview mode
+  useEffect(() => {
+    if (readOnly && dragSessionRef.current) {
+      cancelDrag();
+    }
+  }, [readOnly, cancelDrag]);
+
+  // Global pointer & Escape listeners for pointer-based block dragging
+  useEffect(() => {
+    const onPointerMove = (e: PointerEvent) => {
+      const session = dragSessionRef.current;
+      if (!session) return;
+      session.lastX = e.clientX;
+      session.lastY = e.clientY;
+
+      if (!session.activated) {
+        const dist = Math.hypot(e.clientX - session.downX, e.clientY - session.downY);
+        if (dist < DRAG_THRESHOLD_PX) return;
+        session.activated = true;
+        document.body.style.cursor = 'grabbing';
+        setActiveDrag({
+          blockId: session.block.id,
+          block: session.block,
+          durationMin: session.durationMin,
+          targetStartUtc: session.targetStartUtc,
+          targetEndUtc: session.targetEndUtc,
+          ghostWidth: session.ghostWidth,
+        });
+        stopAutoScroll();
+        autoScrollRafRef.current = requestAnimationFrame(autoScrollStep);
+      }
+
+      updateDragPosition(e.clientX, e.clientY);
+    };
+
+    const onPointerUp = () => {
+      const session = dragSessionRef.current;
+      if (!session) return;
+      stopAutoScroll();
+      dragSessionRef.current = null;
+      document.body.style.cursor = '';
+      setActiveDrag(null);
+
+      if (!session.activated) {
+        // Short click -> select block normally
+        onSelectBlockRef.current(session.block, session.additive);
+        return;
+      }
+
+      if (session.targetStartUtc !== session.block.startUtc) {
+        onMoveBlockRef.current(session.block.id, session.targetStartUtc, session.targetEndUtc);
+      }
+    };
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && dragSessionRef.current) {
+        cancelDrag();
+      }
+    };
+
+    window.addEventListener('pointermove', onPointerMove);
+    window.addEventListener('pointerup', onPointerUp);
+    window.addEventListener('pointercancel', cancelDrag);
+    window.addEventListener('keydown', onKeyDown);
+
+    return () => {
+      window.removeEventListener('pointermove', onPointerMove);
+      window.removeEventListener('pointerup', onPointerUp);
+      window.removeEventListener('pointercancel', cancelDrag);
+      window.removeEventListener('keydown', onKeyDown);
+      stopAutoScroll();
+      document.body.style.cursor = '';
+    };
+  }, [autoScrollStep, cancelDrag, stopAutoScroll, updateDragPosition]);
+
+  // Position newly-mounted ghost immediately on activation
+  useLayoutEffect(() => {
+    const session = dragSessionRef.current;
+    if (activeDrag && session && ghostRef.current) {
+      ghostRef.current.style.left = `${session.lastX - Math.min(80, session.pointerOffsetX)}px`;
+      ghostRef.current.style.top = `${session.lastY - 18}px`;
+    }
+  }, [activeDrag]);
+
+  const handleSegmentPointerDown = (
+    e: React.PointerEvent<HTMLDivElement>,
+    seg: ProjectedBlockSegment
+  ) => {
+    if (readOnly || e.button !== 0) return;
+    if ((e.target as HTMLElement).closest('button')) return;
+
+    e.preventDefault();
+    e.stopPropagation();
+
+    const blk = seg.block;
+    const rect = e.currentTarget.getBoundingClientRect();
+    const segStartUtc =
+      seg.part === 'single' || seg.part === 'start'
+        ? blk.startUtc
+        : zonedLocalToUtcMs(seg.dateStr, seg.startMin, displayTimezone);
+    const segOffsetMin = Math.round((segStartUtc - blk.startUtc) / 60000);
+    const pointerWithinSegMin = Math.max(
+      0,
+      Math.min(seg.endMin - seg.startMin, ((e.clientY - rect.top) / rowHeight) * 60)
+    );
+    const grabOffsetMin = segOffsetMin + pointerWithinSegMin;
+    const durationMs = Math.max(60000, blk.endUtc - blk.startUtc);
+    const durationMin = Math.max(1, Math.round(durationMs / 60000));
+    const additive = multiSelectMode || e.shiftKey || e.metaKey || e.ctrlKey;
+
+    dragSessionRef.current = {
+      block: blk,
+      durationMs,
+      durationMin,
+      grabOffsetMin,
+      pointerOffsetX: e.clientX - rect.left,
+      ghostWidth: Math.min(230, rect.width),
+      downX: e.clientX,
+      downY: e.clientY,
+      lastX: e.clientX,
+      lastY: e.clientY,
+      additive,
+      activated: false,
+      targetStartUtc: blk.startUtc,
+      targetEndUtc: blk.endUtc,
+    };
+  };
+
+  // Pre-split active drag shade across day columns
+  const { shadeByDate, shadeCrossesMidnight, shadeOverflowEndLabel, shadeLastVisibleDate } =
+    useMemo(() => {
+      const map = new Map<string, ProjectedBlockSegment[]>();
+      if (!activeDrag) {
+        return {
+          shadeByDate: map,
+          shadeCrossesMidnight: false,
+          shadeOverflowEndLabel: null as string | null,
+          shadeLastVisibleDate: null as string | null,
+        };
+      }
+      const synthetic: TripBlock = {
+        ...activeDrag.block,
+        startUtc: activeDrag.targetStartUtc,
+        endUtc: activeDrag.targetEndUtc,
+      };
+      const segs = projectBlockSegments(synthetic, displayTimezone);
+      const visibleDateSet = new Set(dates);
+      let lastVisible: string | null = null;
+      let overflowEnd: string | null = null;
+
+      for (const s of segs) {
+        if (visibleDateSet.has(s.dateStr)) {
+          const list = map.get(s.dateStr) ?? [];
+          list.push(s);
+          map.set(s.dateStr, list);
+          lastVisible = s.dateStr;
+        } else if (s.isLast) {
+          overflowEnd = `${formatShortMonthDay(s.dateStr)} · ${formatMinutes(s.endMin)}`;
+        }
+      }
+
+      return {
+        shadeByDate: map,
+        shadeCrossesMidnight: segs.length > 1,
+        shadeOverflowEndLabel: overflowEnd,
+        shadeLastVisibleDate: lastVisible,
+      };
+    }, [activeDrag, displayTimezone, dates]);
+
+  const activeGhostRangeText = useMemo(() => {
+    if (!activeDrag) return '';
+    const s = utcMsToZonedParts(activeDrag.targetStartUtc, displayTimezone);
+    const eMinus = utcMsToZonedParts(
+      Math.max(activeDrag.targetStartUtc, activeDrag.targetEndUtc - 1),
+      displayTimezone
+    );
+    const eExact = utcMsToZonedParts(activeDrag.targetEndUtc, displayTimezone);
+    const crosses = s.dateStr !== eMinus.dateStr;
+    if (crosses) {
+      const endTimeStr = eExact.dateStr !== eMinus.dateStr ? '24:00' : formatMinutes(eExact.minutes);
+      return `${formatShortMonthDay(s.dateStr)} ${formatMinutes(s.minutes)} → ${formatShortMonthDay(eMinus.dateStr)} ${endTimeStr}`;
+    }
+    const endTimeStr = eExact.dateStr !== s.dateStr ? '24:00' : formatMinutes(eExact.minutes);
+    return `${formatShortMonthDay(s.dateStr)} · ${formatMinutes(s.minutes)}–${endTimeStr}`;
+  }, [activeDrag, displayTimezone]);
+
+  const isDragging = Boolean(activeDrag);
+
   return (
-    <div className="overflow-x-auto overflow-y-auto flex-1 relative bg-white" data-testid="schedule-scroll-container">
-      <div style={{ width: totalWidth }}>
-        {/* 1. Sticky Dated Column Headers */}
-        <div
-          style={{ display: 'grid', gridTemplateColumns }}
-          className="border-b border-slate-200 bg-slate-50 sticky top-0 z-30"
-        >
-          <div className="sticky left-0 z-30 bg-slate-50 px-2 py-2.5 text-xs font-semibold text-slate-500 border-r border-slate-200 flex items-center">
-            {dispShort}
-          </div>
-          {dates.map((dateStr) => {
-            const baseIdx = project.dates.indexOf(dateStr);
-            const isBaseDate = baseIdx >= 0;
-            const segs = segmentsByDate.get(dateStr) ?? [];
-            const stopCount = segs.filter((s) => s.block.kind === 'activity').length;
-            const trCount = segs.filter((s) => s.block.kind === 'transition').length;
+    <div className="relative flex-1 min-h-0 flex flex-col bg-white overflow-hidden">
+      {/* Subtle viewport-edge auto-scroll glow overlays */}
+      <div
+        ref={glowTopRef}
+        style={{
+          top: stickyHeaderHeight,
+          background: 'linear-gradient(to bottom, rgba(37, 99, 235, 0.22), transparent)',
+        }}
+        className="schedule-edge-glow inset-x-0 h-5"
+      />
+      <div
+        ref={glowBottomRef}
+        style={{
+          background: 'linear-gradient(to top, rgba(37, 99, 235, 0.22), transparent)',
+        }}
+        className="schedule-edge-glow inset-x-0 bottom-0 h-5"
+      />
+      <div
+        ref={glowLeftRef}
+        style={{
+          left: TIME_COL_WIDTH,
+          background: 'linear-gradient(to right, rgba(37, 99, 235, 0.22), transparent)',
+        }}
+        className="schedule-edge-glow inset-y-0 w-5"
+      />
+      <div
+        ref={glowRightRef}
+        style={{
+          background: 'linear-gradient(to left, rgba(37, 99, 235, 0.22), transparent)',
+        }}
+        className="schedule-edge-glow inset-y-0 right-0 w-5"
+      />
 
-            return (
-              <div
-                key={dateStr}
-                className="px-2.5 py-2 border-r border-slate-200 last:border-r-0 flex items-start justify-between gap-1 bg-slate-50"
-              >
-                <div className="min-w-0">
-                  <div className="flex items-center gap-1.5">
-                    <span className="text-xs font-bold text-slate-900">
-                      {formatNiceDate(dateStr)}
-                    </span>
-                    <span className="text-[11px] px-1.5 py-0.5 rounded bg-white border border-slate-200 text-slate-600 font-medium">
-                      {isBaseDate ? `Day ${baseIdx + 1}` : 'TZ Shift'}
-                    </span>
-                  </div>
-                  <div className="text-[11px] text-slate-500 mt-0.5">
-                    {dateStr} · {stopCount} stops{trCount > 0 ? ` · ${trCount} tr` : ''}
-                  </div>
-                </div>
-                {!readOnly && isBaseDate && project.dates.length > 1 && (
-                  <button
-                    onClick={() => onDeleteDate(dateStr)}
-                    title={`Remove ${dateStr}`}
-                    className="p-0.5 rounded text-slate-400 hover:text-rose-600 hover:bg-rose-50 cursor-pointer"
-                  >
-                    <X className="w-3.5 h-3.5" />
-                  </button>
-                )}
-              </div>
-            );
-          })}
-        </div>
+      <div
+        ref={scrollWrapRef}
+        className="overflow-x-auto overflow-y-auto flex-1 relative bg-white"
+        data-testid="schedule-scroll-container"
+      >
+        <div style={{ width: totalWidth }}>
+          {/* 1. Sticky Dated Column Headers */}
+          <div
+            ref={stickyHeaderRef}
+            style={{ display: 'grid', gridTemplateColumns }}
+            className="border-b border-slate-200 bg-slate-50 sticky top-0 z-30"
+          >
+            <div className="sticky left-0 z-30 bg-slate-50 px-2 py-2.5 text-xs font-semibold text-slate-500 border-r border-slate-200 flex items-center">
+              {dispShort}
+            </div>
+            {dates.map((dateStr) => {
+              const baseIdx = project.dates.indexOf(dateStr);
+              const isBaseDate = baseIdx >= 0;
+              const segs = segmentsByDate.get(dateStr) ?? [];
+              const stopCount = segs.filter((s) => s.block.kind === 'activity').length;
+              const trCount = segs.filter((s) => s.block.kind === 'transition').length;
+              const isDropTargetCol = (shadeByDate.get(dateStr)?.length ?? 0) > 0;
 
-        {/* 2. Morning Start Hotel Row (optional per day) */}
-        <div
-          style={{ display: 'grid', gridTemplateColumns }}
-          className="border-b border-slate-200 bg-slate-50/50"
-        >
-          <div className="sticky left-0 z-20 bg-slate-50 px-2 py-2 text-[11px] font-semibold text-slate-500 border-r border-slate-200 flex items-center gap-1">
-            <BedDouble className="w-3.5 h-3.5 text-rose-500 shrink-0" />
-            <span>Start</span>
-          </div>
-          {dates.map((dateStr) => {
-            const items = startHotelsByDate.get(dateStr) ?? [];
-            return (
-              <div
-                key={dateStr}
-                className="p-1.5 border-r border-slate-200 last:border-r-0 space-y-1"
-              >
-                {items.length === 0 ? (
-                  readOnly ? (
-                    <div className="rounded-lg border border-dashed border-slate-200 px-2 py-1.5 text-xs text-slate-300">
-                      No start hotel
+              return (
+                <div
+                  key={dateStr}
+                  className={`px-2.5 py-2 border-r border-slate-200 last:border-r-0 flex items-start justify-between gap-1 transition-colors ${
+                    isDropTargetCol ? 'bg-blue-50' : 'bg-slate-50'
+                  }`}
+                >
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-1.5">
+                      <span className="text-xs font-bold text-slate-900">
+                        {formatNiceDate(dateStr)}
+                      </span>
+                      <span className="text-[11px] px-1.5 py-0.5 rounded bg-white border border-slate-200 text-slate-600 font-medium">
+                        {isBaseDate ? `Day ${baseIdx + 1}` : 'TZ / Spill'}
+                      </span>
                     </div>
-                  ) : (
+                    <div className="text-[11px] text-slate-500 mt-0.5">
+                      {dateStr} · {stopCount} stops{trCount > 0 ? ` · ${trCount} tr` : ''}
+                    </div>
+                  </div>
+                  {!readOnly && isBaseDate && project.dates.length > 1 && (
                     <button
-                      type="button"
-                      onClick={() => onAddHotelClick('start', dateStr)}
-                      className="w-full text-left rounded-lg border border-dashed border-slate-300 px-2 py-1.5 text-xs text-slate-400 hover:text-blue-600 hover:border-blue-400 hover:bg-blue-50/40 transition flex items-center gap-1 cursor-pointer"
+                      onClick={() => onDeleteDate(dateStr)}
+                      title={`Remove ${dateStr}`}
+                      className="p-0.5 rounded text-slate-400 hover:text-rose-600 hover:bg-rose-50 cursor-pointer"
                     >
-                      <Plus className="w-3 h-3" />
-                      <span>Set start / hotel</span>
+                      <X className="w-3.5 h-3.5" />
                     </button>
-                  )
-                ) : (
-                  items.map(({ hotel, displayTime, subTag }) => {
-                    const key = `hotel:${hotel.id}`;
-                    const orderIdx = selectedNodes.indexOf(key);
-                    const isEditing = !readOnly && editorTarget?.type === 'hotel' && editorTarget.id === hotel.id;
-                    const hDiff = hotelDiffStatus.get(hotel.id);
-                    return (
-                      <div
-                        key={hotel.id}
-                        onClick={(e) => {
-                          if (readOnly) return;
-                          const additive =
-                            multiSelectMode || e.shiftKey || e.metaKey || e.ctrlKey;
-                          onSelectHotel(hotel, additive);
-                        }}
-                        className={`rounded-lg border px-2 py-1.5 ${readOnly ? '' : 'cursor-pointer'} bg-white transition flex items-center justify-between gap-1.5 ${
-                          hDiff === 'added'
-                            ? 'border-emerald-500 ring-2 ring-emerald-500/35 bg-emerald-50/40'
-                            : hDiff === 'modified'
-                              ? 'border-amber-500 ring-2 ring-amber-500/35 bg-amber-50/40'
-                              : isEditing
-                                ? 'border-blue-500 ring-2 ring-blue-500/30'
-                                : orderIdx >= 0
-                                  ? 'border-emerald-500 ring-2 ring-emerald-500/25'
-                                  : 'border-slate-200 hover:border-blue-400'
-                        }`}
+                  )}
+                </div>
+              );
+            })}
+          </div>
+
+          {/* 2. Morning Start Hotel Row (optional per day) */}
+          <div
+            style={{ display: 'grid', gridTemplateColumns }}
+            className="border-b border-slate-200 bg-slate-50/50"
+          >
+            <div className="sticky left-0 z-20 bg-slate-50 px-2 py-2 text-[11px] font-semibold text-slate-500 border-r border-slate-200 flex items-center gap-1">
+              <BedDouble className="w-3.5 h-3.5 text-rose-500 shrink-0" />
+              <span>Start</span>
+            </div>
+            {dates.map((dateStr) => {
+              const items = startHotelsByDate.get(dateStr) ?? [];
+              return (
+                <div
+                  key={dateStr}
+                  className="p-1.5 border-r border-slate-200 last:border-r-0 space-y-1"
+                >
+                  {items.length === 0 ? (
+                    readOnly ? (
+                      <div className="rounded-lg border border-dashed border-slate-200 px-2 py-1.5 text-xs text-slate-300">
+                        No start hotel
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => onAddHotelClick('start', dateStr)}
+                        className="w-full text-left rounded-lg border border-dashed border-slate-300 px-2 py-1.5 text-xs text-slate-400 hover:text-blue-600 hover:border-blue-400 hover:bg-blue-50/40 transition flex items-center gap-1 cursor-pointer"
                       >
-                        <div className="min-w-0">
-                          <div className="text-xs font-semibold text-slate-900 truncate flex items-center gap-1">
-                            <BedDouble className="w-3 h-3 text-rose-500 shrink-0" />
-                            <span className="truncate">{hotel.name}</span>
-                            {hDiff && (
-                              <span
-                                className={`text-[10px] px-1 rounded font-semibold shrink-0 ${
-                                  hDiff === 'added'
-                                    ? 'bg-emerald-100 text-emerald-800'
-                                    : 'bg-amber-100 text-amber-800'
-                                }`}
-                              >
-                                {hDiff === 'added' ? '+New' : '~Edit'}
-                              </span>
+                        <Plus className="w-3 h-3" />
+                        <span>Set start / hotel</span>
+                      </button>
+                    )
+                  ) : (
+                    items.map(({ hotel, displayTime, subTag }) => {
+                      const key = `hotel:${hotel.id}`;
+                      const orderIdx = selectedNodes.indexOf(key);
+                      const isEditing =
+                        !readOnly && editorTarget?.type === 'hotel' && editorTarget.id === hotel.id;
+                      const hDiff = hotelDiffStatus.get(hotel.id);
+                      return (
+                        <div
+                          key={hotel.id}
+                          onClick={(e) => {
+                            if (readOnly) return;
+                            const additive =
+                              multiSelectMode || e.shiftKey || e.metaKey || e.ctrlKey;
+                            onSelectHotel(hotel, additive);
+                          }}
+                          className={`rounded-lg border px-2 py-1.5 ${readOnly ? '' : 'cursor-pointer'} bg-white transition flex items-center justify-between gap-1.5 ${
+                            hDiff === 'added'
+                              ? 'border-emerald-500 ring-2 ring-emerald-500/35 bg-emerald-50/40'
+                              : hDiff === 'modified'
+                                ? 'border-amber-500 ring-2 ring-amber-500/35 bg-amber-50/40'
+                                : isEditing
+                                  ? 'border-blue-500 ring-2 ring-blue-500/30'
+                                  : orderIdx >= 0
+                                    ? 'border-emerald-500 ring-2 ring-emerald-500/25'
+                                    : 'border-slate-200 hover:border-blue-400'
+                          }`}
+                        >
+                          <div className="min-w-0">
+                            <div className="text-xs font-semibold text-slate-900 truncate flex items-center gap-1">
+                              <BedDouble className="w-3 h-3 text-rose-500 shrink-0" />
+                              <span className="truncate">{hotel.name}</span>
+                              {hDiff && (
+                                <span
+                                  className={`text-[10px] px-1 rounded font-semibold shrink-0 ${
+                                    hDiff === 'added'
+                                      ? 'bg-emerald-100 text-emerald-800'
+                                      : 'bg-amber-100 text-amber-800'
+                                  }`}
+                                >
+                                  {hDiff === 'added' ? '+New' : '~Edit'}
+                                </span>
+                              )}
+                            </div>
+                            <div className="text-[11px] text-slate-500 truncate">
+                              Depart {displayTime}
+                            </div>
+                            {subTag && (
+                              <div className="text-[11px] text-blue-600 font-medium truncate">
+                                {subTag}
+                              </div>
                             )}
                           </div>
-                          <div className="text-[11px] text-slate-500 truncate">
-                            Depart {displayTime}
+                          {orderIdx >= 0 && (
+                            <span className="w-5 h-5 rounded-full bg-emerald-600 text-white text-xs font-bold flex items-center justify-center shrink-0">
+                              {orderIdx + 1}
+                            </span>
+                          )}
+                        </div>
+                      );
+                    })
+                  )}
+                </div>
+              );
+            })}
+          </div>
+
+          {/* 3. Main Vertical Time Grid (Full 00:00 – 24:00) */}
+          <div
+            ref={gridBodyRef}
+            data-testid="schedule-grid-body"
+            style={{
+              display: 'grid',
+              gridTemplateColumns,
+              height: TOTAL_HOURS * rowHeight,
+            }}
+            className="relative"
+          >
+            {/* Sticky Left Time Axis */}
+            <div className="sticky left-0 z-20 bg-white border-r border-slate-200">
+              {hours.map((h) => (
+                <div
+                  key={h}
+                  style={{ height: rowHeight }}
+                  className="px-2 pt-0.5 text-[11px] font-mono text-slate-400 border-b border-slate-100 relative select-none"
+                >
+                  {String(h).padStart(2, '0')}:00
+                  {showQuarterLabels && (
+                    <div
+                      style={{ top: '25%' }}
+                      className="absolute right-1.5 -translate-y-1/2 text-[10px] font-mono text-slate-300"
+                    >
+                      :15
+                    </div>
+                  )}
+                  {showHalfLabels && (
+                    <div
+                      style={{ top: '50%' }}
+                      className="absolute right-1.5 -translate-y-1/2 text-[10px] font-mono text-slate-400/75"
+                    >
+                      :30
+                    </div>
+                  )}
+                  {showQuarterLabels && (
+                    <div
+                      style={{ top: '75%' }}
+                      className="absolute right-1.5 -translate-y-1/2 text-[10px] font-mono text-slate-300"
+                    >
+                      :45
+                    </div>
+                  )}
+                </div>
+              ))}
+            </div>
+
+            {/* Day Columns */}
+            {dates.map((dateStr) => {
+              const segs = segmentsByDate.get(dateStr) ?? [];
+              const remSegs = removedSegmentsByDate.get(dateStr) ?? [];
+              const shadeSegs = shadeByDate.get(dateStr) ?? [];
+
+              return (
+                <div
+                  key={dateStr}
+                  data-day-date={dateStr}
+                  className="relative border-r border-slate-200 last:border-r-0"
+                >
+                  {/* Hourly & 15-min tick slots */}
+                  {hours.map((h) => (
+                    <div
+                      key={h}
+                      style={{ height: rowHeight }}
+                      onClick={() => {
+                        if (!readOnly && !isDragging) onEmptySlotClick(dateStr, h);
+                      }}
+                      title={
+                        readOnly
+                          ? 'Historical preview (read-only)'
+                          : `Click to add block on ${dateStr} at ${String(h).padStart(2, '0')}:00 ${dispShort}`
+                      }
+                      className={`border-b border-slate-100 relative ${
+                        readOnly ? '' : 'hover:bg-blue-50/40 cursor-pointer'
+                      } transition-colors`}
+                    >
+                      {(rowHeight >= 48 || isDragging) && (
+                        <div
+                          style={{ top: '25%' }}
+                          className={`absolute inset-x-0 border-t border-dotted border-slate-300 pointer-events-none ${
+                            isDragging ? 'opacity-65' : 'opacity-25'
+                          }`}
+                        />
+                      )}
+                      <div
+                        style={{ top: '50%' }}
+                        className={`absolute inset-x-0 border-t border-dashed border-slate-300 pointer-events-none ${
+                          isDragging ? 'opacity-80' : 'opacity-40'
+                        }`}
+                      />
+                      {(rowHeight >= 48 || isDragging) && (
+                        <div
+                          style={{ top: '75%' }}
+                          className={`absolute inset-x-0 border-t border-dotted border-slate-300 pointer-events-none ${
+                            isDragging ? 'opacity-65' : 'opacity-25'
+                          }`}
+                        />
+                      )}
+                    </div>
+                  ))}
+
+                  {/* Removed Ghost Blocks (visible during History Diff Preview) */}
+                  {remSegs.map((seg) => {
+                    const b = seg.block;
+                    const top = ((seg.startMin - START_HOUR * 60) / 60) * rowHeight;
+                    const height = Math.max(
+                      24,
+                      ((seg.endMin - seg.startMin) / 60) * rowHeight - 2
+                    );
+                    return (
+                      <div
+                        key={`rem_${b.id}_${seg.part}_${seg.dateStr}`}
+                        style={{ top: top + 1, height }}
+                        data-testid={`diff-removed-${b.id}`}
+                        className="absolute left-1.5 right-1.5 rounded-lg border-2 border-dashed border-rose-400 bg-rose-50/75 px-2 py-1 overflow-hidden pointer-events-none opacity-85"
+                      >
+                        <div className="flex items-center justify-between gap-1">
+                          <span className="text-[11px] font-mono text-rose-700/80">
+                            {formatMinutes(seg.startMin)}–{formatMinutes(seg.endMin)}
+                          </span>
+                          <span className="text-[10px] px-1 py-0.5 rounded bg-rose-200 text-rose-900 font-semibold">
+                            - Removed
+                          </span>
+                        </div>
+                        <div className="text-xs font-semibold text-rose-900 line-through truncate">
+                          {b.topic}
+                        </div>
+                      </div>
+                    );
+                  })}
+
+                  {/* Rendered Activity & Transition Segments (including cross-day start / mid / end) */}
+                  {segs.map((seg) => {
+                    const b = seg.block;
+                    const isStartPart = seg.part === 'start';
+                    const isMidPart = seg.part === 'cont' && !seg.isLast;
+                    const isEndPart = seg.part === 'cont' && seg.isLast;
+
+                    const top = ((seg.startMin - START_HOUR * 60) / 60) * rowHeight;
+                    const bottomTrim = isStartPart || isMidPart ? 0 : 2;
+                    const topOffset = isEndPart || isMidPart ? 0 : 1;
+                    const rawHeight = ((seg.endMin - seg.startMin) / 60) * rowHeight - bottomTrim;
+                    const height = Math.max(22, rawHeight);
+
+                    const isBeingDragged = activeDrag?.blockId === b.id;
+                    const isEditing =
+                      !readOnly && editorTarget?.type === 'block' && editorTarget.id === b.id;
+                    const diffBadge = blockDiffStatus.get(b.id);
+
+                    const radiusClass = isStartPart
+                      ? 'rounded-t-lg rounded-b-none border-b-0'
+                      : isEndPart
+                        ? 'rounded-b-lg rounded-t-none border-t-dashed'
+                        : isMidPart
+                          ? 'rounded-none border-y-0'
+                          : 'rounded-lg';
+
+                    const contBadge = isStartPart
+                      ? `→ ${formatShortMonthDay(addDaysIso(seg.dateStr, 1))}`
+                      : isEndPart || isMidPart
+                        ? '↳ cont.'
+                        : null;
+
+                    if (b.kind === 'transition') {
+                      const { from, to } = resolveTransitionEndpoints(project, blocks, hotels, b);
+                      const durationMins = Math.max(1, Math.round((b.endUtc - b.startUtc) / 60000));
+                      return (
+                        <div
+                          key={`${b.id}_${seg.part}_${seg.dateStr}`}
+                          data-testid={`block-seg-${b.id}-${seg.dateStr}`}
+                          data-block-id={b.id}
+                          onPointerDown={(e) => handleSegmentPointerDown(e, seg)}
+                          style={{ top: top + topOffset, height }}
+                          className={`schedule-block-draggable absolute left-2 right-2 ${radiusClass} border border-dashed px-2 py-0.5 ${
+                            readOnly ? '' : 'cursor-grab active:cursor-grabbing'
+                          } overflow-hidden transition bg-indigo-50/85 ${
+                            isBeingDragged
+                              ? 'opacity-30 grayscale-[45%]'
+                              : diffBadge === 'added'
+                                ? 'border-emerald-500 ring-2 ring-emerald-500/40 bg-emerald-50/75 z-10'
+                                : diffBadge === 'modified'
+                                  ? 'border-amber-500 ring-2 ring-amber-500/40 bg-amber-50/75 z-10'
+                                  : isEditing
+                                    ? 'border-blue-600 ring-2 ring-blue-500/35 z-10'
+                                    : 'border-indigo-400 hover:border-indigo-600'
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-1">
+                            <div className="flex items-center gap-1 min-w-0">
+                              <ModeIcon mode={b.travelMode} />
+                              <span className="text-[11px] font-semibold text-indigo-950 truncate">
+                                {b.durationText || `${durationMins}m`}
+                                {b.costEstimate ? ` · ${b.costEstimate}` : ''}
+                              </span>
+                            </div>
+                            <div className="flex items-center gap-1 shrink-0">
+                              {contBadge && (
+                                <span className="text-[10px] px-1 py-0.5 rounded bg-indigo-100 text-indigo-700 font-semibold">
+                                  {contBadge}
+                                </span>
+                              )}
+                              {diffBadge && (
+                                <span
+                                  className={`text-[10px] px-1 py-0.5 rounded font-semibold ${
+                                    diffBadge === 'added'
+                                      ? 'bg-emerald-100 text-emerald-800'
+                                      : 'bg-amber-100 text-amber-800'
+                                  }`}
+                                >
+                                  {diffBadge === 'added' ? '+Added' : '~Edited'}
+                                </span>
+                              )}
+                              <span className="text-[10px] font-mono text-indigo-700/80">
+                                {formatMinutes(seg.startMin)}–{formatMinutes(seg.endMin)}
+                              </span>
+                              {!readOnly && (
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    onDeleteBlock(b.id);
+                                  }}
+                                  title="Delete transition"
+                                  className="p-0.5 text-indigo-400 hover:text-rose-600 cursor-pointer"
+                                >
+                                  <X className="w-3 h-3" />
+                                </button>
+                              )}
+                            </div>
                           </div>
-                          {subTag && (
-                            <div className="text-[11px] text-blue-600 font-medium truncate">
-                              {subTag}
+                          {height >= 34 && (
+                            <div className="text-[11px] text-indigo-800/90 truncate flex items-center gap-1">
+                              <span className="truncate">{from.label}</span>
+                              <ArrowRight className="w-3 h-3 shrink-0" />
+                              <span className="truncate">{to.label}</span>
+                            </div>
+                          )}
+                          {height > 66 && b.notes && (
+                            <div className="text-[11px] text-indigo-900/75 truncate mt-0.5">
+                              {b.notes}
                             </div>
                           )}
                         </div>
-                        {orderIdx >= 0 && (
-                          <span className="w-5 h-5 rounded-full bg-emerald-600 text-white text-xs font-bold flex items-center justify-center shrink-0">
-                            {orderIdx + 1}
-                          </span>
-                        )}
-                      </div>
-                    );
-                  })
-                )}
-              </div>
-            );
-          })}
-        </div>
-
-        {/* 3. Main Vertical Time Grid */}
-        <div
-          style={{
-            display: 'grid',
-            gridTemplateColumns,
-            height: totalHours * ROW_HEIGHT,
-          }}
-          className="relative"
-        >
-          {/* Sticky Left Time Axis */}
-          <div className="sticky left-0 z-20 bg-white border-r border-slate-200">
-            {hours.map((h) => (
-              <div
-                key={h}
-                style={{ height: ROW_HEIGHT }}
-                className="px-2 pt-1 text-[11px] font-mono text-slate-400 border-b border-slate-100"
-              >
-                {String(h).padStart(2, '0')}:00
-              </div>
-            ))}
-          </div>
-
-          {/* Day Columns */}
-          {dates.map((dateStr) => {
-            const segs = segmentsByDate.get(dateStr) ?? [];
-            const remSegs = removedSegmentsByDate.get(dateStr) ?? [];
-
-            return (
-              <div
-                key={dateStr}
-                className="relative border-r border-slate-200 last:border-r-0"
-              >
-                {/* Hourly drop/click slots */}
-                {hours.map((h) => (
-                  <div
-                    key={h}
-                    style={{ height: ROW_HEIGHT }}
-                    onClick={() => {
-                      if (!readOnly) onEmptySlotClick(dateStr, h);
-                    }}
-                    onDragOver={(e) => {
-                      if (!readOnly) e.preventDefault();
-                    }}
-                    onDrop={(e) => {
-                      if (readOnly) return;
-                      e.preventDefault();
-                      const blockId = e.dataTransfer.getData('text/plain');
-                      if (blockId) onMoveBlock(blockId, dateStr, h);
-                    }}
-                    title={
-                      readOnly
-                        ? 'Historical preview (read-only)'
-                        : `Click to add block on ${dateStr} at ${String(h).padStart(2, '0')}:00 ${dispShort}`
+                      );
                     }
-                    className={`border-b border-slate-100 ${readOnly ? '' : 'hover:bg-blue-50/40 cursor-pointer'} transition-colors`}
-                  />
-                ))}
 
-                {/* Removed Ghost Blocks (visible during History Diff Preview) */}
-                {remSegs.map((seg) => {
-                  const b = seg.block;
-                  const top = ((seg.startMin - minHour * 60) / 60) * ROW_HEIGHT;
-                  const height = Math.max(
-                    26,
-                    ((seg.endMin - seg.startMin) / 60) * ROW_HEIGHT - 3
-                  );
-                  return (
-                    <div
-                      key={`rem_${b.id}_${seg.part}_${seg.dateStr}`}
-                      style={{ top: top + 1, height }}
-                      data-testid={`diff-removed-${b.id}`}
-                      className="absolute left-1.5 right-1.5 rounded-lg border-2 border-dashed border-rose-400 bg-rose-50/75 px-2 py-1 overflow-hidden pointer-events-none opacity-85"
-                    >
-                      <div className="flex items-center justify-between gap-1">
-                        <span className="text-[11px] font-mono text-rose-700/80">
-                          {formatMinutes(seg.startMin)}–{formatMinutes(seg.endMin)}
-                        </span>
-                        <span className="text-[10px] px-1 py-0.5 rounded bg-rose-200 text-rose-900 font-semibold">
-                          - Removed
-                        </span>
-                      </div>
-                      <div className="text-xs font-semibold text-rose-900 line-through truncate">
-                        {b.topic}
-                      </div>
-                    </div>
-                  );
-                })}
+                    // Activity Block
+                    const nodeKey = `blk:${b.id}`;
+                    const orderIdx = selectedNodes.indexOf(nodeKey);
+                    const borderAccent = CATEGORY_BORDER[b.category] ?? 'border-l-blue-500';
+                    const startHome = utcMsToZonedParts(b.startUtc, project.homeTimezone);
+                    const showHomeHint = displayTimezone !== project.homeTimezone;
 
-                {/* Rendered Activity & Transition Blocks */}
-                {segs.map((seg) => {
-                  const b = seg.block;
-                  const top = ((seg.startMin - minHour * 60) / 60) * ROW_HEIGHT;
-                  const rawHeight = ((seg.endMin - seg.startMin) / 60) * ROW_HEIGHT - 3;
-                  const height = Math.max(24, rawHeight);
-                  const isEditing = !readOnly && editorTarget?.type === 'block' && editorTarget.id === b.id;
-                  const diffBadge = blockDiffStatus.get(b.id);
-                  const partPrefix =
-                    seg.part === 'cont' ? '(cont.) ' : seg.part === 'start' ? '' : '';
-                  const partSuffix = seg.part === 'start' ? ' → next day' : '';
-
-                  if (b.kind === 'transition') {
-                    const { from, to } = resolveTransitionEndpoints(project, blocks, hotels, b);
-                    const durationMins = Math.max(1, Math.round((b.endUtc - b.startUtc) / 60000));
                     return (
                       <div
                         key={`${b.id}_${seg.part}_${seg.dateStr}`}
-                        draggable={!readOnly}
-                        onDragStart={(e) => {
-                          if (!readOnly) e.dataTransfer.setData('text/plain', b.id);
-                        }}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          if (!readOnly) onSelectBlock(b, false);
-                        }}
-                        style={{ top: top + 1, height }}
-                        className={`absolute left-2 right-2 rounded-lg border border-dashed px-2 py-0.5 ${readOnly ? '' : 'cursor-pointer'} overflow-hidden transition bg-indigo-50/85 ${
-                          diffBadge === 'added'
-                            ? 'border-emerald-500 ring-2 ring-emerald-500/40 bg-emerald-50/75 z-10'
-                            : diffBadge === 'modified'
-                              ? 'border-amber-500 ring-2 ring-amber-500/40 bg-amber-50/75 z-10'
-                              : isEditing
-                                ? 'border-blue-600 ring-2 ring-blue-500/35 z-10'
-                                : 'border-indigo-400 hover:border-indigo-600'
+                        data-testid={`block-seg-${b.id}-${seg.dateStr}`}
+                        data-block-id={b.id}
+                        onPointerDown={(e) => handleSegmentPointerDown(e, seg)}
+                        style={{ top: top + topOffset, height }}
+                        className={`schedule-block-draggable absolute left-1.5 right-1.5 ${radiusClass} bg-white border border-l-4 ${borderAccent} px-2 py-1 ${
+                          readOnly ? '' : 'cursor-grab active:cursor-grabbing'
+                        } overflow-hidden shadow-xs transition ${
+                          isBeingDragged
+                            ? 'opacity-30 grayscale-[45%]'
+                            : diffBadge === 'added'
+                              ? 'border-emerald-500 ring-2 ring-emerald-500/40 bg-emerald-50/40 z-10'
+                              : diffBadge === 'modified'
+                                ? 'border-amber-500 ring-2 ring-amber-500/40 bg-amber-50/40 z-10'
+                                : isEditing
+                                  ? 'border-blue-500 ring-2 ring-blue-500/30 z-10'
+                                  : orderIdx >= 0
+                                    ? 'border-emerald-500 ring-2 ring-emerald-500/25'
+                                    : 'border-slate-200 hover:border-slate-400'
                         }`}
                       >
                         <div className="flex items-center justify-between gap-1">
-                          <div className="flex items-center gap-1 min-w-0">
-                            <ModeIcon mode={b.travelMode} />
-                            <span className="text-[11px] font-semibold text-indigo-950 truncate">
-                              {partPrefix}
-                              {b.durationText || `${durationMins}m`}
-                              {b.costEstimate ? ` · ${b.costEstimate}` : ''}
-                              {partSuffix}
-                            </span>
-                          </div>
-                          <div className="flex items-center gap-0.5 shrink-0">
+                          <span className="text-[11px] font-mono text-slate-500 truncate">
+                            {formatMinutes(seg.startMin)}–{formatMinutes(seg.endMin)} {dispShort}
+                          </span>
+                          <div className="flex items-center gap-1 shrink-0">
+                            {contBadge && (
+                              <span className="text-[10px] px-1 py-0.5 rounded bg-blue-50 text-blue-700 font-semibold">
+                                {contBadge}
+                              </span>
+                            )}
                             {diffBadge && (
                               <span
                                 className={`text-[10px] px-1 py-0.5 rounded font-semibold ${
@@ -504,9 +1182,16 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
                                 {diffBadge === 'added' ? '+Added' : '~Edited'}
                               </span>
                             )}
-                            <span className="text-[10px] font-mono text-indigo-700/80">
-                              {formatMinutes(seg.startMin)}–{formatMinutes(seg.endMin)}
-                            </span>
+                            {b.updatedBy === 'agent' && (
+                              <span className="text-[10px] px-1 py-0.5 rounded bg-violet-100 text-violet-700 font-semibold">
+                                MCP
+                              </span>
+                            )}
+                            {orderIdx >= 0 && (
+                              <span className="w-5 h-5 rounded-full bg-emerald-600 text-white text-xs font-bold flex items-center justify-center">
+                                {orderIdx + 1}
+                              </span>
+                            )}
                             {!readOnly && (
                               <button
                                 type="button"
@@ -514,226 +1199,235 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
                                   e.stopPropagation();
                                   onDeleteBlock(b.id);
                                 }}
-                                title="Delete transition"
-                                className="p-0.5 text-indigo-400 hover:text-rose-600 cursor-pointer"
+                                title="Delete block"
+                                className="p-0.5 text-slate-400 hover:text-rose-600 cursor-pointer"
                               >
                                 <X className="w-3 h-3" />
                               </button>
                             )}
                           </div>
                         </div>
-                        {height >= 34 && (
-                          <div className="text-[11px] text-indigo-800/90 truncate flex items-center gap-1">
-                            <span className="truncate">{from.label}</span>
-                            <ArrowRight className="w-3 h-3 shrink-0" />
-                            <span className="truncate">{to.label}</span>
+                        {height >= 32 && (
+                          <div className="text-xs font-semibold text-slate-900 truncate mt-0.5">
+                            {b.topic}
                           </div>
                         )}
-                        {height > 66 && b.notes && (
-                          <div className="text-[11px] text-indigo-900/75 truncate mt-0.5">
-                            {b.notes}
+                        {height > 54 && !isEndPart && (
+                          <div className="text-[11px] text-slate-500 truncate flex items-center gap-1 mt-0.5">
+                            <MapPin className="w-3 h-3 shrink-0 text-slate-400" />
+                            <span className="truncate">{b.location || 'No location set'}</span>
+                          </div>
+                        )}
+                        {height > 74 && showHomeHint && !isEndPart && (
+                          <div className="text-[10px] text-blue-600/90 truncate mt-0.5">
+                            Home TZ: {startHome.dateStr} {formatMinutes(startHome.minutes)}
                           </div>
                         )}
                       </div>
                     );
-                  }
+                  })}
 
-                  // Activity Block
-                  const nodeKey = `blk:${b.id}`;
-                  const orderIdx = selectedNodes.indexOf(nodeKey);
-                  const borderAccent = CATEGORY_BORDER[b.category] ?? 'border-l-blue-500';
-                  const startHome = utcMsToZonedParts(b.startUtc, project.homeTimezone);
-                  const showHomeHint = displayTimezone !== project.homeTimezone;
+                  {/* Shaded Drop Target Preview (15-min snapped, splits cleanly across midnight) */}
+                  {activeDrag &&
+                    shadeSegs.map((sh) => {
+                      const shadeTop = ((sh.startMin - START_HOUR * 60) / 60) * rowHeight;
+                      const shadeHeight = Math.max(
+                        18,
+                        ((sh.endMin - sh.startMin) / 60) * rowHeight
+                      );
+                      const isStart = sh.part === 'start';
+                      const isMid = sh.part === 'cont' && !sh.isLast;
+                      const isEnd = sh.part === 'cont' && sh.isLast;
+                      const showTopPill = sh.part === 'single' || isStart;
+                      const isOverflowLastVisible =
+                        Boolean(shadeOverflowEndLabel) && sh.dateStr === shadeLastVisibleDate;
+                      const showBottomPill =
+                        sh.part === 'single' || isEnd || isOverflowLastVisible;
 
-                  return (
-                    <div
-                      key={`${b.id}_${seg.part}_${seg.dateStr}`}
-                      draggable={!readOnly}
-                      onDragStart={(e) => {
-                        if (!readOnly) e.dataTransfer.setData('text/plain', b.id);
-                      }}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        if (readOnly) return;
-                        const additive =
-                          multiSelectMode || e.shiftKey || e.metaKey || e.ctrlKey;
-                        onSelectBlock(b, additive);
-                      }}
-                      style={{ top: top + 1, height }}
-                      className={`absolute left-1.5 right-1.5 rounded-lg bg-white border border-l-4 ${borderAccent} px-2 py-1.5 ${readOnly ? '' : 'cursor-pointer'} overflow-hidden shadow-xs transition ${
-                        diffBadge === 'added'
-                          ? 'border-emerald-500 ring-2 ring-emerald-500/40 bg-emerald-50/40 z-10'
-                          : diffBadge === 'modified'
-                            ? 'border-amber-500 ring-2 ring-amber-500/40 bg-amber-50/40 z-10'
-                            : isEditing
-                              ? 'border-blue-500 ring-2 ring-blue-500/30 z-10'
-                              : orderIdx >= 0
-                                ? 'border-emerald-500 ring-2 ring-emerald-500/25'
-                                : 'border-slate-200 hover:border-slate-400'
-                      }`}
-                    >
-                      <div className="flex items-center justify-between gap-1">
-                        <span className="text-[11px] font-mono text-slate-500 truncate">
-                          {formatMinutes(seg.startMin)}–{formatMinutes(seg.endMin)} {dispShort}
-                        </span>
-                        <div className="flex items-center gap-1 shrink-0">
-                          {diffBadge && (
-                            <span
-                              className={`text-[10px] px-1 py-0.5 rounded font-semibold ${
-                                diffBadge === 'added'
-                                  ? 'bg-emerald-100 text-emerald-800'
-                                  : 'bg-amber-100 text-amber-800'
-                              }`}
+                      const splitClass = isStart
+                        ? 'schedule-drop-shade-split-top'
+                        : isMid
+                          ? 'schedule-drop-shade-split-mid'
+                          : isEnd
+                            ? 'schedule-drop-shade-split-end'
+                            : '';
+
+                      const startLabel = shadeCrossesMidnight
+                        ? `${formatShortMonthDay(sh.dateStr)} · ${formatMinutes(sh.startMin)}`
+                        : formatMinutes(sh.startMin);
+                      const endLabel = isOverflowLastVisible
+                        ? `→ ${shadeOverflowEndLabel}`
+                        : shadeCrossesMidnight
+                          ? `${formatShortMonthDay(sh.dateStr)} · ${formatMinutes(sh.endMin)}`
+                          : formatMinutes(sh.endMin);
+
+                      return (
+                        <div
+                          key={`shade_${sh.dateStr}_${sh.part}`}
+                          data-testid={`drop-shade-${sh.dateStr}`}
+                          style={{ top: shadeTop, height: shadeHeight }}
+                          className={`schedule-drop-shade ${splitClass} absolute left-1.5 right-1.5 rounded-lg flex flex-col items-center justify-center`}
+                        >
+                          {showTopPill ? (
+                            <div
+                              data-testid="drop-shade-start-pill"
+                              className="schedule-boundary-pill schedule-boundary-pill-top"
                             >
-                              {diffBadge === 'added' ? '+Added' : '~Edited'}
-                            </span>
+                              {startLabel}
+                            </div>
+                          ) : (
+                            <div className="text-[10px] font-mono text-blue-700 font-semibold pt-0.5">
+                              ↳ 00:00
+                            </div>
                           )}
-                          {b.updatedBy === 'agent' && (
-                            <span className="text-[10px] px-1 py-0.5 rounded bg-violet-100 text-violet-700 font-semibold">
-                              MCP
-                            </span>
-                          )}
-                          {orderIdx >= 0 && (
-                            <span className="w-5 h-5 rounded-full bg-emerald-600 text-white text-xs font-bold flex items-center justify-center">
-                              {orderIdx + 1}
-                            </span>
-                          )}
-                          {!readOnly && (
-                            <button
-                              type="button"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                onDeleteBlock(b.id);
-                              }}
-                              title="Delete block"
-                              className="p-0.5 text-slate-400 hover:text-rose-600 cursor-pointer"
-                            >
-                              <X className="w-3 h-3" />
-                            </button>
-                          )}
-                        </div>
-                      </div>
-                      <div className="text-xs font-semibold text-slate-900 truncate mt-0.5">
-                        {partPrefix}
-                        {b.topic}
-                        {partSuffix}
-                      </div>
-                      {height > 54 && (
-                        <div className="text-[11px] text-slate-500 truncate flex items-center gap-1 mt-0.5">
-                          <MapPin className="w-3 h-3 shrink-0 text-slate-400" />
-                          <span className="truncate">{b.location || 'No location set'}</span>
-                        </div>
-                      )}
-                      {height > 74 && showHomeHint && (
-                        <div className="text-[10px] text-blue-600/90 truncate mt-0.5">
-                          Home TZ: {startHome.dateStr} {formatMinutes(startHome.minutes)}
-                        </div>
-                      )}
-                    </div>
-                  );
-                })}
-              </div>
-            );
-          })}
-        </div>
 
-        {/* 4. Evening End Hotel Row (optional per day, independent from Start) */}
-        <div
-          style={{ display: 'grid', gridTemplateColumns }}
-          className="border-t border-slate-200 bg-slate-50/50"
-        >
-          <div className="sticky left-0 z-20 bg-slate-50 px-2 py-2 text-[11px] font-semibold text-slate-500 border-r border-slate-200 flex items-center gap-1">
-            <Moon className="w-3.5 h-3.5 text-indigo-500 shrink-0" />
-            <span>End</span>
-          </div>
-          {dates.map((dateStr) => {
-            const items = endHotelsByDate.get(dateStr) ?? [];
-            return (
-              <div
-                key={dateStr}
-                className="p-1.5 border-r border-slate-200 last:border-r-0 space-y-1"
-              >
-                {items.length === 0 ? (
-                  readOnly ? (
-                    <div className="rounded-lg border border-dashed border-slate-200 px-2 py-1.5 text-xs text-slate-300">
-                      No end hotel
-                    </div>
-                  ) : (
-                    <button
-                      type="button"
-                      onClick={() => onAddHotelClick('end', dateStr)}
-                      className="w-full text-left rounded-lg border border-dashed border-slate-300 px-2 py-1.5 text-xs text-slate-400 hover:text-indigo-600 hover:border-indigo-400 hover:bg-indigo-50/40 transition flex items-center gap-1 cursor-pointer"
-                    >
-                      <Plus className="w-3 h-3" />
-                      <span>Set end / hotel</span>
-                    </button>
-                  )
-                ) : (
-                  items.map(({ hotel, displayTime, subTag }) => {
-                    const key = `hotel:${hotel.id}`;
-                    const orderIdx = selectedNodes.indexOf(key);
-                    const isEditing = !readOnly && editorTarget?.type === 'hotel' && editorTarget.id === hotel.id;
-                    const hDiff = hotelDiffStatus.get(hotel.id);
-                    return (
-                      <div
-                        key={hotel.id}
-                        onClick={(e) => {
-                          if (readOnly) return;
-                          const additive =
-                            multiSelectMode || e.shiftKey || e.metaKey || e.ctrlKey;
-                          onSelectHotel(hotel, additive);
-                        }}
-                        className={`rounded-lg border px-2 py-1.5 ${readOnly ? '' : 'cursor-pointer'} bg-white transition flex items-center justify-between gap-1.5 ${
-                          hDiff === 'added'
-                            ? 'border-emerald-500 ring-2 ring-emerald-500/35 bg-emerald-50/40'
-                            : hDiff === 'modified'
-                              ? 'border-amber-500 ring-2 ring-amber-500/35 bg-amber-50/40'
-                              : isEditing
-                                ? 'border-blue-500 ring-2 ring-blue-500/30'
-                                : orderIdx >= 0
-                                  ? 'border-emerald-500 ring-2 ring-emerald-500/25'
-                                  : 'border-slate-200 hover:border-indigo-400'
-                        }`}
-                      >
-                        <div className="min-w-0">
-                          <div className="text-xs font-semibold text-slate-900 truncate flex items-center gap-1">
-                            <Moon className="w-3 h-3 text-indigo-500 shrink-0" />
-                            <span className="truncate">{hotel.name}</span>
-                            {hDiff && (
-                              <span
-                                className={`text-[10px] px-1 rounded font-semibold shrink-0 ${
-                                  hDiff === 'added'
-                                    ? 'bg-emerald-100 text-emerald-800'
-                                    : 'bg-amber-100 text-amber-800'
-                                }`}
-                              >
-                                {hDiff === 'added' ? '+New' : '~Edit'}
-                              </span>
-                            )}
-                          </div>
-                          <div className="text-[11px] text-slate-500 truncate">
-                            Arrive {displayTime}
-                          </div>
-                          {subTag && (
-                            <div className="text-[11px] text-blue-600 font-medium truncate">
-                              {subTag}
+                          {shadeHeight >= 40 && (
+                            <div className="text-[11px] font-semibold text-blue-700 px-2 text-center truncate">
+                              {isStart
+                                ? `Continues → ${formatShortMonthDay(addDaysIso(sh.dateStr, 1))}`
+                                : isEnd
+                                  ? `Ends on ${formatShortMonthDay(sh.dateStr)}`
+                                  : isMid
+                                    ? 'Full day'
+                                    : `Drop · ${activeDrag.durationMin}m`}
+                            </div>
+                          )}
+
+                          {showBottomPill ? (
+                            <div
+                              data-testid="drop-shade-end-pill"
+                              className="schedule-boundary-pill schedule-boundary-pill-bottom"
+                            >
+                              {endLabel}
+                            </div>
+                          ) : (
+                            <div className="text-[10px] font-mono text-blue-700 font-semibold mt-auto pb-0.5">
+                              24:00 →
                             </div>
                           )}
                         </div>
-                        {orderIdx >= 0 && (
-                          <span className="w-5 h-5 rounded-full bg-emerald-600 text-white text-xs font-bold flex items-center justify-center shrink-0">
-                            {orderIdx + 1}
-                          </span>
-                        )}
+                      );
+                    })}
+                </div>
+              );
+            })}
+          </div>
+
+          {/* 4. Evening End Hotel Row (optional per day, independent from Start) */}
+          <div
+            style={{ display: 'grid', gridTemplateColumns }}
+            className="border-t border-slate-200 bg-slate-50/50"
+          >
+            <div className="sticky left-0 z-20 bg-slate-50 px-2 py-2 text-[11px] font-semibold text-slate-500 border-r border-slate-200 flex items-center gap-1">
+              <Moon className="w-3.5 h-3.5 text-indigo-500 shrink-0" />
+              <span>End</span>
+            </div>
+            {dates.map((dateStr) => {
+              const items = endHotelsByDate.get(dateStr) ?? [];
+              return (
+                <div
+                  key={dateStr}
+                  className="p-1.5 border-r border-slate-200 last:border-r-0 space-y-1"
+                >
+                  {items.length === 0 ? (
+                    readOnly ? (
+                      <div className="rounded-lg border border-dashed border-slate-200 px-2 py-1.5 text-xs text-slate-300">
+                        No end hotel
                       </div>
-                    );
-                  })
-                )}
-              </div>
-            );
-          })}
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => onAddHotelClick('end', dateStr)}
+                        className="w-full text-left rounded-lg border border-dashed border-slate-300 px-2 py-1.5 text-xs text-slate-400 hover:text-indigo-600 hover:border-indigo-400 hover:bg-indigo-50/40 transition flex items-center gap-1 cursor-pointer"
+                      >
+                        <Plus className="w-3 h-3" />
+                        <span>Set end / hotel</span>
+                      </button>
+                    )
+                  ) : (
+                    items.map(({ hotel, displayTime, subTag }) => {
+                      const key = `hotel:${hotel.id}`;
+                      const orderIdx = selectedNodes.indexOf(key);
+                      const isEditing =
+                        !readOnly && editorTarget?.type === 'hotel' && editorTarget.id === hotel.id;
+                      const hDiff = hotelDiffStatus.get(hotel.id);
+                      return (
+                        <div
+                          key={hotel.id}
+                          onClick={(e) => {
+                            if (readOnly) return;
+                            const additive =
+                              multiSelectMode || e.shiftKey || e.metaKey || e.ctrlKey;
+                            onSelectHotel(hotel, additive);
+                          }}
+                          className={`rounded-lg border px-2 py-1.5 ${readOnly ? '' : 'cursor-pointer'} bg-white transition flex items-center justify-between gap-1.5 ${
+                            hDiff === 'added'
+                              ? 'border-emerald-500 ring-2 ring-emerald-500/35 bg-emerald-50/40'
+                              : hDiff === 'modified'
+                                ? 'border-amber-500 ring-2 ring-amber-500/35 bg-amber-50/40'
+                                : isEditing
+                                  ? 'border-blue-500 ring-2 ring-blue-500/30'
+                                  : orderIdx >= 0
+                                    ? 'border-emerald-500 ring-2 ring-emerald-500/25'
+                                    : 'border-slate-200 hover:border-indigo-400'
+                          }`}
+                        >
+                          <div className="min-w-0">
+                            <div className="text-xs font-semibold text-slate-900 truncate flex items-center gap-1">
+                              <Moon className="w-3 h-3 text-indigo-500 shrink-0" />
+                              <span className="truncate">{hotel.name}</span>
+                              {hDiff && (
+                                <span
+                                  className={`text-[10px] px-1 rounded font-semibold shrink-0 ${
+                                    hDiff === 'added'
+                                      ? 'bg-emerald-100 text-emerald-800'
+                                      : 'bg-amber-100 text-amber-800'
+                                  }`}
+                                >
+                                  {hDiff === 'added' ? '+New' : '~Edit'}
+                                </span>
+                              )}
+                            </div>
+                            <div className="text-[11px] text-slate-500 truncate">
+                              Arrive {displayTime}
+                            </div>
+                            {subTag && (
+                              <div className="text-[11px] text-blue-600 font-medium truncate">
+                                {subTag}
+                              </div>
+                            )}
+                          </div>
+                          {orderIdx >= 0 && (
+                            <span className="w-5 h-5 rounded-full bg-emerald-600 text-white text-xs font-bold flex items-center justify-center shrink-0">
+                              {orderIdx + 1}
+                            </span>
+                          )}
+                        </div>
+                      );
+                    })
+                  )}
+                </div>
+              );
+            })}
+          </div>
         </div>
       </div>
+
+      {/* Floating Drag Ghost */}
+      {activeDrag && (
+        <div
+          ref={ghostRef}
+          style={{ width: activeDrag.ghostWidth }}
+          className="schedule-floating-ghost rounded-lg bg-white border border-blue-600 px-2.5 py-1.5"
+        >
+          <div className="text-[11px] font-mono text-blue-700 font-semibold truncate">
+            {activeGhostRangeText}
+          </div>
+          <div className="text-xs font-semibold text-slate-900 truncate">
+            {activeDrag.block.topic}
+          </div>
+        </div>
+      )}
     </div>
   );
 };

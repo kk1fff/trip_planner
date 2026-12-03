@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  diffDaysIso,
   formatMinutes,
   projectBlockSegments,
   projectHotel,
@@ -89,7 +90,53 @@ test('Late-night block after 23:45 clamps cleanly to 1440 (24:00)', () => {
   assert.equal(segs.length, 1);
   assert.equal(segs[0].startMin, 1430);
   assert.equal(segs[0].endMin, 1440);
+  assert.equal(segs[0].isLast, true);
   assert.equal(formatMinutes(segs[0].endMin), '24:00');
+});
+
+test('Multi-day cross-midnight segmentation preserves start, mid, and end segments accurately', () => {
+  assert.equal(diffDaysIso('2026-12-06', '2026-12-08'), 2);
+  assert.equal(diffDaysIso('2026-12-08', '2026-12-06'), -2);
+
+  const startUtc = zonedLocalToUtcMs('2026-12-06', 22 * 60 + 30, 'Asia/Tokyo');
+  const endUtc = zonedLocalToUtcMs('2026-12-08', 1 * 60 + 15, 'Asia/Tokyo');
+  const multiDayBlock: TripBlock = {
+    id: 'blk_multi',
+    projectId: 'proj_1',
+    kind: 'activity',
+    startUtc,
+    endUtc,
+    topic: 'Overnight Ferry',
+    location: 'Tokyo Bay',
+    address: '',
+    lat: null,
+    lng: null,
+    category: 'activity',
+    travelMode: 'transit',
+    durationText: '',
+    costEstimate: '',
+    notes: '',
+    updatedBy: 'user',
+    createdAt: '',
+    updatedAt: '',
+  };
+
+  const segs = projectBlockSegments(multiDayBlock, 'Asia/Tokyo');
+  assert.equal(segs.length, 3);
+  assert.deepEqual(
+    segs.map((s) => ({
+      dateStr: s.dateStr,
+      startMin: s.startMin,
+      endMin: s.endMin,
+      part: s.part,
+      isLast: s.isLast,
+    })),
+    [
+      { dateStr: '2026-12-06', startMin: 1350, endMin: 1440, part: 'start', isLast: false },
+      { dateStr: '2026-12-07', startMin: 0, endMin: 1440, part: 'cont', isLast: false },
+      { dateStr: '2026-12-08', startMin: 0, endMin: 75, part: 'cont', isLast: true },
+    ]
+  );
 });
 
 test('Hotel timezone boundary policies (follow-tz vs pin-local)', () => {
