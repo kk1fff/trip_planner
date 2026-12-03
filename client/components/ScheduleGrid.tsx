@@ -133,6 +133,7 @@ interface ActiveDragState {
 }
 
 interface DragSession {
+  pointerId: number;
   block: TripBlock;
   durationMs: number;
   durationMin: number;
@@ -393,19 +394,35 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
       ghostRef.current.style.top = `${clientY - 18}px`;
     }
 
-    // Determine day column under pointer
+    // Determine day column under pointer (explicit first/last bounds + nearest-column fallback)
     const wrapRect = wrap.getBoundingClientRect();
     const clampedX = Math.max(
       wrapRect.left + TIME_COL_WIDTH + 4,
       Math.min(wrapRect.right - 4, clientX)
     );
     const cols = Array.from(gridBody.querySelectorAll<HTMLElement>('[data-day-date]'));
-    let pointerDateStr = utcMsToZonedParts(session.targetStartUtc, tz).dateStr;
-    for (const col of cols) {
-      const r = col.getBoundingClientRect();
-      if (clampedX >= r.left && clampedX <= r.right && col.dataset.dayDate) {
-        pointerDateStr = col.dataset.dayDate;
-        break;
+    let pointerDateStr = curDates[0];
+    if (cols.length > 0) {
+      const firstRect = cols[0].getBoundingClientRect();
+      const lastRect = cols[cols.length - 1].getBoundingClientRect();
+      if (clampedX <= firstRect.left) {
+        pointerDateStr = cols[0].dataset.dayDate ?? curDates[0];
+      } else if (clampedX >= lastRect.right) {
+        pointerDateStr = cols[cols.length - 1].dataset.dayDate ?? curDates[curDates.length - 1];
+      } else {
+        let bestDist = Infinity;
+        for (const col of cols) {
+          const r = col.getBoundingClientRect();
+          if (clampedX >= r.left && clampedX <= r.right && col.dataset.dayDate) {
+            pointerDateStr = col.dataset.dayDate;
+            break;
+          }
+          const dist = Math.abs(clampedX - (r.left + r.right) / 2);
+          if (dist < bestDist && col.dataset.dayDate) {
+            bestDist = dist;
+            pointerDateStr = col.dataset.dayDate;
+          }
+        }
       }
     }
 
@@ -514,11 +531,11 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
     }
   }, [readOnly, cancelDrag]);
 
-  // Global pointer & Escape listeners for pointer-based block dragging
+  // Global pointer, blur & Escape listeners for pointer-based block dragging
   useEffect(() => {
     const onPointerMove = (e: PointerEvent) => {
       const session = dragSessionRef.current;
-      if (!session) return;
+      if (!session || e.pointerId !== session.pointerId) return;
       session.lastX = e.clientX;
       session.lastY = e.clientY;
 
@@ -542,9 +559,9 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
       updateDragPosition(e.clientX, e.clientY);
     };
 
-    const onPointerUp = () => {
+    const onPointerUp = (e: PointerEvent) => {
       const session = dragSessionRef.current;
-      if (!session) return;
+      if (!session || e.pointerId !== session.pointerId) return;
       stopAutoScroll();
       dragSessionRef.current = null;
       document.body.style.cursor = '';
@@ -561,6 +578,12 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
       }
     };
 
+    const onPointerCancel = (e: PointerEvent) => {
+      const session = dragSessionRef.current;
+      if (!session || e.pointerId !== session.pointerId) return;
+      cancelDrag();
+    };
+
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape' && dragSessionRef.current) {
         cancelDrag();
@@ -569,13 +592,15 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
 
     window.addEventListener('pointermove', onPointerMove);
     window.addEventListener('pointerup', onPointerUp);
-    window.addEventListener('pointercancel', cancelDrag);
+    window.addEventListener('pointercancel', onPointerCancel);
+    window.addEventListener('blur', cancelDrag);
     window.addEventListener('keydown', onKeyDown);
 
     return () => {
       window.removeEventListener('pointermove', onPointerMove);
       window.removeEventListener('pointerup', onPointerUp);
-      window.removeEventListener('pointercancel', cancelDrag);
+      window.removeEventListener('pointercancel', onPointerCancel);
+      window.removeEventListener('blur', cancelDrag);
       window.removeEventListener('keydown', onKeyDown);
       stopAutoScroll();
       document.body.style.cursor = '';
@@ -595,7 +620,7 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
     e: React.PointerEvent<HTMLDivElement>,
     seg: ProjectedBlockSegment
   ) => {
-    if (readOnly || e.button !== 0) return;
+    if (readOnly || e.button !== 0 || dragSessionRef.current) return;
     if ((e.target as HTMLElement).closest('button')) return;
 
     e.preventDefault();
@@ -618,6 +643,7 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
     const additive = multiSelectMode || e.shiftKey || e.metaKey || e.ctrlKey;
 
     dragSessionRef.current = {
+      pointerId: e.pointerId,
       block: blk,
       durationMs,
       durationMin,
@@ -636,45 +662,63 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
   };
 
   // Pre-split active drag shade across day columns
-  const { shadeByDate, shadeCrossesMidnight, shadeOverflowEndLabel, shadeLastVisibleDate } =
-    useMemo(() => {
-      const map = new Map<string, ProjectedBlockSegment[]>();
-      if (!activeDrag) {
-        return {
-          shadeByDate: map,
-          shadeCrossesMidnight: false,
-          shadeOverflowEndLabel: null as string | null,
-          shadeLastVisibleDate: null as string | null,
-        };
-      }
-      const synthetic: TripBlock = {
-        ...activeDrag.block,
-        startUtc: activeDrag.targetStartUtc,
-        endUtc: activeDrag.targetEndUtc,
+  const {
+    shadeByDate,
+    shadeCrossesMidnight,
+    shadeOverflowStartLabel,
+    shadeFirstVisibleDate,
+    shadeOverflowEndLabel,
+    shadeLastVisibleDate,
+  } = useMemo(() => {
+    const map = new Map<string, ProjectedBlockSegment[]>();
+    if (!activeDrag) {
+      return {
+        shadeByDate: map,
+        shadeCrossesMidnight: false,
+        shadeOverflowStartLabel: null as string | null,
+        shadeFirstVisibleDate: null as string | null,
+        shadeOverflowEndLabel: null as string | null,
+        shadeLastVisibleDate: null as string | null,
       };
-      const segs = projectBlockSegments(synthetic, displayTimezone);
-      const visibleDateSet = new Set(dates);
-      let lastVisible: string | null = null;
-      let overflowEnd: string | null = null;
+    }
+    const synthetic: TripBlock = {
+      ...activeDrag.block,
+      startUtc: activeDrag.targetStartUtc,
+      endUtc: activeDrag.targetEndUtc,
+    };
+    const segs = projectBlockSegments(synthetic, displayTimezone);
+    const visibleDateSet = new Set(dates);
+    let firstVisible: string | null = null;
+    let lastVisible: string | null = null;
+    let overflowStart: string | null = null;
+    let overflowEnd: string | null = null;
 
-      for (const s of segs) {
-        if (visibleDateSet.has(s.dateStr)) {
-          const list = map.get(s.dateStr) ?? [];
-          list.push(s);
-          map.set(s.dateStr, list);
-          lastVisible = s.dateStr;
-        } else if (s.isLast) {
+    for (const s of segs) {
+      if (visibleDateSet.has(s.dateStr)) {
+        const list = map.get(s.dateStr) ?? [];
+        list.push(s);
+        map.set(s.dateStr, list);
+        if (firstVisible === null) firstVisible = s.dateStr;
+        lastVisible = s.dateStr;
+      } else {
+        if (s.part === 'single' || s.part === 'start') {
+          overflowStart = `${formatShortMonthDay(s.dateStr)} · ${formatMinutes(s.startMin)}`;
+        }
+        if (s.isLast) {
           overflowEnd = `${formatShortMonthDay(s.dateStr)} · ${formatMinutes(s.endMin)}`;
         }
       }
+    }
 
-      return {
-        shadeByDate: map,
-        shadeCrossesMidnight: segs.length > 1,
-        shadeOverflowEndLabel: overflowEnd,
-        shadeLastVisibleDate: lastVisible,
-      };
-    }, [activeDrag, displayTimezone, dates]);
+    return {
+      shadeByDate: map,
+      shadeCrossesMidnight: segs.length > 1,
+      shadeOverflowStartLabel: overflowStart,
+      shadeFirstVisibleDate: firstVisible,
+      shadeOverflowEndLabel: overflowEnd,
+      shadeLastVisibleDate: lastVisible,
+    };
+  }, [activeDrag, displayTimezone, dates]);
 
   const activeGhostRangeText = useMemo(() => {
     if (!activeDrag) return '';
@@ -1238,7 +1282,10 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
                       const isStart = sh.part === 'start';
                       const isMid = sh.part === 'cont' && !sh.isLast;
                       const isEnd = sh.part === 'cont' && sh.isLast;
-                      const showTopPill = sh.part === 'single' || isStart;
+                      const isOverflowFirstVisible =
+                        Boolean(shadeOverflowStartLabel) && sh.dateStr === shadeFirstVisibleDate;
+                      const showTopPill =
+                        sh.part === 'single' || isStart || isOverflowFirstVisible;
                       const isOverflowLastVisible =
                         Boolean(shadeOverflowEndLabel) && sh.dateStr === shadeLastVisibleDate;
                       const showBottomPill =
@@ -1252,9 +1299,11 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
                             ? 'schedule-drop-shade-split-end'
                             : '';
 
-                      const startLabel = shadeCrossesMidnight
-                        ? `${formatShortMonthDay(sh.dateStr)} · ${formatMinutes(sh.startMin)}`
-                        : formatMinutes(sh.startMin);
+                      const startLabel = isOverflowFirstVisible
+                        ? `← ${shadeOverflowStartLabel}`
+                        : shadeCrossesMidnight
+                          ? `${formatShortMonthDay(sh.dateStr)} · ${formatMinutes(sh.startMin)}`
+                          : formatMinutes(sh.startMin);
                       const endLabel = isOverflowLastVisible
                         ? `→ ${shadeOverflowEndLabel}`
                         : shadeCrossesMidnight

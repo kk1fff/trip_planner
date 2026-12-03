@@ -791,8 +791,12 @@ export const EditPanel: React.FC<EditPanelProps> = ({
                       ISO_DATE_RE.test(startDate) &&
                       ISO_DATE_RE.test(endDate)
                     ) {
-                      const spanDays = Math.max(0, diffDaysIso(startDate, endDate));
-                      setEndDate(addDaysIso(nextStart, spanDays));
+                      try {
+                        const spanDays = Math.max(0, diffDaysIso(startDate, endDate));
+                        setEndDate(addDaysIso(nextStart, spanDays));
+                      } catch {
+                        // ignore intermediate/out-of-range calendar dates while typing
+                      }
                     }
                     setStartDate(nextStart);
                   }}
@@ -816,16 +820,24 @@ export const EditPanel: React.FC<EditPanelProps> = ({
           <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-2 space-y-1.5">
             <div className="flex items-center justify-between gap-1">
               <span className="font-semibold text-slate-700 text-xs">End ({dispShort})</span>
-              {ISO_DATE_RE.test(startDate) &&
-                ISO_DATE_RE.test(endDate) &&
-                endDate > startDate && (
-                  <span
-                    data-testid="cross-day-badge"
-                    className="px-1.5 py-0.5 rounded bg-blue-100 text-blue-700 font-semibold text-[11px]"
-                  >
-                    Spans across midnight
-                  </span>
-                )}
+              {(() => {
+                if (!ISO_DATE_RE.test(startDate) || !ISO_DATE_RE.test(endDate)) return null;
+                try {
+                  const spanDays = diffDaysIso(startDate, endDate);
+                  const spansMidnight =
+                    spanDays > 1 || (spanDays === 1 && endTime !== '00:00');
+                  return spansMidnight ? (
+                    <span
+                      data-testid="cross-day-badge"
+                      className="px-1.5 py-0.5 rounded bg-blue-100 text-blue-700 font-semibold text-[11px]"
+                    >
+                      Spans across midnight
+                    </span>
+                  ) : null;
+                } catch {
+                  return null;
+                }
+              })()}
             </div>
             <div className="grid grid-cols-2 gap-2">
               <div>
