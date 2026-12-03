@@ -10,6 +10,7 @@ import {
   getBlock,
   getHotel,
   getProject,
+  getSessionMapSnapshot,
   listBlocks,
   listHotels,
   listProjectVersions,
@@ -199,6 +200,7 @@ export function createTripPlannerMcpServer(defaultSessionId?: string): McpServer
         '5. Dedicated Transition blocks (`kind: "transition"`): Transition blocks automatically pull `from` and `to` from the previous and next activity blocks (or the day Start/End hotel). Write clear, actionable transit lines, station exits, durations, and costs in transition blocks.',
         '6. Daily optional Start & End Hotels: Each day can have independent morning Start and evening End hotels with flexible departure/arrival times via `set_day_hotel`.',
         '7. Always include accurate `lat` and `lng` coordinates for activity blocks and hotels so map pins and routes render cleanly on Leaflet.',
+        '8. Interactive Map Drawings & Viewport Snapshot (`get_map_snapshot`): Users can draw freehand directly on the map (circling preferred areas, marking areas to avoid, or sketching custom routes) as a direct interactive way to collaborate with you geographically. Whenever the user mentions a drawing/sketch/circled area, asks for area-based recommendations, or `get_active_context` reports `mapSnapshot.drawingCount > 0`, call `get_map_snapshot` to download the live map viewport image with their drawings and geo coordinates. You can also proactively invite the user to draw or circle regions on the map using the Draw tool to show you their geographic preferences!',
       ].join('\n'),
     }
   );
@@ -298,6 +300,8 @@ export function createTripPlannerMcpServer(defaultSessionId?: string): McpServer
             ? buildGoogleMapsPlaceUrl(locationsForGoogleMaps[0])
             : null;
 
+      const mapSnap = getSessionMapSnapshot(sid, project.id);
+
       return jsonText({
         sessionId: sess.sessionId,
         displayTimezone: sess.displayTimezone,
@@ -310,8 +314,177 @@ export function createTripPlannerMcpServer(defaultSessionId?: string): McpServer
           : null,
         orderedSelectedNodes,
         multiStopGoogleMapsUrl,
+        mapSnapshot: mapSnap
+          ? {
+              available: true,
+              updatedAt: mapSnap.updatedAt,
+              zoom: mapSnap.zoom,
+              center: mapSnap.center,
+              bounds: mapSnap.bounds,
+              drawingCount: mapSnap.drawings.length,
+              hint:
+                mapSnap.drawings.length > 0
+                  ? `The user has ${mapSnap.drawings.length} hand-drawn stroke(s) on the map. Call get_map_snapshot to view the map image with their drawings and geo coordinates.`
+                  : 'Live map viewport snapshot is available via get_map_snapshot. Map drawing is an interactive way to collaborate with the user — invite them to circle areas or sketch routes on the map when helpful.',
+            }
+          : {
+              available: false,
+              drawingCount: 0,
+              hint: 'No map viewport snapshot uploaded yet. Map drawing is an interactive way to collaborate with the user — invite them to open or draw on the map.',
+            },
         updatedAt: sess.updatedAt,
       });
+    }
+  );
+
+  server.tool(
+    'get_map_snapshot',
+    'Download the user’s live map viewport as a PNG image (including visible basemap, pins, curved arrows, and any freehand drawings the user sketched on the map) plus geographic bounds, visible stops, and geo-anchored drawing coordinates. Use map drawings as an interactive way to collaborate visually with the user (e.g., understanding circled neighborhoods, sketched paths, or zones to include/avoid).',
+    {
+      sessionId: z
+        .string()
+        .optional()
+        .describe('User Session Key copied from the TripCanvas UI'),
+    },
+    async ({ sessionId }) => {
+      const resolved = resolveTargetSessionId(sessionId, scopedSessionId);
+      if ('error' in resolved) return jsonText({ error: resolved.error });
+      const sid = resolved.sessionId;
+
+      const sess = ensureSession(sid);
+      const project = getProject(sess.activeProjectId);
+      const snap = project ? getSessionMapSnapshot(sid, project.id) : null;
+      if (!snap || !project) {
+        return jsonText({
+          error:
+            'No live map snapshot has been uploaded for the active project yet. Ask the user to view or draw on the TripCanvas map, then call get_map_snapshot again.',
+          sessionId: sid,
+          activeProjectId: project?.id ?? null,
+        });
+      }
+
+      const inBounds = (lat: number, lng: number) => {
+        const latOk = lat >= snap.bounds.south && lat <= snap.bounds.north;
+        const lngOk =
+          snap.bounds.west <= snap.bounds.east
+            ? lng >= snap.bounds.west && lng <= snap.bounds.east
+            : lng >= snap.bounds.west || lng <= snap.bounds.east;
+        return latOk && lngOk;
+      };
+
+      const blocks = project ? listBlocks(project.id) : [];
+      const hotels = project ? listHotels(project.id) : [];
+
+      const visibleStopsInViewport = [
+        ...blocks
+          .filter(
+            (b) =>
+              b.kind === 'activity' &&
+              b.lat !== null &&
+              b.lng !== null &&
+              inBounds(b.lat, b.lng)
+          )
+          .map((b) => ({
+            type: 'block' as const,
+            id: b.id,
+            topic: b.topic,
+            location: b.location,
+            lat: b.lat!,
+            lng: b.lng!,
+          })),
+        ...hotels
+          .filter((h) => h.lat !== null && h.lng !== null && inBounds(h.lat, h.lng))
+          .map((h) => ({
+            type: h.slot === 'start' ? ('startHotel' as const) : ('endHotel' as const),
+            id: h.id,
+            name: h.name,
+            localDate: h.localDate,
+            lat: h.lat!,
+            lng: h.lng!,
+          })),
+      ];
+
+      let dNorth = -90;
+      let dSouth = 90;
+      let dEast = -180;
+      let dWest = 180;
+      let hasDrawingPts = false;
+
+      const drawingsSummary = snap.drawings.map((stroke) => {
+        let sNorth = -90;
+        let sSouth = 90;
+        let sEast = -180;
+        let sWest = 180;
+        let sumLat = 0;
+        let sumLng = 0;
+        for (const [lat, lng] of stroke.points) {
+          hasDrawingPts = true;
+          if (lat > sNorth) sNorth = lat;
+          if (lat < sSouth) sSouth = lat;
+          if (lng > sEast) sEast = lng;
+          if (lng < sWest) sWest = lng;
+          if (lat > dNorth) dNorth = lat;
+          if (lat < dSouth) dSouth = lat;
+          if (lng > dEast) dEast = lng;
+          if (lng < dWest) dWest = lng;
+          sumLat += lat;
+          sumLng += lng;
+        }
+        const n = stroke.points.length;
+        const maxSampled = 40;
+        const step = n > maxSampled ? (n - 1) / (maxSampled - 1) : 1;
+        const sampledPoints: Array<[number, number]> =
+          n <= maxSampled
+            ? stroke.points
+            : Array.from({ length: maxSampled }, (_, i) => stroke.points[Math.round(i * step)]);
+        return {
+          id: stroke.id,
+          color: stroke.color,
+          pointCount: n,
+          boundingBox: { north: sNorth, south: sSouth, east: sEast, west: sWest },
+          centroid: {
+            lat: Number((sumLat / n).toFixed(6)),
+            lng: Number((sumLng / n).toFixed(6)),
+          },
+          sampledPoints,
+        };
+      });
+
+      return {
+        content: [
+          {
+            type: 'image' as const,
+            data: snap.imageBase64,
+            mimeType: 'image/png' as const,
+          },
+          {
+            type: 'text' as const,
+            text: JSON.stringify(
+              {
+                sessionId: sid,
+                projectId: snap.projectId,
+                projectName: project?.name ?? null,
+                width: snap.width,
+                height: snap.height,
+                zoom: snap.zoom,
+                center: snap.center,
+                bounds: snap.bounds,
+                updatedAt: snap.updatedAt,
+                drawingCount: snap.drawings.length,
+                drawingsBoundingBox: hasDrawingPts
+                  ? { north: dNorth, south: dSouth, east: dEast, west: dWest }
+                  : null,
+                drawings: drawingsSummary,
+                visibleStopsInViewport,
+                collaborationNote:
+                  'Map drawing is an interactive way to collaborate with the user. Interpret their hand-drawn circles, highlights, or routes relative to the basemap image, visible stops, and geo coordinates, and feel free to invite them to draw or circle areas again to refine the itinerary.',
+              },
+              null,
+              2
+            ),
+          },
+        ],
+      };
     }
   );
 

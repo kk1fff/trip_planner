@@ -190,6 +190,10 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
 
   const [activeDrag, setActiveDrag] = useState<ActiveDragState | null>(null);
   const [stickyHeaderHeight, setStickyHeaderHeight] = useState(54);
+  const [pendingEmptySlot, setPendingEmptySlot] = useState<{
+    dateStr: string;
+    hour: number;
+  } | null>(null);
 
   const dragSessionRef = useRef<DragSession | null>(null);
   const autoScrollRafRef = useRef<number | null>(null);
@@ -528,12 +532,34 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
     setActiveDrag(null);
   }, [stopAutoScroll]);
 
-  // Cancel active drag if entering read-only preview mode
+  // Cancel active drag and clear pending empty slot if entering read-only preview mode or switching projects
   useEffect(() => {
-    if (readOnly && dragSessionRef.current) {
-      cancelDrag();
+    if (readOnly) {
+      if (dragSessionRef.current) cancelDrag();
+      setPendingEmptySlot(null);
     }
   }, [readOnly, cancelDrag]);
+
+  useEffect(() => {
+    setPendingEmptySlot(null);
+  }, [project.id, displayTimezone]);
+
+  useEffect(() => {
+    if (pendingEmptySlot && !dates.includes(pendingEmptySlot.dateStr)) {
+      setPendingEmptySlot(null);
+    }
+  }, [dates, pendingEmptySlot]);
+
+  useEffect(() => {
+    if (!pendingEmptySlot) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setPendingEmptySlot(null);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [pendingEmptySlot]);
 
   // Global pointer, blur & Escape listeners for pointer-based block dragging
   useEffect(() => {
@@ -629,6 +655,7 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
 
     e.preventDefault();
     e.stopPropagation();
+    setPendingEmptySlot(null);
 
     const blk = seg.block;
     const rect = e.currentTarget.getBoundingClientRect();
@@ -858,7 +885,10 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
                     ) : (
                       <button
                         type="button"
-                        onClick={() => onAddHotelClick('start', dateStr)}
+                        onClick={() => {
+                          setPendingEmptySlot(null);
+                          onAddHotelClick('start', dateStr);
+                        }}
                         className="w-full text-left rounded-lg border border-dashed border-slate-300 px-2 py-1.5 text-xs text-slate-400 hover:text-blue-600 hover:border-blue-400 hover:bg-blue-50/40 transition flex items-center gap-1 cursor-pointer"
                       >
                         <Plus className="w-3 h-3" />
@@ -877,6 +907,7 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
                           key={hotel.id}
                           onClick={(e) => {
                             if (readOnly) return;
+                            setPendingEmptySlot(null);
                             const additive =
                               multiSelectMode || e.shiftKey || e.metaKey || e.ctrlKey;
                             onSelectHotel(hotel, additive);
@@ -1002,12 +1033,14 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
                       key={h}
                       style={{ height: rowHeight }}
                       onClick={() => {
-                        if (!readOnly && !isDragging) onEmptySlotClick(dateStr, h);
+                        if (!readOnly && !isDragging) {
+                          setPendingEmptySlot({ dateStr, hour: h });
+                        }
                       }}
                       title={
                         readOnly
                           ? 'Historical preview (read-only)'
-                          : `Click to add block on ${dateStr} at ${String(h).padStart(2, '0')}:00 ${dispShort}`
+                          : `Click to select ${dateStr} at ${String(h).padStart(2, '0')}:00 ${dispShort}`
                       }
                       className={`border-b border-slate-100 relative ${
                         readOnly ? '' : 'hover:bg-blue-50/40 cursor-pointer'
@@ -1161,6 +1194,7 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
                                   type="button"
                                   onClick={(e) => {
                                     e.stopPropagation();
+                                    setPendingEmptySlot(null);
                                     onDeleteBlock(b.id);
                                   }}
                                   title="Delete transition"
@@ -1257,6 +1291,7 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
                                 type="button"
                                 onClick={(e) => {
                                   e.stopPropagation();
+                                  setPendingEmptySlot(null);
                                   onDeleteBlock(b.id);
                                 }}
                                 title="Delete block"
@@ -1373,6 +1408,60 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
                         </div>
                       );
                     })}
+
+                  {/* Empty Slot Shaded Confirmation Box ("Adding blocks?") */}
+                  {!readOnly &&
+                    !isDragging &&
+                    pendingEmptySlot &&
+                    pendingEmptySlot.dateStr === dateStr && (() => {
+                      const boxH = Math.max(38, rowHeight - 2);
+                      const boxTop = Math.min(
+                        pendingEmptySlot.hour * rowHeight + 1,
+                        TOTAL_HOURS * rowHeight - boxH - 1
+                      );
+                      const hourLabel = `${String(pendingEmptySlot.hour).padStart(2, '0')}:00`;
+                      return (
+                        <div
+                          data-testid="empty-slot-confirm"
+                          style={{ top: boxTop, height: boxH }}
+                          onClick={(e) => e.stopPropagation()}
+                          className="absolute left-1.5 right-1.5 z-[15] rounded-lg border-2 border-dashed border-blue-400 bg-blue-50/90 backdrop-blur-[1px] px-2 py-1 flex items-center justify-between gap-1.5 shadow-xs"
+                        >
+                          <button
+                            type="button"
+                            data-testid="empty-slot-confirm-btn"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              const slot = pendingEmptySlot;
+                              setPendingEmptySlot(null);
+                              onEmptySlotClick(slot.dateStr, slot.hour);
+                            }}
+                            className="flex-1 min-w-0 inline-flex items-center justify-center gap-1 px-2 py-1 rounded-md bg-white border border-blue-300 text-blue-700 hover:bg-blue-600 hover:text-white hover:border-blue-600 text-xs font-semibold shadow-2xs transition cursor-pointer truncate"
+                          >
+                            <Plus className="w-3.5 h-3.5 shrink-0" />
+                            <span className="truncate">Adding blocks?</span>
+                            {rowHeight >= 52 && (
+                              <span className="text-[10px] font-mono opacity-75 shrink-0">
+                                {hourLabel}
+                              </span>
+                            )}
+                          </button>
+                          <button
+                            type="button"
+                            data-testid="empty-slot-dismiss-btn"
+                            aria-label="Dismiss add block prompt"
+                            title="Dismiss"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setPendingEmptySlot(null);
+                            }}
+                            className="p-1 rounded-md text-blue-400 hover:text-slate-700 hover:bg-white/80 cursor-pointer shrink-0"
+                          >
+                            <X className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      );
+                    })()}
                 </div>
               );
             })}
@@ -1402,7 +1491,10 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
                     ) : (
                       <button
                         type="button"
-                        onClick={() => onAddHotelClick('end', dateStr)}
+                        onClick={() => {
+                          setPendingEmptySlot(null);
+                          onAddHotelClick('end', dateStr);
+                        }}
                         className="w-full text-left rounded-lg border border-dashed border-slate-300 px-2 py-1.5 text-xs text-slate-400 hover:text-indigo-600 hover:border-indigo-400 hover:bg-indigo-50/40 transition flex items-center gap-1 cursor-pointer"
                       >
                         <Plus className="w-3 h-3" />
@@ -1421,6 +1513,7 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
                           key={hotel.id}
                           onClick={(e) => {
                             if (readOnly) return;
+                            setPendingEmptySlot(null);
                             const additive =
                               multiSelectMode || e.shiftKey || e.metaKey || e.ctrlKey;
                             onSelectHotel(hotel, additive);

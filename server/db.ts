@@ -9,6 +9,9 @@ import type {
   DayHotel,
   HotelSlot,
   HotelTzPolicy,
+  MapDrawingStroke,
+  MapSnapshotRecord,
+  MapViewportBounds,
   Project,
   ProjectVersionDetail,
   ProjectVersionSnapshot,
@@ -117,11 +120,52 @@ db.exec(`
     UNIQUE(project_id, version_num)
   );
 
+  CREATE TABLE IF NOT EXISTS session_map_snapshots (
+    session_id TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    image_base64 TEXT NOT NULL,
+    width INTEGER NOT NULL,
+    height INTEGER NOT NULL,
+    zoom REAL NOT NULL,
+    center_json TEXT NOT NULL,
+    bounds_json TEXT NOT NULL,
+    drawings_json TEXT NOT NULL DEFAULT '[]',
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (session_id, project_id)
+  );
+
   CREATE INDEX IF NOT EXISTS idx_projects_session ON projects(session_id);
   CREATE INDEX IF NOT EXISTS idx_blocks_project_start ON blocks(project_id, start_utc);
   CREATE INDEX IF NOT EXISTS idx_hotels_project ON day_hotels(project_id);
   CREATE INDEX IF NOT EXISTS idx_versions_project_num ON project_versions(project_id, version_num DESC);
 `);
+
+// Upgrade legacy single-row-per-session map snapshot table if present
+{
+  const cols = db.prepare('PRAGMA table_info(session_map_snapshots)').all() as Array<{
+    name?: string;
+    pk?: number;
+  }>;
+  const projCol = cols.find((c) => c.name === 'project_id');
+  if (projCol && Number(projCol.pk) === 0) {
+    db.exec(`
+      DROP TABLE session_map_snapshots;
+      CREATE TABLE session_map_snapshots (
+        session_id TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
+        project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        image_base64 TEXT NOT NULL,
+        width INTEGER NOT NULL,
+        height INTEGER NOT NULL,
+        zoom REAL NOT NULL,
+        center_json TEXT NOT NULL,
+        bounds_json TEXT NOT NULL,
+        drawings_json TEXT NOT NULL DEFAULT '[]',
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (session_id, project_id)
+      );
+    `);
+  }
+}
 
 function nowIso(): string {
   return new Date().toISOString();
@@ -1372,6 +1416,206 @@ export function getSnapshot(rawSessionId: string, preferredTz?: string): AppSnap
     currentVersionNum: latestVer?.versionNum ?? 1,
     latestVersionActor: latestVer?.actor ?? null,
     latestVersionAt: latestVer?.createdAt ?? null,
+  };
+}
+
+const MAX_SNAPSHOT_BASE64_LEN = 4_000_000;
+const MAX_DRAWING_STROKES = 100;
+const MAX_POINTS_PER_STROKE = 2000;
+const SAFE_COLOR_RE = /^#[0-9a-fA-F]{3,8}$/;
+const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+
+function isValidPngBase64(b64: string): boolean {
+  if (!b64 || b64.length > MAX_SNAPSHOT_BASE64_LEN || !/^[A-Za-z0-9+/=]+$/.test(b64)) {
+    return false;
+  }
+  try {
+    const header = Buffer.from(b64.slice(0, 16), 'base64');
+    return header.length >= 8 && header.subarray(0, 8).equals(PNG_MAGIC);
+  } catch {
+    return false;
+  }
+}
+
+function requireFiniteCoord(val: unknown, min: number, max: number, field: string): number {
+  if (typeof val !== 'number' || !Number.isFinite(val)) {
+    throw new Error(`Invalid ${field}: expected finite number.`);
+  }
+  const checked = validateCoord(val, min, max, field);
+  if (checked === null) {
+    throw new Error(`Invalid ${field}: out of range.`);
+  }
+  return checked;
+}
+
+function sanitizeDrawings(raw: unknown): MapDrawingStroke[] {
+  if (!Array.isArray(raw)) return [];
+  const out: MapDrawingStroke[] = [];
+  for (const item of raw.slice(0, MAX_DRAWING_STROKES)) {
+    if (!item || typeof item !== 'object') continue;
+    const obj = item as Record<string, unknown>;
+    const id =
+      typeof obj.id === 'string' && obj.id.trim()
+        ? obj.id.trim().slice(0, 64)
+        : genId('strk');
+    const color =
+      typeof obj.color === 'string' && SAFE_COLOR_RE.test(obj.color.trim())
+        ? obj.color.trim()
+        : '#ef4444';
+    if (!Array.isArray(obj.points)) continue;
+    const pts: Array<[number, number]> = [];
+    for (const pt of obj.points.slice(0, MAX_POINTS_PER_STROKE)) {
+      if (!Array.isArray(pt) || pt.length < 2) continue;
+      const lat = Number(pt[0]);
+      const lng = Number(pt[1]);
+      if (
+        Number.isFinite(lat) &&
+        Number.isFinite(lng) &&
+        lat >= -90 &&
+        lat <= 90 &&
+        lng >= -180 &&
+        lng <= 180
+      ) {
+        pts.push([Number(lat.toFixed(6)), Number(lng.toFixed(6))]);
+      }
+    }
+    if (pts.length >= 2) {
+      out.push({ id, color, points: pts });
+    }
+  }
+  return out;
+}
+
+export function upsertSessionMapSnapshot(
+  rawSessionId: string,
+  input: {
+    projectId: string;
+    imageBase64: string;
+    width: number;
+    height: number;
+    zoom: number;
+    center: { lat: number; lng: number };
+    bounds: MapViewportBounds;
+    drawings: MapDrawingStroke[];
+  }
+): MapSnapshotRecord {
+  const session = ensureSession(rawSessionId);
+  const proj = getProject(String(input.projectId ?? ''));
+  if (!proj || proj.sessionId !== session.sessionId) {
+    throw new Error('Project not found in this session.');
+  }
+
+  const rawB64 = String(input.imageBase64 ?? '').replace(/^data:image\/png;base64,/, '').trim();
+  if (!isValidPngBase64(rawB64)) {
+    throw new Error('Invalid or oversized PNG snapshot payload.');
+  }
+
+  const width = Math.max(1, Math.min(4096, Math.round(Number(input.width) || 0)));
+  const height = Math.max(1, Math.min(4096, Math.round(Number(input.height) || 0)));
+  const zoom = Number.isFinite(Number(input.zoom)) ? Number(input.zoom) : 12;
+
+  const cLat = requireFiniteCoord(input.center?.lat, -90, 90, 'center.lat');
+  const cLng = requireFiniteCoord(input.center?.lng, -180, 180, 'center.lng');
+  const north = requireFiniteCoord(input.bounds?.north, -90, 90, 'bounds.north');
+  const south = requireFiniteCoord(input.bounds?.south, -90, 90, 'bounds.south');
+  const east = requireFiniteCoord(input.bounds?.east, -180, 180, 'bounds.east');
+  const west = requireFiniteCoord(input.bounds?.west, -180, 180, 'bounds.west');
+
+  const center = { lat: cLat, lng: cLng };
+  const bounds: MapViewportBounds = { north, south, east, west };
+  const drawings = sanitizeDrawings(input.drawings);
+  const now = nowIso();
+
+  db.prepare(
+    `INSERT INTO session_map_snapshots (
+       session_id, project_id, image_base64, width, height, zoom,
+       center_json, bounds_json, drawings_json, updated_at
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(session_id, project_id) DO UPDATE SET
+       image_base64 = excluded.image_base64,
+       width = excluded.width,
+       height = excluded.height,
+       zoom = excluded.zoom,
+       center_json = excluded.center_json,
+       bounds_json = excluded.bounds_json,
+       drawings_json = excluded.drawings_json,
+       updated_at = excluded.updated_at`
+  ).run(
+    session.sessionId,
+    proj.id,
+    rawB64,
+    width,
+    height,
+    zoom,
+    JSON.stringify(center),
+    JSON.stringify(bounds),
+    JSON.stringify(drawings),
+    now
+  );
+
+  return {
+    sessionId: session.sessionId,
+    projectId: proj.id,
+    imageBase64: rawB64,
+    mimeType: 'image/png',
+    width,
+    height,
+    zoom,
+    center,
+    bounds,
+    drawings,
+    updatedAt: now,
+  };
+}
+
+export function getSessionMapSnapshot(
+  rawSessionId: string,
+  projectId?: string
+): MapSnapshotRecord | null {
+  const sessionId = sanitizeSessionId(rawSessionId);
+  const cleanProjId = projectId?.trim() || undefined;
+  const row = cleanProjId
+    ? (db
+        .prepare('SELECT * FROM session_map_snapshots WHERE session_id = ? AND project_id = ?')
+        .get(sessionId, cleanProjId) as Record<string, unknown> | undefined)
+    : (db
+        .prepare(
+          'SELECT * FROM session_map_snapshots WHERE session_id = ? ORDER BY updated_at DESC LIMIT 1'
+        )
+        .get(sessionId) as Record<string, unknown> | undefined);
+  if (!row) return null;
+
+  let center = { lat: 35.6812, lng: 139.7671 };
+  let bounds: MapViewportBounds = { north: 35.75, south: 35.6, east: 139.85, west: 139.68 };
+  let drawings: MapDrawingStroke[] = [];
+  try {
+    center = JSON.parse(String(row.center_json));
+  } catch {
+    // ignore
+  }
+  try {
+    bounds = JSON.parse(String(row.bounds_json));
+  } catch {
+    // ignore
+  }
+  try {
+    drawings = sanitizeDrawings(JSON.parse(String(row.drawings_json ?? '[]')));
+  } catch {
+    // ignore
+  }
+
+  return {
+    sessionId: String(row.session_id),
+    projectId: String(row.project_id),
+    imageBase64: String(row.image_base64),
+    mimeType: 'image/png',
+    width: Number(row.width),
+    height: Number(row.height),
+    zoom: Number(row.zoom),
+    center,
+    bounds,
+    drawings,
+    updatedAt: String(row.updated_at),
   };
 }
 

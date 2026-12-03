@@ -45,7 +45,7 @@ export const McpConnectModal: React.FC<McpConnectModalProps> = ({
     2
   );
 
-  const promptHint = `Use the trip-planner MCP server with sessionId "${sessionId}". Inspect my active context via get_active_context and help plan or augment my selected blocks and transitions.`;
+  const promptHint = `Use the trip-planner MCP server with sessionId "${sessionId}". Inspect my active context via get_active_context (and call get_map_snapshot whenever I draw or circle areas on the map) to help plan or augment my selected blocks and transitions.`;
 
   const copyText = async (id: string, text: string) => {
     try {

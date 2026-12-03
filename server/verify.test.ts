@@ -1,5 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import {
   diffDaysIso,
   formatMinutes,
@@ -285,15 +288,19 @@ test('Multi-day Transition endpoints resolve to each day’s Start/End hotels in
   const d1Res = resolveTransitionEndpoints(project, allBlocks, hotels, d1EveningTr);
   assert.equal(d1Res.from.label, 'Senso-ji');
   assert.equal(d1Res.from.source, 'Previous Block');
+  assert.equal(d1Res.from.blockId, 'blk_d1');
   assert.equal(d1Res.to.label, 'Tokyo Hotel');
   assert.equal(d1Res.to.source, 'Day End Hotel');
+  assert.equal(d1Res.to.hotelId, 'htl_d1_end');
 
   // Day 2 morning transition must resolve from Day 2 Start Hotel (NOT Day 1 Senso-ji!)
   const d2Res = resolveTransitionEndpoints(project, allBlocks, hotels, d2MorningTr);
   assert.equal(d2Res.from.label, 'Kyoto Ryokan');
   assert.equal(d2Res.from.source, 'Day Start Hotel');
+  assert.equal(d2Res.from.hotelId, 'htl_d2_start');
   assert.equal(d2Res.to.label, 'Fushimi Inari');
   assert.equal(d2Res.to.source, 'Next Block');
+  assert.equal(d2Res.to.blockId, 'blk_d2');
 });
 
 test('Version diff engine tracks added, modified, and removed blocks/hotels accurately', () => {
@@ -384,4 +391,231 @@ test('Version diff engine tracks added, modified, and removed blocks/hotels accu
   assert.equal(coordDiff.blocks[0].changes?.[0].field, 'coordinates');
   assert.equal(coordDiff.hotels[0].changes?.some((c) => c.field === 'address'), true);
   assert.equal(coordDiff.hotels[0].changes?.some((c) => c.field === 'coordinates'), true);
+});
+
+test('Session map snapshots persist per-project drawings, enforce PNG/size validation, cascade on delete, and serve MCP get_map_snapshot', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tripcanvas-snapshot-test-'));
+  const prevDataDir = process.env.DATA_DIR;
+  process.env.DATA_DIR = tmpDir;
+
+  const dbMod = await import('./db.js');
+  const mcpMod = await import('./mcp.js');
+  const { Client } = await import('@modelcontextprotocol/sdk/client/index.js');
+  const { InMemoryTransport } = await import('@modelcontextprotocol/sdk/inMemory.js');
+
+  try {
+    const sessA = dbMod.ensureSession('sess_map_alpha');
+    const sessB = dbMod.ensureSession('sess_map_beta');
+    const projA1 = sessA.activeProjectId;
+    const projA2 = dbMod.createProject(sessA.sessionId, {
+      name: 'Kyoto Extension',
+      switchTo: false,
+    }).id;
+
+    assert.equal(dbMod.getSessionMapSnapshot(sessA.sessionId, projA1), null);
+
+    // 1x1 transparent PNG base64
+    const tinyPngB64 =
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+
+    const saved = dbMod.upsertSessionMapSnapshot(sessA.sessionId, {
+      projectId: projA1,
+      imageBase64: `data:image/png;base64,${tinyPngB64}`,
+      width: 800,
+      height: 600,
+      zoom: 13,
+      center: { lat: 35.6812, lng: 139.7671 },
+      bounds: { north: 35.75, south: 35.61, east: 139.85, west: 139.68 },
+      drawings: [
+        {
+          id: 'stroke_valid',
+          color: '#2563eb',
+          points: [
+            [35.6812, 139.7671],
+            [35.6912, 139.7771],
+            [999, 999], // out-of-range point must be stripped
+          ],
+        },
+        {
+          id: 'stroke_bad_color',
+          color: 'javascript:alert(1)',
+          points: [
+            [35.68, 139.76],
+            [35.69, 139.77],
+          ],
+        },
+        {
+          id: 'stroke_single_pt_dropped',
+          color: '#ef4444',
+          points: [[35.68, 139.76]],
+        },
+      ],
+    });
+
+    assert.equal(saved.imageBase64, tinyPngB64);
+    assert.equal(saved.drawings.length, 2);
+    assert.equal(saved.drawings[0].id, 'stroke_valid');
+    assert.equal(saved.drawings[0].points.length, 2);
+    assert.equal(saved.drawings[1].color, '#ef4444'); // sanitized fallback
+
+    // Per-project snapshot isolation within same session
+    dbMod.upsertSessionMapSnapshot(sessA.sessionId, {
+      projectId: projA2,
+      imageBase64: tinyPngB64,
+      width: 640,
+      height: 480,
+      zoom: 11,
+      center: { lat: 35.0116, lng: 135.7681 },
+      bounds: { north: 35.08, south: 34.95, east: 135.85, west: 135.7 },
+      drawings: [
+        {
+          id: 'kyoto_stroke',
+          color: '#d97706',
+          points: [
+            [35.01, 135.76],
+            [35.02, 135.77],
+          ],
+        },
+      ],
+    });
+
+    const fetchedA1 = dbMod.getSessionMapSnapshot(sessA.sessionId, projA1);
+    const fetchedA2 = dbMod.getSessionMapSnapshot(sessA.sessionId, projA2);
+    assert.ok(fetchedA1 && fetchedA2);
+    assert.equal(fetchedA1.drawings.length, 2);
+    assert.equal(fetchedA2.drawings.length, 1);
+    assert.equal(fetchedA2.drawings[0].id, 'kyoto_stroke');
+    assert.equal(dbMod.getSessionMapSnapshot(sessB.sessionId), null);
+
+    // MCP end-to-end verification of get_active_context & get_map_snapshot
+    const mcpServer = mcpMod.createTripPlannerMcpServer(sessA.sessionId);
+    const mcpClient = new Client({ name: 'verify-test', version: '1.0.0' });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    await Promise.all([mcpServer.connect(serverTransport), mcpClient.connect(clientTransport)]);
+
+    const ctxRes = await mcpClient.callTool({ name: 'get_active_context', arguments: {} });
+    const ctxText = (ctxRes.content as Array<{ type: string; text?: string }>)[0]?.text ?? '{}';
+    const ctxJson = JSON.parse(ctxText) as {
+      mapSnapshot?: { available: boolean; drawingCount: number; hint: string };
+    };
+    assert.equal(ctxJson.mapSnapshot?.available, true);
+    assert.equal(ctxJson.mapSnapshot?.drawingCount, 2);
+    assert.match(ctxJson.mapSnapshot?.hint ?? '', /get_map_snapshot/);
+
+    const snapRes = await mcpClient.callTool({ name: 'get_map_snapshot', arguments: {} });
+    const parts = snapRes.content as Array<{
+      type: string;
+      mimeType?: string;
+      data?: string;
+      text?: string;
+    }>;
+    assert.equal(parts.length, 2);
+    assert.equal(parts[0].type, 'image');
+    assert.equal(parts[0].mimeType, 'image/png');
+    assert.equal(parts[0].data, tinyPngB64);
+    const snapMeta = JSON.parse(parts[1].text ?? '{}') as {
+      projectId: string;
+      drawingCount: number;
+      drawingsBoundingBox: { north: number; south: number; east: number; west: number } | null;
+      visibleStopsInViewport: unknown[];
+      collaborationNote: string;
+    };
+    assert.equal(snapMeta.projectId, projA1);
+    assert.equal(snapMeta.drawingCount, 2);
+    assert.ok(snapMeta.drawingsBoundingBox);
+    assert.ok(Array.isArray(snapMeta.visibleStopsInViewport));
+    assert.match(snapMeta.collaborationNote, /interactive/i);
+
+    await Promise.all([mcpClient.close(), mcpServer.close()]);
+
+    // Updating snapshot to clear drawings to []
+    const cleared = dbMod.upsertSessionMapSnapshot(sessA.sessionId, {
+      projectId: projA1,
+      imageBase64: tinyPngB64,
+      width: 800,
+      height: 600,
+      zoom: 13,
+      center: { lat: 35.6812, lng: 139.7671 },
+      bounds: { north: 35.75, south: 35.61, east: 139.85, west: 139.68 },
+      drawings: [],
+    });
+    assert.equal(cleared.drawings.length, 0);
+
+    // Deleting projA2 cascades and removes its snapshot without touching projA1
+    assert.equal(dbMod.deleteProject(sessA.sessionId, projA2), true);
+    assert.equal(dbMod.getSessionMapSnapshot(sessA.sessionId, projA2), null);
+    assert.ok(dbMod.getSessionMapSnapshot(sessA.sessionId, projA1));
+
+    // Cross-session project injection must throw
+    assert.throws(
+      () =>
+        dbMod.upsertSessionMapSnapshot(sessB.sessionId, {
+          projectId: projA1,
+          imageBase64: tinyPngB64,
+          width: 400,
+          height: 300,
+          zoom: 12,
+          center: { lat: 35.68, lng: 139.76 },
+          bounds: { north: 35.75, south: 35.61, east: 139.85, west: 139.68 },
+          drawings: [],
+        }),
+      /Project not found in this session/
+    );
+
+    // Non-PNG base64 payload must throw (magic bytes validation)
+    assert.throws(
+      () =>
+        dbMod.upsertSessionMapSnapshot(sessA.sessionId, {
+          projectId: projA1,
+          imageBase64: Buffer.from('not-a-png-file').toString('base64'),
+          width: 400,
+          height: 300,
+          zoom: 12,
+          center: { lat: 35.68, lng: 139.76 },
+          bounds: { north: 35.75, south: 35.61, east: 139.85, west: 139.68 },
+          drawings: [],
+        }),
+      /Invalid or oversized PNG snapshot payload/
+    );
+
+    // Oversized base64 payload must throw
+    assert.throws(
+      () =>
+        dbMod.upsertSessionMapSnapshot(sessA.sessionId, {
+          projectId: projA1,
+          imageBase64: `${tinyPngB64}${'A'.repeat(4_000_000)}`,
+          width: 400,
+          height: 300,
+          zoom: 12,
+          center: { lat: 35.68, lng: 139.76 },
+          bounds: { north: 35.75, south: 35.61, east: 139.85, west: 139.68 },
+          drawings: [],
+        }),
+      /Invalid or oversized PNG snapshot payload/
+    );
+
+    // Non-number coordinate must throw instead of coercing null to 0
+    assert.throws(
+      () =>
+        dbMod.upsertSessionMapSnapshot(sessA.sessionId, {
+          projectId: projA1,
+          imageBase64: tinyPngB64,
+          width: 400,
+          height: 300,
+          zoom: 12,
+          center: { lat: null as unknown as number, lng: 139.76 },
+          bounds: { north: 35.75, south: 35.61, east: 139.85, west: 139.68 },
+          drawings: [],
+        }),
+      /Invalid center\.lat/
+    );
+  } finally {
+    dbMod.closeDatabase();
+    if (prevDataDir === undefined) {
+      delete process.env.DATA_DIR;
+    } else {
+      process.env.DATA_DIR = prevDataDir;
+    }
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

@@ -36,6 +36,7 @@ import {
   formatMinutes,
   getTimezoneOffsetMinutes,
   getTimezoneShortName,
+  resolveTransitionEndpoints,
   utcMsToZonedParts,
   zonedLocalToUtcMs,
 } from '../shared/timezone';
@@ -62,10 +63,11 @@ import {
   upsertHotelApi,
 } from './api';
 import { ScheduleGrid, type EditorTarget } from './components/ScheduleGrid';
-import { MapPanel } from './components/MapPanel';
+import { MapPanel, type ActiveTransitionHighlight } from './components/MapPanel';
 import { EditPanel } from './components/EditPanel';
 import { HistoryPanel, type HistoryFilter } from './components/HistoryPanel';
 import { McpConnectModal } from './components/McpConnectModal';
+import { TripCanvasIcon } from './components/TripCanvasIcon';
 
 export default function App() {
   const browserTz = useMemo(() => {
@@ -81,6 +83,7 @@ export default function App() {
   const [sseConnected, setSseConnected] = useState(false);
   const [multiSelectMode, setMultiSelectMode] = useState(false);
   const [travelMode, setTravelMode] = useState<TravelMode>('transit');
+  const [activeTransitionId, setActiveTransitionId] = useState<string | null>(null);
   const [editorTarget, setEditorTarget] = useState<EditorTarget>(null);
   const [editorDrawerOpen, setEditorDrawerOpen] = useState(false);
   const [drawerHeight, setDrawerHeight] = useState<number>(() => {
@@ -306,6 +309,7 @@ export default function App() {
     previewReqIdRef.current += 1;
     setPreviewVersion(null);
     setHistoryBlockFilter(null);
+    setActiveTransitionId(null);
   }, [activeProjectIdForHistory, sessionId]);
 
   const exitVersionPreview = useCallback(() => {
@@ -413,12 +417,49 @@ export default function App() {
     [sessionId, runAction]
   );
 
+  const activeTransition = useMemo<ActiveTransitionHighlight | null>(() => {
+    if (!activeTransitionId || !snapshot || snapshot.session.sessionId !== sessionId) return null;
+    const blk = snapshot.blocks.find(
+      (b) => b.id === activeTransitionId && b.kind === 'transition'
+    );
+    if (!blk) return null;
+    const { from, to } = resolveTransitionEndpoints(
+      snapshot.activeProject,
+      snapshot.blocks,
+      snapshot.hotels,
+      blk
+    );
+    const fromKey = from.blockId
+      ? `blk:${from.blockId}`
+      : from.hotelId
+        ? `hotel:${from.hotelId}`
+        : null;
+    const toKey = to.blockId
+      ? `blk:${to.blockId}`
+      : to.hotelId
+        ? `hotel:${to.hotelId}`
+        : null;
+    return {
+      id: blk.id,
+      topic: blk.topic,
+      fromLabel: from.label,
+      toLabel: to.label,
+      fromKey,
+      toKey,
+    };
+  }, [activeTransitionId, snapshot, sessionId]);
+
   // Never render stale snapshot from a previous session while switching
   if (!snapshot || snapshot.session.sessionId !== sessionId) {
     return (
       <div className="min-h-screen flex items-center justify-center bg-slate-50 text-slate-600 text-sm">
-        Connecting to TripCanvas session{' '}
-        <code className="ml-1.5 font-mono font-semibold">{sessionId}</code>…
+        <div className="flex items-center gap-2.5">
+          <TripCanvasIcon className="w-6 h-6 shrink-0" />
+          <span>
+            Connecting to TripCanvas session{' '}
+            <code className="ml-1 font-mono font-semibold text-slate-800">{sessionId}</code>…
+          </span>
+        </div>
       </div>
     );
   }
@@ -445,6 +486,7 @@ export default function App() {
     additive: boolean,
     activeBlockId?: string | null
   ) => {
+    setActiveTransitionId(null);
     const cur = session.selectedNodes;
     const next = additive
       ? cur.includes(nodeKey)
@@ -458,15 +500,29 @@ export default function App() {
     if (!previewVersion) setShowHistory(false);
     setEditorTarget({ type: 'block', id: block.id });
     if (block.kind === 'activity') {
+      setActiveTransitionId(null);
       toggleNodeInOrder(`blk:${block.id}`, additive, block.id);
     } else {
-      void runAction(async () => {
-        await patchSessionState(sessionId, { activeBlockId: block.id });
-      });
+      const { from, to } = resolveTransitionEndpoints(activeProject, blocks, hotels, block);
+      const fromKey = from.blockId
+        ? `blk:${from.blockId}`
+        : from.hotelId
+          ? `hotel:${from.hotelId}`
+          : null;
+      const toKey = to.blockId
+        ? `blk:${to.blockId}`
+        : to.hotelId
+          ? `hotel:${to.hotelId}`
+          : null;
+      const endpointKeys = [fromKey, toKey].filter((k): k is string => Boolean(k));
+      setActiveTransitionId(endpointKeys.length > 0 ? block.id : null);
+      setTravelMode(block.travelMode);
+      updateSelectedNodes(endpointKeys, block.id);
     }
   };
 
   const handleSelectHotel = (hotel: DayHotel, additive: boolean) => {
+    setActiveTransitionId(null);
     if (!additive) {
       if (!previewVersion) setShowHistory(false);
       setEditorTarget({ type: 'hotel', id: hotel.id });
@@ -604,9 +660,7 @@ export default function App() {
       <header className="h-11 shrink-0 bg-white border-b border-slate-200 px-3 flex items-center justify-between gap-2 z-50">
         <div className="flex items-center gap-2 min-w-0">
           <div className="flex items-center gap-2 pr-2.5 border-r border-slate-200 shrink-0">
-            <div className="w-6 h-6 rounded-md bg-blue-600 text-white flex items-center justify-center font-bold text-xs shadow-xs">
-              T
-            </div>
+            <TripCanvasIcon className="w-6 h-6 shrink-0" />
             <span className="font-semibold text-sm tracking-tight text-slate-900">TripCanvas</span>
           </div>
 
@@ -1211,6 +1265,9 @@ export default function App() {
                 if (editorTarget?.type === 'block' && editorTarget.id === id) {
                   setEditorTarget(null);
                 }
+                if (activeTransitionId === id) {
+                  setActiveTransitionId(null);
+                }
                 showToast('Block deleted');
               });
             }}
@@ -1484,6 +1541,7 @@ export default function App() {
                       await runAction(async () => {
                         const created = await createBlockApi(sessionId, activeProject.id, input);
                         setEditorTarget({ type: 'block', id: created.id });
+                        setActiveTransitionId(null);
                         if (created.kind === 'activity') {
                           await patchSessionState(sessionId, {
                             selectedNodes: [...session.selectedNodes, `blk:${created.id}`],
@@ -1507,6 +1565,9 @@ export default function App() {
                       await runAction(async () => {
                         await deleteBlockApi(sessionId, blockId);
                         setEditorTarget(null);
+                        if (activeTransitionId === blockId) {
+                          setActiveTransitionId(null);
+                        }
                         showToast('Block deleted');
                       });
                     }}
@@ -1629,6 +1690,7 @@ export default function App() {
           }`}
         >
           <MapPanel
+            sessionId={sessionId}
             project={
               previewVersion
                 ? { ...activeProject, ...previewVersion.snapshot.project }
@@ -1637,11 +1699,20 @@ export default function App() {
             blocks={previewVersion ? previewVersion.snapshot.blocks : blocks}
             hotels={previewVersion ? previewVersion.snapshot.hotels : hotels}
             selectedNodes={previewVersion ? [] : session.selectedNodes}
+            activeTransition={previewVersion ? null : activeTransition}
+            readOnly={Boolean(previewVersion)}
             travelMode={travelMode}
             mapWidthPct={Math.round(100 - leftPct)}
             onResizeMapWidthPct={(mapPct) => setAndPersistLeftPct(100 - mapPct)}
             onChangeTravelMode={setTravelMode}
-            onUpdateSelectedNodes={previewVersion ? () => {} : updateSelectedNodes}
+            onUpdateSelectedNodes={
+              previewVersion
+                ? () => {}
+                : (nextNodes) => {
+                    setActiveTransitionId(null);
+                    updateSelectedNodes(nextNodes);
+                  }
+            }
           />
         </aside>
       </main>
