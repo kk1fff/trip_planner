@@ -85,7 +85,7 @@ function buildCurvedArrowSegment(
   const dx = pB.x - pA.x;
   const dy = pB.y - pA.y;
   const dist = Math.hypot(dx, dy);
-  if (dist < 1.5) return null;
+  if (!Number.isFinite(dist) || dist < 1.5) return null;
 
   // Quadratic Bézier control point offset perpendicular to segment direction.
   // Because normal flips sign for B -> A, round trips form a clean two-way arc.
@@ -137,13 +137,14 @@ export const MapPanel: React.FC<MapPanelProps> = ({
   const mapRef = useRef<L.Map | null>(null);
   const layerGroupRef = useRef<L.LayerGroup | null>(null);
   const modeMenuRef = useRef<HTMLDivElement | null>(null);
+  const modeBtnRef = useRef<HTMLButtonElement | null>(null);
   const onUpdateRef = useRef(onUpdateSelectedNodes);
   onUpdateRef.current = onUpdateSelectedNodes;
 
   const [zoomLevel, setZoomLevel] = useState<number>(12);
   const [showModeMenu, setShowModeMenu] = useState(false);
 
-  // Close travel-mode dropdown on outside pointerdown or Escape
+  // Close travel-mode dropdown on outside pointerdown (capture phase) or Escape
   useEffect(() => {
     if (!showModeMenu) return;
     const onPointerDown = (e: PointerEvent) => {
@@ -152,12 +153,15 @@ export const MapPanel: React.FC<MapPanelProps> = ({
       }
     };
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setShowModeMenu(false);
+      if (e.key === 'Escape') {
+        setShowModeMenu(false);
+        modeBtnRef.current?.focus();
+      }
     };
-    window.addEventListener('pointerdown', onPointerDown);
+    window.addEventListener('pointerdown', onPointerDown, true);
     window.addEventListener('keydown', onKeyDown);
     return () => {
-      window.removeEventListener('pointerdown', onPointerDown);
+      window.removeEventListener('pointerdown', onPointerDown, true);
       window.removeEventListener('keydown', onKeyDown);
     };
   }, [showModeMenu]);
@@ -428,7 +432,7 @@ export const MapPanel: React.FC<MapPanelProps> = ({
           </span>
         </div>
 
-        <div className="flex items-center gap-1.5 shrink-0">
+        <div className="flex flex-wrap items-center gap-1.5 max-w-full">
           {onResizeMapWidthPct && (
             <div
               className="hidden md:inline-flex items-center rounded-md border border-slate-200 bg-slate-50 p-0.5 text-[11px]"
@@ -468,10 +472,11 @@ export const MapPanel: React.FC<MapPanelProps> = ({
             className="relative inline-flex items-stretch rounded-md shadow-xs"
           >
             <button
+              ref={modeBtnRef}
               type="button"
               data-testid="travel-mode-menu-btn"
               aria-label={`Travel mode: ${activeModeLabel}`}
-              aria-haspopup="true"
+              aria-haspopup="menu"
               aria-expanded={showModeMenu}
               title={`Travel mode: ${activeModeLabel} (click to switch)`}
               onClick={() => setShowModeMenu((v) => !v)}
@@ -494,7 +499,12 @@ export const MapPanel: React.FC<MapPanelProps> = ({
                 href={googleMapsUrl}
                 target="_blank"
                 rel="noopener noreferrer"
-                title={`Open ${orderedSelected.length}-stop ${activeModeLabel} route in Google Maps`}
+                onClick={() => setShowModeMenu(false)}
+                title={
+                  orderedSelected.length === 1
+                    ? 'Open stop in Google Maps'
+                    : `Open ${orderedSelected.length}-stop ${activeModeLabel} route in Google Maps`
+                }
                 className="inline-flex items-center gap-1 px-2.5 py-1 rounded-r-md text-xs font-medium bg-blue-600 text-white hover:bg-blue-700 no-underline whitespace-nowrap"
               >
                 <span>
@@ -505,20 +515,22 @@ export const MapPanel: React.FC<MapPanelProps> = ({
                 <ExternalLink className="w-3 h-3 shrink-0" />
               </a>
             ) : (
-              <span
-                aria-disabled="true"
+              <button
+                type="button"
+                disabled
                 title="Select stops to open in Google Maps"
-                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-r-md text-xs font-medium bg-slate-100 text-slate-400 whitespace-nowrap select-none"
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-r-md text-xs font-medium bg-slate-100 text-slate-400 whitespace-nowrap select-none cursor-not-allowed"
               >
                 <span>Google Maps</span>
                 <ExternalLink className="w-3 h-3 shrink-0 opacity-60" />
-              </span>
+              </button>
             )}
 
             {showModeMenu && (
               <div
                 data-testid="travel-mode-popover"
                 role="menu"
+                aria-label="Travel mode"
                 className="absolute right-0 top-full mt-1.5 w-36 bg-white border border-slate-200 rounded-lg shadow-xl p-1 space-y-0.5 z-50 text-xs"
               >
                 <div className="px-2 py-1 text-[11px] font-semibold text-slate-400">
@@ -637,7 +649,7 @@ export const MapPanel: React.FC<MapPanelProps> = ({
       {/* Slim Sticky Bottom Ordered Stops Dock */}
       <div
         data-testid="map-route-dock"
-        className="shrink-0 mt-auto border-t border-slate-200 bg-white px-3 py-2 flex items-center justify-between gap-2 shadow-[0_-2px_10px_rgba(15,23,42,0.04)]"
+        className="@container shrink-0 mt-auto border-t border-slate-200 bg-white px-3 py-2 flex items-center justify-between gap-2 shadow-[0_-2px_10px_rgba(15,23,42,0.04)]"
       >
         {/* Ordered Visit Sequence Chips */}
         <div className="flex-1 min-w-0 max-h-20 overflow-y-auto text-xs">
@@ -697,7 +709,7 @@ export const MapPanel: React.FC<MapPanelProps> = ({
             className="inline-flex items-center gap-1 px-2 py-1 rounded text-xs bg-slate-50 border border-slate-200 text-slate-700 hover:border-blue-400 disabled:opacity-40 cursor-pointer"
           >
             <ArrowLeftRight className="w-3 h-3" />
-            <span className="hidden xl:inline">Reverse</span>
+            <span className="hidden @[420px]:inline">Reverse</span>
           </button>
           <button
             type="button"
@@ -708,7 +720,7 @@ export const MapPanel: React.FC<MapPanelProps> = ({
             className="inline-flex items-center gap-1 px-2 py-1 rounded text-xs bg-slate-50 border border-slate-200 text-slate-600 hover:text-rose-600 disabled:opacity-40 cursor-pointer"
           >
             <Trash2 className="w-3 h-3" />
-            <span className="hidden xl:inline">Clear</span>
+            <span className="hidden @[420px]:inline">Clear</span>
           </button>
         </div>
       </div>
