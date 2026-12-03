@@ -56,6 +56,7 @@ interface ScheduleGridProps {
   previewDiff?: VersionDiff | null;
   onChangeZoomPct?: (nextPct: number) => void;
   onSelectBlock: (block: TripBlock, additive: boolean) => void;
+  onDoubleClickBlock?: (block: TripBlock) => void;
   onSelectHotel: (hotel: DayHotel, additive: boolean) => void;
   onAddHotelClick: (slot: HotelSlot, localDate: string) => void;
   onEmptySlotClick: (dateStr: string, hour: number) => void;
@@ -164,6 +165,7 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
   previewDiff = null,
   onChangeZoomPct,
   onSelectBlock,
+  onDoubleClickBlock,
   onSelectHotel,
   onAddHotelClick,
   onEmptySlotClick,
@@ -1101,6 +1103,10 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
                           data-testid={`block-seg-${b.id}-${seg.dateStr}`}
                           data-block-id={b.id}
                           onPointerDown={(e) => handleSegmentPointerDown(e, seg)}
+                          onDoubleClick={(e) => {
+                            if (readOnly || (e.target as HTMLElement).closest('button')) return;
+                            onDoubleClickBlock?.(b);
+                          }}
                           style={{ top: top + topOffset, height }}
                           className={`schedule-block-draggable absolute left-2 right-2 ${radiusClass} border border-dashed px-2 py-0.5 ${
                             readOnly ? '' : 'cursor-grab active:cursor-grabbing'
@@ -1188,6 +1194,10 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
                         data-testid={`block-seg-${b.id}-${seg.dateStr}`}
                         data-block-id={b.id}
                         onPointerDown={(e) => handleSegmentPointerDown(e, seg)}
+                        onDoubleClick={(e) => {
+                          if (readOnly || (e.target as HTMLElement).closest('button')) return;
+                          onDoubleClickBlock?.(b);
+                        }}
                         style={{ top: top + topOffset, height }}
                         className={`schedule-block-draggable absolute left-1.5 right-1.5 ${radiusClass} bg-white border border-l-4 ${borderAccent} px-2 py-1 ${
                           readOnly ? '' : 'cursor-grab active:cursor-grabbing'

@@ -15,60 +15,119 @@ body {
   border: none;
 }
 
-.resizer-handle {
-  width: 14px;
+.split-divider {
+  position: relative;
+  width: 1px;
+  flex-shrink: 0;
+  background: #e2e8f0;
   cursor: col-resize;
-  align-items: center;
-  justify-content: center;
   user-select: none;
   touch-action: none;
-  flex-shrink: 0;
-  border-radius: 8px;
+  z-index: 35;
   transition: background 120ms ease;
 }
 
-.resizer-handle:hover,
-.resizer-handle.dragging {
-  background: rgba(37, 99, 235, 0.1);
+.split-divider::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: -4px;
+  right: -4px;
+  cursor: col-resize;
 }
 
-.resizer-bar {
-  width: 4px;
-  height: 56px;
-  border-radius: 9999px;
-  background: #94a3b8;
-  transition: background 120ms ease, height 120ms ease, width 120ms ease;
+.split-divider::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  width: 1px;
+  background: transparent;
+  transition: background 120ms ease, width 120ms ease, left 120ms ease;
 }
 
-.resizer-handle:hover .resizer-bar,
-.resizer-handle.dragging .resizer-bar {
+.split-divider:hover::after,
+.split-divider.dragging::after,
+.split-divider:focus-visible::after {
   background: #2563eb;
-  width: 5px;
-  height: 96px;
+  width: 3px;
+  left: -1px;
 }
 
-.map-v-resizer {
-  height: 10px;
+.editor-drawer-shell {
+  container-type: inline-size;
+  container-name: editor-drawer;
+}
+
+.drawer-resize-handle {
+  height: 9px;
   cursor: row-resize;
   display: flex;
   align-items: center;
   justify-content: center;
   user-select: none;
   touch-action: none;
+  background: #f8fafc;
+  border-bottom: 1px solid #f1f5f9;
+  transition: background 120ms ease;
 }
 
-.map-v-resizer-bar {
-  width: 44px;
-  height: 4px;
+.drawer-resize-handle:hover,
+.drawer-resize-handle.dragging {
+  background: #eff6ff;
+}
+
+.drawer-resize-bar {
+  width: 40px;
+  height: 3px;
   border-radius: 9999px;
   background: #cbd5e1;
   transition: background 120ms ease, width 120ms ease;
 }
 
-.map-v-resizer:hover .map-v-resizer-bar,
-.map-v-resizer.dragging .map-v-resizer-bar {
+.drawer-resize-handle:hover .drawer-resize-bar,
+.drawer-resize-handle.dragging .drawer-resize-bar {
   background: #2563eb;
-  width: 72px;
+  width: 64px;
+}
+
+/* Container-query responsive grids inside the schedule overlay editor */
+.editor-grid-top,
+.editor-grid-meta,
+.editor-grid-two {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 0.625rem;
+}
+
+.editor-grid-three {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 0.5rem;
+}
+
+@container editor-drawer (min-width: 440px) {
+  .editor-grid-top,
+  .editor-grid-meta,
+  .editor-grid-two {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .editor-grid-three {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+
+@container editor-drawer (min-width: 720px) {
+  .editor-grid-top {
+    grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr) minmax(0, 1fr);
+  }
+
+  .editor-grid-meta {
+    grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr);
+  }
 }
 
 .leaflet-container {

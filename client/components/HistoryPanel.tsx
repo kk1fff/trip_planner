@@ -31,6 +31,7 @@ interface HistoryPanelProps {
   onRestoreVersion: (versionId: string) => Promise<void>;
   onBranchVersion: (versionId: string) => Promise<void>;
   onClose: () => void;
+  embedded?: boolean;
 }
 
 function formatActionLabel(action: string): string {
@@ -102,6 +103,7 @@ export const HistoryPanel: React.FC<HistoryPanelProps> = ({
   onRestoreVersion,
   onBranchVersion,
   onClose,
+  embedded = false,
 }) => {
   const [checkpointInput, setCheckpointInput] = useState('');
   const [savingCp, setSavingCp] = useState(false);
@@ -121,32 +123,38 @@ export const HistoryPanel: React.FC<HistoryPanelProps> = ({
 
   return (
     <div
-      className="bg-white border border-slate-200 rounded-xl overflow-hidden shadow-xs"
+      className={
+        embedded
+          ? 'bg-white'
+          : 'bg-white border border-slate-200 rounded-xl overflow-hidden shadow-xs'
+      }
       data-testid="history-panel"
     >
       {/* Header */}
-      <div className="px-3.5 py-2.5 border-b border-slate-200 flex items-center justify-between gap-2">
-        <div className="flex items-center gap-2 min-w-0">
-          <History className="w-4 h-4 text-blue-600 shrink-0" />
-          <div className="min-w-0">
-            <h3 className="text-sm font-semibold text-slate-900 leading-tight">
-              Version &amp; Edit History
-            </h3>
-            <p className="text-[11px] text-slate-500 leading-tight">
-              Click any version to preview diff, restore, or branch
-            </p>
+      {!embedded && (
+        <div className="px-3.5 py-2.5 border-b border-slate-200 flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2 min-w-0">
+            <History className="w-4 h-4 text-blue-600 shrink-0" />
+            <div className="min-w-0">
+              <h3 className="text-sm font-semibold text-slate-900 leading-tight">
+                Version &amp; Edit History
+              </h3>
+              <p className="text-[11px] text-slate-500 leading-tight">
+                Click any version to preview diff, restore, or branch
+              </p>
+            </div>
           </div>
+          <button
+            type="button"
+            onClick={onClose}
+            title="Close history panel"
+            aria-label="Close history panel"
+            className="p-1 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-100 cursor-pointer"
+          >
+            <X className="w-4 h-4" />
+          </button>
         </div>
-        <button
-          type="button"
-          onClick={onClose}
-          title="Close history panel"
-          aria-label="Close history panel"
-          className="p-1 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-100 cursor-pointer"
-        >
-          <X className="w-4 h-4" />
-        </button>
-      </div>
+      )}
 
       <div className="p-3 space-y-2.5 text-xs">
         {/* Save / Label Checkpoint Form */}
@@ -354,7 +362,13 @@ export const HistoryPanel: React.FC<HistoryPanelProps> = ({
         )}
 
         {/* Version Timeline List */}
-        <div className="space-y-1.5 max-h-[340px] overflow-y-auto pr-0.5">
+        <div
+          className={
+            embedded
+              ? 'editor-grid-two'
+              : 'space-y-1.5 max-h-[340px] overflow-y-auto pr-0.5'
+          }
+        >
           {loading ? (
             <div className="text-center py-6 text-slate-400">Loading edit history…</div>
           ) : versions.length === 0 ? (
