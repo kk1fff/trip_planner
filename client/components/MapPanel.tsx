@@ -30,6 +30,18 @@ setWorkerUrl(maplibreWorkerUrl);
 
 const OPENFREEMAP_LIBERTY_STYLE = 'https://tiles.openfreemap.org/styles/liberty';
 
+function supportsWebGL2(): boolean {
+  try {
+    const canvas = document.createElement('canvas');
+    const gl = canvas.getContext('webgl2');
+    if (!gl) return false;
+    gl.getExtension('WEBGL_lose_context')?.loseContext();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export interface MapNode {
   key: string;
   type: 'block' | 'startHotel' | 'endHotel';
@@ -245,17 +257,51 @@ export const MapPanel: React.FC<MapPanelProps> = ({
       wheelPxPerZoomLevel: 60,
     });
 
-    let glLayer: L.MaplibreGL | null = null;
-    try {
-      glLayer = maplibreGL({
-        style: OPENFREEMAP_LIBERTY_STYLE,
-      }).addTo(map);
-    } catch {
-      // Fallback to standard OSM raster tiles if WebGL is unavailable
+    const addOsmFallback = () => {
       L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
         maxZoom: 19,
         attribution: '&copy; OpenStreetMap contributors',
       }).addTo(map);
+    };
+
+    let glLayer: L.MaplibreGL | null = null;
+    if (supportsWebGL2()) {
+      const candidate = maplibreGL({
+        style: OPENFREEMAP_LIBERTY_STYLE,
+      });
+      try {
+        candidate.addTo(map);
+        glLayer = candidate;
+        const glMap = candidate.getMaplibreMap();
+        let styleLoaded = false;
+        let fellBack = false;
+        glMap?.once('load', () => {
+          styleLoaded = true;
+        });
+        glMap?.on('error', () => {
+          if (styleLoaded || fellBack || mapRef.current !== map) return;
+          fellBack = true;
+          try {
+            map.removeLayer(candidate);
+          } catch {
+            // ignore cleanup error
+          }
+          glLayer = null;
+          addOsmFallback();
+        });
+      } catch {
+        // Ensure any partially-attached layer is cleaned up before adding raster fallback
+        try {
+          if (map.hasLayer(candidate)) {
+            map.removeLayer(candidate);
+          }
+        } catch {
+          // ignore cleanup error
+        }
+        addOsmFallback();
+      }
+    } else {
+      addOsmFallback();
     }
 
     const group = L.layerGroup().addTo(map);
@@ -266,15 +312,18 @@ export const MapPanel: React.FC<MapPanelProps> = ({
 
     const ro = new ResizeObserver(() => {
       map.invalidateSize({ animate: false });
-      glLayer?.getMaplibreMap()?.resize();
     });
     ro.observe(container);
 
     return () => {
       ro.disconnect();
-      map.remove();
-      mapRef.current = null;
-      layerGroupRef.current = null;
+      void glLayer;
+      try {
+        map.remove();
+      } finally {
+        mapRef.current = null;
+        layerGroupRef.current = null;
+      }
     };
   }, []);
 
