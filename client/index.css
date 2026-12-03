@@ -16,27 +16,59 @@ body {
 }
 
 .resizer-handle {
-  width: 10px;
+  width: 14px;
   cursor: col-resize;
-  display: flex;
   align-items: center;
   justify-content: center;
   user-select: none;
+  touch-action: none;
   flex-shrink: 0;
+  border-radius: 8px;
+  transition: background 120ms ease;
+}
+
+.resizer-handle:hover,
+.resizer-handle.dragging {
+  background: rgba(37, 99, 235, 0.1);
 }
 
 .resizer-bar {
   width: 4px;
-  height: 48px;
+  height: 56px;
   border-radius: 9999px;
-  background: #cbd5e1;
-  transition: background 120ms ease, height 120ms ease;
+  background: #94a3b8;
+  transition: background 120ms ease, height 120ms ease, width 120ms ease;
 }
 
 .resizer-handle:hover .resizer-bar,
 .resizer-handle.dragging .resizer-bar {
   background: #2563eb;
-  height: 84px;
+  width: 5px;
+  height: 96px;
+}
+
+.map-v-resizer {
+  height: 10px;
+  cursor: row-resize;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  user-select: none;
+  touch-action: none;
+}
+
+.map-v-resizer-bar {
+  width: 44px;
+  height: 4px;
+  border-radius: 9999px;
+  background: #cbd5e1;
+  transition: background 120ms ease, width 120ms ease;
+}
+
+.map-v-resizer:hover .map-v-resizer-bar,
+.map-v-resizer.dragging .map-v-resizer-bar {
+  background: #2563eb;
+  width: 72px;
 }
 
 .leaflet-container {

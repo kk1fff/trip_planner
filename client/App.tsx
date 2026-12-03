@@ -68,11 +68,29 @@ export default function App() {
   const [copiedSession, setCopiedSession] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
 
-  const [leftPct, setLeftPct] = useState<number>(62);
+  const [leftPct, setLeftPct] = useState<number>(() => {
+    try {
+      const saved = Number(localStorage.getItem('tripcanvas_split_left_pct'));
+      if (Number.isFinite(saved) && saved >= 20 && saved <= 78) return saved;
+    } catch {
+      // ignore
+    }
+    return 60;
+  });
   const [isDraggingSplit, setIsDraggingSplit] = useState(false);
   const splitContainerRef = useRef<HTMLDivElement | null>(null);
   const toastTimerRef = useRef<number | null>(null);
   const copyTimerRef = useRef<number | null>(null);
+
+  const setAndPersistLeftPct = useCallback((next: number) => {
+    const clamped = Math.max(20, Math.min(78, next));
+    setLeftPct(clamped);
+    try {
+      localStorage.setItem('tripcanvas_split_left_pct', String(Math.round(clamped)));
+    } catch {
+      // ignore
+    }
+  }, []);
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -133,27 +151,12 @@ export default function App() {
     };
   }, [sessionId, browserTz, showToast]);
 
-  // Split pane drag listeners
+  // Sync global cursor while dragging split pane
   useEffect(() => {
     if (!isDraggingSplit) return;
-    const onMove = (e: MouseEvent) => {
-      const container = splitContainerRef.current;
-      if (!container) return;
-      const rect = container.getBoundingClientRect();
-      const pct = ((e.clientX - rect.left) / rect.width) * 100;
-      setLeftPct(Math.max(30, Math.min(76, pct)));
-    };
-    const onUp = () => {
-      setIsDraggingSplit(false);
-      document.body.style.cursor = '';
-    };
     document.body.style.cursor = 'col-resize';
-    window.addEventListener('mousemove', onMove);
-    window.addEventListener('mouseup', onUp);
     return () => {
       document.body.style.cursor = '';
-      window.removeEventListener('mousemove', onMove);
-      window.removeEventListener('mouseup', onUp);
     };
   }, [isDraggingSplit]);
 
@@ -534,12 +537,16 @@ export default function App() {
       {/* Resizable Main Workspace */}
       <main
         ref={splitContainerRef}
-        className="flex-1 p-3 flex flex-col lg:flex-row items-stretch gap-3 lg:gap-0 min-h-0"
+        style={{ '--left-pane-pct': `${leftPct}%` } as React.CSSProperties}
+        className={`flex-1 p-3 flex flex-col md:flex-row items-stretch gap-3 md:gap-0 min-h-0 ${
+          isDraggingSplit ? 'select-none' : ''
+        }`}
       >
         {/* LEFT PANE: Horizontally Scrollable Schedule Grid */}
         <section
-          style={{ flex: `0 0 ${leftPct}%` }}
-          className="min-w-0 bg-white border border-slate-200 rounded-xl overflow-hidden shadow-xs flex flex-col max-h-[calc(100vh-140px)]"
+          className={`w-full md:w-[calc(var(--left-pane-pct)-7px)] md:shrink-0 min-w-0 bg-white border border-slate-200 rounded-xl overflow-hidden shadow-xs flex flex-col max-h-[calc(100vh-140px)] ${
+            isDraggingSplit ? 'pointer-events-none' : ''
+          }`}
         >
           <div className="px-3.5 py-2 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 bg-white">
             <div className="min-w-0 flex items-center gap-2">
@@ -591,23 +598,62 @@ export default function App() {
           />
         </section>
 
-        {/* DRAGGABLE RESIZE HANDLE */}
+        {/* DRAGGABLE HORIZONTAL RESIZE HANDLE */}
         <div
+          role="separator"
+          tabIndex={0}
+          aria-orientation="vertical"
+          aria-label="Resize schedule and map regions horizontally"
+          aria-valuemin={20}
+          aria-valuemax={78}
+          aria-valuenow={Math.round(leftPct)}
           data-testid="split-resizer"
-          onMouseDown={(e) => {
+          onPointerDown={(e) => {
             e.preventDefault();
+            e.currentTarget.setPointerCapture(e.pointerId);
             setIsDraggingSplit(true);
           }}
-          title="Drag to resize Schedule and Map panes"
-          className={`resizer-handle hidden lg:flex ${isDraggingSplit ? 'dragging' : ''}`}
+          onPointerMove={(e) => {
+            if (!isDraggingSplit) return;
+            const container = splitContainerRef.current;
+            if (!container) return;
+            const rect = container.getBoundingClientRect();
+            const pct = ((e.clientX - rect.left) / rect.width) * 100;
+            setLeftPct(Math.max(20, Math.min(78, pct)));
+          }}
+          onPointerUp={(e) => {
+            if (!isDraggingSplit) return;
+            if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+              e.currentTarget.releasePointerCapture(e.pointerId);
+            }
+            setIsDraggingSplit(false);
+            setAndPersistLeftPct(leftPct);
+          }}
+          onPointerCancel={() => setIsDraggingSplit(false)}
+          onDoubleClick={() => setAndPersistLeftPct(50)}
+          onKeyDown={(e) => {
+            if (e.key === 'ArrowLeft') {
+              e.preventDefault();
+              setAndPersistLeftPct(leftPct - 4);
+            } else if (e.key === 'ArrowRight') {
+              e.preventDefault();
+              setAndPersistLeftPct(leftPct + 4);
+            }
+          }}
+          title="Drag horizontally to resize Map & Schedule (double-click for 50/50)"
+          className={`resizer-handle hidden md:flex focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 ${
+            isDraggingSplit ? 'dragging' : ''
+          }`}
         >
           <div className="resizer-bar" />
         </div>
 
-        {/* RIGHT PANE: Zoomable Leaflet Map + Unified Edit Interface */}
+        {/* RIGHT PANE: Horizontally Resizable Map + Unified Edit Interface */}
         <aside
-          style={{ flex: `1 1 ${100 - leftPct}%` }}
-          className="min-w-[300px] space-y-3 overflow-y-auto max-h-[calc(100vh-140px)]"
+          data-testid="right-map-pane"
+          className={`w-full md:flex-1 min-w-[260px] space-y-3 overflow-y-auto max-h-[calc(100vh-140px)] ${
+            isDraggingSplit ? 'pointer-events-none' : ''
+          }`}
         >
           <MapPanel
             project={activeProject}
@@ -615,6 +661,8 @@ export default function App() {
             hotels={hotels}
             selectedNodes={session.selectedNodes}
             travelMode={travelMode}
+            mapWidthPct={Math.round(100 - leftPct)}
+            onResizeMapWidthPct={(mapPct) => setAndPersistLeftPct(100 - mapPct)}
             onChangeTravelMode={setTravelMode}
             onUpdateSelectedNodes={updateSelectedNodes}
           />

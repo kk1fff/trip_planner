@@ -33,6 +33,8 @@ interface MapPanelProps {
   hotels: DayHotel[];
   selectedNodes: string[];
   travelMode: TravelMode;
+  mapWidthPct?: number;
+  onResizeMapWidthPct?: (mapPct: number) => void;
   onChangeTravelMode: (mode: TravelMode) => void;
   onUpdateSelectedNodes: (nextNodes: string[]) => void;
 }
@@ -56,6 +58,8 @@ export const MapPanel: React.FC<MapPanelProps> = ({
   hotels,
   selectedNodes,
   travelMode,
+  mapWidthPct,
+  onResizeMapWidthPct,
   onChangeTravelMode,
   onUpdateSelectedNodes,
 }) => {
@@ -67,6 +71,17 @@ export const MapPanel: React.FC<MapPanelProps> = ({
 
   const [zoomLevel, setZoomLevel] = useState<number>(12);
   const [osrmRoute, setOsrmRoute] = useState<OsrmRouteResult | null>(null);
+  const [mapHeight, setMapHeight] = useState<number>(() => {
+    try {
+      const saved = Number(localStorage.getItem('tripcanvas_map_height'));
+      if (Number.isFinite(saved) && saved >= 180 && saved <= 640) return saved;
+    } catch {
+      // ignore
+    }
+    return 260;
+  });
+  const [isDraggingHeight, setIsDraggingHeight] = useState(false);
+  const dragStartRef = useRef<{ y: number; h: number } | null>(null);
 
   const { nodeByKey, allNodes } = useMemo(() => {
     const map = new Map<string, MapNode>();
@@ -312,17 +327,50 @@ export const MapPanel: React.FC<MapPanelProps> = ({
   };
 
   return (
-    <div className="bg-white border border-slate-200 rounded-xl overflow-hidden shadow-xs">
-      <div className="px-3.5 py-2.5 border-b border-slate-200 flex items-center justify-between gap-2">
-        <div>
+    <div className="bg-white border border-slate-200 rounded-xl overflow-hidden shadow-xs" data-testid="map-panel">
+      <div className="px-3.5 py-2.5 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
+        <div className="min-w-0">
           <h3 className="text-sm font-semibold text-slate-900">Ordered Visit Map</h3>
           <p className="text-xs text-slate-500">
-            Zero-key OpenStreetMap · Zoom, pan &amp; launch Google Maps route
+            Drag divider or pick width · Zoom, pan &amp; launch Google Maps route
           </p>
         </div>
-        <span className="text-xs px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200 font-medium shrink-0">
-          {orderedSelected.length} selected
-        </span>
+        <div className="flex items-center gap-1.5 shrink-0">
+          {onResizeMapWidthPct && (
+            <div
+              className="hidden md:inline-flex items-center rounded-lg border border-slate-200 bg-slate-50 p-0.5 text-[11px]"
+              role="group"
+              aria-label="Map horizontal width presets"
+            >
+              {[
+                { label: 'S', pct: 30, title: 'Compact map width (30%)' },
+                { label: 'M', pct: 45, title: 'Medium map width (45%)' },
+                { label: 'L', pct: 65, title: 'Wide map width (65%)' },
+              ].map((preset) => {
+                const active = mapWidthPct !== undefined && Math.abs(mapWidthPct - preset.pct) <= 4;
+                return (
+                  <button
+                    key={preset.label}
+                    type="button"
+                    title={preset.title}
+                    data-testid={`map-width-${preset.label.toLowerCase()}`}
+                    onClick={() => onResizeMapWidthPct(preset.pct)}
+                    className={`px-1.5 py-0.5 rounded font-semibold cursor-pointer ${
+                      active
+                        ? 'bg-blue-600 text-white'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    {preset.label}
+                  </button>
+                );
+              })}
+            </div>
+          )}
+          <span className="text-xs px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200 font-medium">
+            {orderedSelected.length} selected
+          </span>
+        </div>
       </div>
 
       <div className="p-3 space-y-2.5">
@@ -365,7 +413,12 @@ export const MapPanel: React.FC<MapPanelProps> = ({
 
         {/* Leaflet Map Container + Custom Zoom Controls */}
         <div className="relative rounded-lg border border-slate-200 overflow-hidden bg-slate-100">
-          <div ref={mapContainerRef} className="w-full h-[250px]" data-testid="leaflet-map" />
+          <div
+            ref={mapContainerRef}
+            style={{ height: `${mapHeight}px` }}
+            className="w-full"
+            data-testid="leaflet-map"
+          />
 
           <div className="absolute top-2 right-2 z-20 flex flex-col gap-1 bg-white/95 border border-slate-200 rounded-lg p-1 shadow-sm">
             <button
@@ -416,6 +469,46 @@ export const MapPanel: React.FC<MapPanelProps> = ({
               </span>
             )}
           </div>
+        </div>
+
+        {/* Vertical Map Height Drag Handle */}
+        <div
+          role="separator"
+          aria-orientation="horizontal"
+          aria-label="Resize map height"
+          title="Drag vertically to resize map height"
+          data-testid="map-height-resizer"
+          onPointerDown={(e) => {
+            e.preventDefault();
+            e.currentTarget.setPointerCapture(e.pointerId);
+            dragStartRef.current = { y: e.clientY, h: mapHeight };
+            setIsDraggingHeight(true);
+          }}
+          onPointerMove={(e) => {
+            if (!isDraggingHeight || !dragStartRef.current) return;
+            const nextH = Math.max(180, Math.min(640, dragStartRef.current.h + (e.clientY - dragStartRef.current.y)));
+            setMapHeight(nextH);
+          }}
+          onPointerUp={(e) => {
+            if (!isDraggingHeight) return;
+            if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+              e.currentTarget.releasePointerCapture(e.pointerId);
+            }
+            setIsDraggingHeight(false);
+            dragStartRef.current = null;
+            try {
+              localStorage.setItem('tripcanvas_map_height', String(mapHeight));
+            } catch {
+              // ignore
+            }
+          }}
+          onPointerCancel={() => {
+            setIsDraggingHeight(false);
+            dragStartRef.current = null;
+          }}
+          className={`map-v-resizer -mt-1.5 ${isDraggingHeight ? 'dragging' : ''}`}
+        >
+          <div className="map-v-resizer-bar" />
         </div>
 
         {/* Ordered Visit Sequence Chips */}
