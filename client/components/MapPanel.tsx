@@ -479,6 +479,7 @@ export const MapPanel: React.FC<MapPanelProps> = ({
           title="Drag vertically to resize map height"
           data-testid="map-height-resizer"
           onPointerDown={(e) => {
+            if (e.button !== 0) return;
             e.preventDefault();
             e.currentTarget.setPointerCapture(e.pointerId);
             dragStartRef.current = { y: e.clientY, h: mapHeight };
@@ -486,7 +487,9 @@ export const MapPanel: React.FC<MapPanelProps> = ({
           }}
           onPointerMove={(e) => {
             if (!isDraggingHeight || !dragStartRef.current) return;
-            const nextH = Math.max(180, Math.min(640, dragStartRef.current.h + (e.clientY - dragStartRef.current.y)));
+            const nextH = Math.round(
+              Math.max(180, Math.min(640, dragStartRef.current.h + (e.clientY - dragStartRef.current.y)))
+            );
             setMapHeight(nextH);
           }}
           onPointerUp={(e) => {
@@ -497,10 +500,14 @@ export const MapPanel: React.FC<MapPanelProps> = ({
             setIsDraggingHeight(false);
             dragStartRef.current = null;
             try {
-              localStorage.setItem('tripcanvas_map_height', String(mapHeight));
+              localStorage.setItem('tripcanvas_map_height', String(Math.round(mapHeight)));
             } catch {
               // ignore
             }
+          }}
+          onLostPointerCapture={() => {
+            setIsDraggingHeight(false);
+            dragStartRef.current = null;
           }}
           onPointerCancel={() => {
             setIsDraggingHeight(false);

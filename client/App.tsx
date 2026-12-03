@@ -609,6 +609,7 @@ export default function App() {
           aria-valuenow={Math.round(leftPct)}
           data-testid="split-resizer"
           onPointerDown={(e) => {
+            if (e.button !== 0) return;
             e.preventDefault();
             e.currentTarget.setPointerCapture(e.pointerId);
             setIsDraggingSplit(true);
@@ -629,6 +630,7 @@ export default function App() {
             setIsDraggingSplit(false);
             setAndPersistLeftPct(leftPct);
           }}
+          onLostPointerCapture={() => setIsDraggingSplit(false)}
           onPointerCancel={() => setIsDraggingSplit(false)}
           onDoubleClick={() => setAndPersistLeftPct(50)}
           onKeyDown={(e) => {
@@ -651,7 +653,7 @@ export default function App() {
         {/* RIGHT PANE: Horizontally Resizable Map + Unified Edit Interface */}
         <aside
           data-testid="right-map-pane"
-          className={`w-full md:flex-1 min-w-[260px] space-y-3 overflow-y-auto max-h-[calc(100vh-140px)] ${
+          className={`w-full md:flex-1 min-w-0 lg:min-w-[260px] space-y-3 overflow-y-auto max-h-[calc(100vh-140px)] ${
             isDraggingSplit ? 'pointer-events-none' : ''
           }`}
         >
