@@ -2,11 +2,17 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import L from 'leaflet';
 import {
   ArrowLeftRight,
+  Bike,
+  Car,
+  Check,
+  ChevronDown,
   ExternalLink,
+  Footprints,
   Maximize2,
   Minus,
   Plus,
   RotateCcw,
+  TrainFront,
   Trash2,
   X,
 } from 'lucide-react';
@@ -16,7 +22,6 @@ import {
   buildGoogleMapsPlaceUrl,
   utcMsToZonedParts,
 } from '../../shared/timezone';
-import { fetchOsrmRouteApi, type OsrmRouteResult } from '../api';
 
 export interface MapNode {
   key: string;
@@ -46,10 +51,75 @@ const TRAVEL_MODES: Array<{ id: TravelMode; label: string }> = [
   { id: 'bicycling', label: 'Bike' },
 ];
 
+function TravelModeIcon({ mode, className = 'w-3.5 h-3.5' }: { mode: TravelMode; className?: string }) {
+  switch (mode) {
+    case 'walking':
+      return <Footprints className={className} />;
+    case 'driving':
+      return <Car className={className} />;
+    case 'bicycling':
+      return <Bike className={className} />;
+    default:
+      return <TrainFront className={className} />;
+  }
+}
+
 function safeTooltipEl(text: string): HTMLElement {
   const el = document.createElement('span');
   el.textContent = text;
   return el;
+}
+
+function buildCurvedArrowSegment(
+  map: L.Map,
+  from: [number, number],
+  to: [number, number]
+): {
+  latLngs: Array<[number, number]>;
+  arrowPos: [number, number];
+  angleDeg: number;
+} | null {
+  const refZoom = 14;
+  const pA = map.project(from, refZoom);
+  const pB = map.project(to, refZoom);
+  const dx = pB.x - pA.x;
+  const dy = pB.y - pA.y;
+  const dist = Math.hypot(dx, dy);
+  if (!Number.isFinite(dist) || dist < 1.5) return null;
+
+  // Quadratic Bézier control point offset perpendicular to segment direction.
+  // Because normal flips sign for B -> A, round trips form a clean two-way arc.
+  const bend = dist * 0.2;
+  const cx = (pA.x + pB.x) / 2 - (dy / dist) * bend;
+  const cy = (pA.y + pB.y) / 2 + (dx / dist) * bend;
+
+  const steps = 24;
+  const latLngs: Array<[number, number]> = [];
+  for (let i = 0; i <= steps; i++) {
+    const t = i / steps;
+    const inv = 1 - t;
+    const x = inv * inv * pA.x + 2 * inv * t * cx + t * t * pB.x;
+    const y = inv * inv * pA.y + 2 * inv * t * cy + t * t * pB.y;
+    const ll = map.unproject(L.point(x, y), refZoom);
+    latLngs.push([ll.lat, ll.lng]);
+  }
+
+  // Place directional arrowhead slightly past midpoint so it stays clear of pin badges at all zooms
+  const tArrow = 0.56;
+  const invA = 1 - tArrow;
+  const ax = invA * invA * pA.x + 2 * invA * tArrow * cx + tArrow * tArrow * pB.x;
+  const ay = invA * invA * pA.y + 2 * invA * tArrow * cy + tArrow * tArrow * pB.y;
+  const arrowLl = map.unproject(L.point(ax, ay), refZoom);
+
+  const tx = 2 * invA * (cx - pA.x) + 2 * tArrow * (pB.x - cx);
+  const ty = 2 * invA * (cy - pA.y) + 2 * tArrow * (pB.y - cy);
+  const angleDeg = Math.atan2(ty, tx) * (180 / Math.PI);
+
+  return {
+    latLngs,
+    arrowPos: [arrowLl.lat, arrowLl.lng],
+    angleDeg,
+  };
 }
 
 export const MapPanel: React.FC<MapPanelProps> = ({
@@ -66,11 +136,35 @@ export const MapPanel: React.FC<MapPanelProps> = ({
   const mapContainerRef = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<L.Map | null>(null);
   const layerGroupRef = useRef<L.LayerGroup | null>(null);
+  const modeMenuRef = useRef<HTMLDivElement | null>(null);
+  const modeBtnRef = useRef<HTMLButtonElement | null>(null);
   const onUpdateRef = useRef(onUpdateSelectedNodes);
   onUpdateRef.current = onUpdateSelectedNodes;
 
   const [zoomLevel, setZoomLevel] = useState<number>(12);
-  const [osrmRoute, setOsrmRoute] = useState<OsrmRouteResult | null>(null);
+  const [showModeMenu, setShowModeMenu] = useState(false);
+
+  // Close travel-mode dropdown on outside pointerdown (capture phase) or Escape
+  useEffect(() => {
+    if (!showModeMenu) return;
+    const onPointerDown = (e: PointerEvent) => {
+      if (modeMenuRef.current && !modeMenuRef.current.contains(e.target as Node)) {
+        setShowModeMenu(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setShowModeMenu(false);
+        modeBtnRef.current?.focus();
+      }
+    };
+    window.addEventListener('pointerdown', onPointerDown, true);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('pointerdown', onPointerDown, true);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [showModeMenu]);
 
   const { nodeByKey, allNodes } = useMemo(() => {
     const map = new Map<string, MapNode>();
@@ -123,7 +217,7 @@ export const MapPanel: React.FC<MapPanelProps> = ({
     [selectedWithCoords]
   );
 
-  // Initialize Leaflet map once
+  // Initialize Leaflet map once with clean CartoDB Voyager (@2x retina) basemap
   useEffect(() => {
     const container = mapContainerRef.current;
     if (!container || mapRef.current) return;
@@ -137,9 +231,10 @@ export const MapPanel: React.FC<MapPanelProps> = ({
       wheelPxPerZoomLevel: 60,
     });
 
-    L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
-      maxZoom: 19,
-      attribution: '&copy; OpenStreetMap contributors',
+    L.tileLayer('https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png', {
+      maxZoom: 20,
+      subdomains: 'abcd',
+      attribution: '&copy; OpenStreetMap contributors &copy; CARTO',
     }).addTo(map);
 
     const group = L.layerGroup().addTo(map);
@@ -161,24 +256,7 @@ export const MapPanel: React.FC<MapPanelProps> = ({
     };
   }, []);
 
-  // Fetch OSRM route preview whenever actual coordinate sequence or travelMode changes
-  useEffect(() => {
-    let cancelled = false;
-    setOsrmRoute(null);
-    if (selectedWithCoords.length < 2) return;
-
-    const pts = selectedWithCoords.map((n) => ({ lat: n.lat!, lng: n.lng! }));
-    fetchOsrmRouteApi(pts, travelMode).then((res) => {
-      if (!cancelled) setOsrmRoute(res);
-    });
-
-    return () => {
-      cancelled = true;
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectedCoordsKey, travelMode]);
-
-  // Render markers and ordered polyline on Leaflet (safe DOM tooltips, no callback churn)
+  // Render curved directional stop connectors and markers on Leaflet (no road routing)
   useEffect(() => {
     const map = mapRef.current;
     const group = layerGroupRef.current;
@@ -187,19 +265,43 @@ export const MapPanel: React.FC<MapPanelProps> = ({
     group.clearLayers();
     const selectedSet = new Set(selectedNodes);
 
-    // 1. Ordered route polyline
+    // 1. Curved dashed directional arrows between consecutive selected stops
     if (selectedWithCoords.length >= 2) {
-      const latLngs: L.LatLngExpression[] =
-        osrmRoute && osrmRoute.geometry.length >= 2
-          ? osrmRoute.geometry
-          : selectedWithCoords.map((n) => [n.lat!, n.lng!]);
+      for (let i = 0; i < selectedWithCoords.length - 1; i++) {
+        const a = selectedWithCoords[i];
+        const b = selectedWithCoords[i + 1];
+        const curve = buildCurvedArrowSegment(map, [a.lat!, a.lng!], [b.lat!, b.lng!]);
+        if (!curve) continue;
 
-      L.polyline(latLngs, {
-        color: '#059669',
-        weight: 4,
-        opacity: 0.85,
-        dashArray: osrmRoute ? undefined : '8 6',
-      }).addTo(group);
+        L.polyline(curve.latLngs, {
+          color: '#ffffff',
+          weight: 5,
+          opacity: 0.72,
+          interactive: false,
+        }).addTo(group);
+
+        L.polyline(curve.latLngs, {
+          color: '#059669',
+          weight: 2.6,
+          opacity: 0.92,
+          dashArray: '6 5',
+          interactive: false,
+        }).addTo(group);
+
+        const arrowIcon = L.divIcon({
+          className: 'trip-pin-icon',
+          html: `<div style="width:16px;height:16px;display:flex;align-items:center;justify-content:center;transform:rotate(${curve.angleDeg.toFixed(1)}deg);"><svg width="14" height="14" viewBox="0 0 14 14"><path d="M 2 2 L 12 7 L 2 12 L 4.8 7 Z" fill="#059669" stroke="#ffffff" stroke-width="1.4" stroke-linejoin="round"/></svg></div>`,
+          iconSize: [16, 16],
+          iconAnchor: [8, 8],
+        });
+
+        L.marker(curve.arrowPos, {
+          icon: arrowIcon,
+          interactive: false,
+          keyboard: false,
+          zIndexOffset: 250,
+        }).addTo(group);
+      }
     }
 
     // 2. Unselected context pins
@@ -254,7 +356,7 @@ export const MapPanel: React.FC<MapPanelProps> = ({
         onUpdateRef.current(selectedNodes.filter((k) => !removeKeys.has(k)));
       });
     });
-  }, [allNodes, orderedSelected, selectedWithCoords, selectedNodes, osrmRoute]);
+  }, [allNodes, orderedSelected, selectedWithCoords, selectedNodes]);
 
   const fitBounds = useCallback(() => {
     const map = mapRef.current;
@@ -314,23 +416,23 @@ export const MapPanel: React.FC<MapPanelProps> = ({
     onUpdateSelectedNodes(seq);
   };
 
-  const formatDist = (meters: number) =>
-    meters >= 1000 ? `${(meters / 1000).toFixed(1)} km` : `${Math.round(meters)} m`;
-  const formatDur = (secs: number) => {
-    const mins = Math.round(secs / 60);
-    if (mins < 60) return `${mins} min`;
-    return `${Math.floor(mins / 60)}h ${mins % 60}m`;
-  };
+  const activeModeLabel = TRAVEL_MODES.find((m) => m.id === travelMode)?.label ?? 'Transit';
 
   return (
     <div
       className="h-full min-h-[420px] md:min-h-0 bg-white flex flex-col overflow-hidden"
       data-testid="map-panel"
     >
-      {/* Compact Map Header (No subtitle) */}
-      <div className="shrink-0 px-3 py-1.5 border-b border-slate-200 flex items-center justify-between gap-2 bg-white">
-        <h3 className="text-sm font-semibold text-slate-900 truncate">Ordered Visit Map</h3>
-        <div className="flex items-center gap-1.5 shrink-0">
+      {/* Compact Map Header: Title + Selected Count + S/M/L + Folded Mode & Google Maps Split Button */}
+      <div className="shrink-0 px-3 py-1.5 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 bg-white relative z-30">
+        <div className="flex items-center gap-1.5 min-w-0">
+          <h3 className="text-sm font-semibold text-slate-900 truncate">Ordered Visit Map</h3>
+          <span className="text-xs px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200 font-medium tabular-nums shrink-0">
+            {orderedSelected.length} selected
+          </span>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-1.5 max-w-full">
           {onResizeMapWidthPct && (
             <div
               className="hidden md:inline-flex items-center rounded-md border border-slate-200 bg-slate-50 p-0.5 text-[11px]"
@@ -362,19 +464,113 @@ export const MapPanel: React.FC<MapPanelProps> = ({
               })}
             </div>
           )}
-          <span className="text-xs px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200 font-medium tabular-nums">
-            {orderedSelected.length} selected
-          </span>
+
+          {/* Folded Travel Mode Icon + Down Arrow + Google Maps Split Button */}
+          <div
+            ref={modeMenuRef}
+            data-testid="gmaps-split-btn"
+            className="relative inline-flex items-stretch rounded-md shadow-xs"
+          >
+            <button
+              ref={modeBtnRef}
+              type="button"
+              data-testid="travel-mode-menu-btn"
+              aria-label={`Travel mode: ${activeModeLabel}`}
+              aria-haspopup="menu"
+              aria-expanded={showModeMenu}
+              title={`Travel mode: ${activeModeLabel} (click to switch)`}
+              onClick={() => setShowModeMenu((v) => !v)}
+              className={`inline-flex items-center gap-0.5 px-2 py-1 rounded-l-md border-r cursor-pointer ${
+                googleMapsUrl
+                  ? 'bg-blue-700 hover:bg-blue-800 text-white border-blue-500/70'
+                  : 'bg-slate-200 hover:bg-slate-300 text-slate-700 border-slate-300'
+              }`}
+            >
+              <TravelModeIcon mode={travelMode} className="w-3.5 h-3.5" />
+              <ChevronDown
+                className={`w-3 h-3 transition-transform ${
+                  showModeMenu ? 'rotate-180' : ''
+                } ${googleMapsUrl ? 'text-blue-100' : 'text-slate-500'}`}
+              />
+            </button>
+
+            {googleMapsUrl ? (
+              <a
+                href={googleMapsUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                onClick={() => setShowModeMenu(false)}
+                title={
+                  orderedSelected.length === 1
+                    ? 'Open stop in Google Maps'
+                    : `Open ${orderedSelected.length}-stop ${activeModeLabel} route in Google Maps`
+                }
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-r-md text-xs font-medium bg-blue-600 text-white hover:bg-blue-700 no-underline whitespace-nowrap"
+              >
+                <span>
+                  {orderedSelected.length === 1
+                    ? 'Google Maps'
+                    : `${orderedSelected.length}-Stop Map`}
+                </span>
+                <ExternalLink className="w-3 h-3 shrink-0" />
+              </a>
+            ) : (
+              <button
+                type="button"
+                disabled
+                title="Select stops to open in Google Maps"
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-r-md text-xs font-medium bg-slate-100 text-slate-400 whitespace-nowrap select-none cursor-not-allowed"
+              >
+                <span>Google Maps</span>
+                <ExternalLink className="w-3 h-3 shrink-0 opacity-60" />
+              </button>
+            )}
+
+            {showModeMenu && (
+              <div
+                data-testid="travel-mode-popover"
+                role="menu"
+                aria-label="Travel mode"
+                className="absolute right-0 top-full mt-1.5 w-36 bg-white border border-slate-200 rounded-lg shadow-xl p-1 space-y-0.5 z-50 text-xs"
+              >
+                <div className="px-2 py-1 text-[11px] font-semibold text-slate-400">
+                  Travel Mode
+                </div>
+                {TRAVEL_MODES.map((m) => {
+                  const active = travelMode === m.id;
+                  return (
+                    <button
+                      key={m.id}
+                      type="button"
+                      role="menuitemradio"
+                      aria-checked={active}
+                      onClick={() => {
+                        onChangeTravelMode(m.id);
+                        setShowModeMenu(false);
+                      }}
+                      className={`w-full flex items-center justify-between gap-2 px-2 py-1.5 rounded-md cursor-pointer ${
+                        active
+                          ? 'bg-blue-50 text-blue-700 font-semibold'
+                          : 'text-slate-700 hover:bg-slate-100'
+                      }`}
+                    >
+                      <span className="inline-flex items-center gap-1.5">
+                        <TravelModeIcon mode={m.id} className="w-3.5 h-3.5" />
+                        <span>{m.label}</span>
+                      </span>
+                      {active && <Check className="w-3.5 h-3.5 text-blue-600" />}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </div>
         </div>
       </div>
 
       {/* Full-Height Expanded Leaflet Map Area (Scroll to zoom enabled) */}
       <div className="relative flex-1 min-h-0 w-full overflow-hidden bg-slate-100">
-        <div
-          ref={mapContainerRef}
-          className="w-full h-full"
-          data-testid="leaflet-map"
-        />
+        <div ref={mapContainerRef} className="w-full h-full" data-testid="leaflet-map" />
 
         {/* Floating Top-Left Quick Day Path Pills */}
         {project.dates.length > 0 && (
@@ -450,56 +646,22 @@ export const MapPanel: React.FC<MapPanelProps> = ({
         </div>
       </div>
 
-      {/* Sticky Bottom Route Info & Options Dock */}
+      {/* Slim Sticky Bottom Ordered Stops Dock */}
       <div
         data-testid="map-route-dock"
-        className="shrink-0 mt-auto border-t border-slate-200 bg-white px-3 py-2.5 space-y-2 shadow-[0_-2px_10px_rgba(15,23,42,0.04)]"
+        className="@container shrink-0 mt-auto border-t border-slate-200 bg-white px-3 py-2 flex items-center justify-between gap-2 shadow-[0_-2px_10px_rgba(15,23,42,0.04)]"
       >
-        {/* Route Meta + Reverse / Clear */}
-        <div className="flex flex-wrap items-center justify-between gap-1.5">
-          <div className="flex items-center gap-1.5 min-w-0">
-            <span className="text-xs font-semibold text-slate-900 shrink-0">Route</span>
-            {osrmRoute && (
-              <span className="px-2 py-0.5 rounded-full bg-emerald-600 text-white text-[11px] font-medium shadow-xs tabular-nums truncate">
-                {formatDist(osrmRoute.distanceMeters)} · ~{formatDur(osrmRoute.durationSeconds)}
-              </span>
-            )}
-          </div>
-          <div className="flex items-center gap-1 shrink-0">
-            <button
-              type="button"
-              onClick={() => onUpdateSelectedNodes([...selectedNodes].reverse())}
-              disabled={selectedNodes.length < 2}
-              title="Reverse visit order"
-              className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-xs bg-slate-50 border border-slate-200 text-slate-700 hover:border-blue-400 disabled:opacity-40 cursor-pointer"
-            >
-              <ArrowLeftRight className="w-3 h-3" />
-              Reverse
-            </button>
-            <button
-              type="button"
-              onClick={() => onUpdateSelectedNodes([])}
-              disabled={selectedNodes.length === 0}
-              className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-xs bg-slate-50 border border-slate-200 text-slate-600 hover:text-rose-600 disabled:opacity-40 cursor-pointer"
-            >
-              <Trash2 className="w-3 h-3" />
-              Clear
-            </button>
-          </div>
-        </div>
-
         {/* Ordered Visit Sequence Chips */}
-        <div className="rounded-md border border-slate-200 bg-slate-50 p-1.5 text-xs max-h-20 overflow-y-auto">
+        <div className="flex-1 min-w-0 max-h-20 overflow-y-auto text-xs">
           {orderedSelected.length === 0 ? (
-            <div className="text-slate-500">
-              Shift/Cmd+Click blocks or hotels (or enable <strong>Multi-Select Order</strong>) to
-              preview a numbered visiting route on the map.
+            <div className="text-slate-500 truncate">
+              Shift/Cmd+Click stops or click map pins to set visit order.
             </div>
           ) : (
             <div className="flex flex-wrap items-center gap-1">
               {orderedSelected.map((node, idx) => (
                 <React.Fragment key={node.key}>
-                  <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full bg-white border border-slate-200 text-slate-800">
+                  <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full bg-slate-50 border border-slate-200 text-slate-800">
                     <span
                       className={`w-4 h-4 rounded-full text-[11px] font-bold text-white inline-flex items-center justify-center ${
                         node.type === 'block' ? 'bg-emerald-600' : 'bg-rose-600'
@@ -518,6 +680,7 @@ export const MapPanel: React.FC<MapPanelProps> = ({
                     )}
                     <button
                       type="button"
+                      aria-label={`Remove ${node.title}`}
                       onClick={() =>
                         onUpdateSelectedNodes(selectedNodes.filter((k) => k !== node.key))
                       }
@@ -535,44 +698,30 @@ export const MapPanel: React.FC<MapPanelProps> = ({
           )}
         </div>
 
-        {/* Travel Mode + Open in Google Maps New Tab */}
-        <div className="flex flex-wrap items-center justify-between gap-1.5">
-          <div className="flex items-center gap-1">
-            {TRAVEL_MODES.map((m) => (
-              <button
-                key={m.id}
-                type="button"
-                onClick={() => onChangeTravelMode(m.id)}
-                className={`px-2 py-1 rounded text-xs font-medium border cursor-pointer ${
-                  travelMode === m.id
-                    ? 'bg-blue-600 text-white border-blue-600'
-                    : 'bg-slate-50 text-slate-600 border-slate-200 hover:text-slate-900'
-                }`}
-              >
-                {m.label}
-              </button>
-            ))}
-          </div>
-
-          {googleMapsUrl ? (
-            <a
-              href={googleMapsUrl}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-medium bg-blue-600 text-white hover:bg-blue-700 no-underline shadow-xs"
-            >
-              <span>
-                {orderedSelected.length === 1
-                  ? 'Open in Google Maps'
-                  : `Open ${orderedSelected.length}-Stop Route`}
-              </span>
-              <ExternalLink className="w-3.5 h-3.5" />
-            </a>
-          ) : (
-            <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-medium bg-slate-100 text-slate-400">
-              Select stops for Google Maps
-            </span>
-          )}
+        {/* Compact Reverse & Clear Controls */}
+        <div className="flex items-center gap-1 shrink-0">
+          <button
+            type="button"
+            onClick={() => onUpdateSelectedNodes([...selectedNodes].reverse())}
+            disabled={selectedNodes.length < 2}
+            title="Reverse visit order"
+            aria-label="Reverse visit order"
+            className="inline-flex items-center gap-1 px-2 py-1 rounded text-xs bg-slate-50 border border-slate-200 text-slate-700 hover:border-blue-400 disabled:opacity-40 cursor-pointer"
+          >
+            <ArrowLeftRight className="w-3 h-3" />
+            <span className="hidden @[420px]:inline">Reverse</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => onUpdateSelectedNodes([])}
+            disabled={selectedNodes.length === 0}
+            title="Clear selected stops"
+            aria-label="Clear selected stops"
+            className="inline-flex items-center gap-1 px-2 py-1 rounded text-xs bg-slate-50 border border-slate-200 text-slate-600 hover:text-rose-600 disabled:opacity-40 cursor-pointer"
+          >
+            <Trash2 className="w-3 h-3" />
+            <span className="hidden @[420px]:inline">Clear</span>
+          </button>
         </div>
       </div>
     </div>
