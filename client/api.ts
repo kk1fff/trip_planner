@@ -146,11 +146,14 @@ export function uploadMapSnapshotApi(
 }
 
 export async function fetchMapSnapshotMetaApi(
-  sessionId: string
+  sessionId: string,
+  projectId?: string
 ): Promise<MapSnapshotMeta | null> {
   const clean = sanitizeClientSessionKey(sessionId);
+  const params = new URLSearchParams({ includeImage: '0' });
+  if (projectId) params.set('projectId', projectId);
   const res = await apiJson<{ snapshot: MapSnapshotMeta | null }>(
-    `/api/sessions/${encodeURIComponent(clean)}/map-snapshot?includeImage=0`,
+    `/api/sessions/${encodeURIComponent(clean)}/map-snapshot?${params.toString()}`,
     undefined,
     clean
   );

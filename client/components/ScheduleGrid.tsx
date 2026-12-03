@@ -542,7 +542,13 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
 
   useEffect(() => {
     setPendingEmptySlot(null);
-  }, [project.id]);
+  }, [project.id, displayTimezone]);
+
+  useEffect(() => {
+    if (pendingEmptySlot && !dates.includes(pendingEmptySlot.dateStr)) {
+      setPendingEmptySlot(null);
+    }
+  }, [dates, pendingEmptySlot]);
 
   useEffect(() => {
     if (!pendingEmptySlot) return;
@@ -1188,6 +1194,7 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
                                   type="button"
                                   onClick={(e) => {
                                     e.stopPropagation();
+                                    setPendingEmptySlot(null);
                                     onDeleteBlock(b.id);
                                   }}
                                   title="Delete transition"
@@ -1284,6 +1291,7 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
                                 type="button"
                                 onClick={(e) => {
                                   e.stopPropagation();
+                                  setPendingEmptySlot(null);
                                   onDeleteBlock(b.id);
                                 }}
                                 title="Delete block"
@@ -1417,7 +1425,7 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
                           data-testid="empty-slot-confirm"
                           style={{ top: boxTop, height: boxH }}
                           onClick={(e) => e.stopPropagation()}
-                          className="absolute left-1.5 right-1.5 z-20 rounded-lg border-2 border-dashed border-blue-400 bg-blue-50/90 backdrop-blur-[1px] px-2 py-1 flex items-center justify-between gap-1.5 shadow-xs"
+                          className="absolute left-1.5 right-1.5 z-[15] rounded-lg border-2 border-dashed border-blue-400 bg-blue-50/90 backdrop-blur-[1px] px-2 py-1 flex items-center justify-between gap-1.5 shadow-xs"
                         >
                           <button
                             type="button"

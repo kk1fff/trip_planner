@@ -300,8 +300,7 @@ export function createTripPlannerMcpServer(defaultSessionId?: string): McpServer
             ? buildGoogleMapsPlaceUrl(locationsForGoogleMaps[0])
             : null;
 
-      const rawMapSnap = getSessionMapSnapshot(sid);
-      const mapSnap = rawMapSnap && rawMapSnap.projectId === project.id ? rawMapSnap : null;
+      const mapSnap = getSessionMapSnapshot(sid, project.id);
 
       return jsonText({
         sessionId: sess.sessionId,
@@ -354,8 +353,8 @@ export function createTripPlannerMcpServer(defaultSessionId?: string): McpServer
 
       const sess = ensureSession(sid);
       const project = getProject(sess.activeProjectId);
-      const snap = getSessionMapSnapshot(sid);
-      if (!snap || (project && snap.projectId !== project.id)) {
+      const snap = project ? getSessionMapSnapshot(sid, project.id) : null;
+      if (!snap || !project) {
         return jsonText({
           error:
             'No live map snapshot has been uploaded for the active project yet. Ask the user to view or draw on the TripCanvas map, then call get_map_snapshot again.',

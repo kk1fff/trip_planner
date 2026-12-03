@@ -45,6 +45,9 @@ const DRAW_COLORS: Array<{ hex: string; label: string }> = [
   { hex: '#d97706', label: 'Amber' },
 ];
 
+const MAX_CLIENT_STROKES = 100;
+const MAX_CLIENT_POINTS_PER_STROKE = 2000;
+
 type DrawMode = 'idle' | 'draw' | 'erase';
 
 function supportsWebGL2(): boolean {
@@ -66,6 +69,36 @@ function clampLat(lat: number): number {
 function clampLng(lng: number): number {
   if (!Number.isFinite(lng)) return 0;
   return Math.max(-180, Math.min(180, lng));
+}
+
+function wrapLatLng(ll: L.LatLng): [number, number] {
+  const wrapped = ll.wrap();
+  return [
+    Number(clampLat(wrapped.lat).toFixed(6)),
+    Number(clampLng(wrapped.lng).toFixed(6)),
+  ];
+}
+
+function segmentsIntersect(
+  ax: number,
+  ay: number,
+  bx: number,
+  by: number,
+  cx: number,
+  cy: number,
+  dx: number,
+  dy: number
+): boolean {
+  const orient = (px: number, py: number, qx: number, qy: number, rx: number, ry: number) =>
+    (qy - py) * (rx - qx) - (qx - px) * (ry - qy);
+  const o1 = orient(ax, ay, bx, by, cx, cy);
+  const o2 = orient(ax, ay, bx, by, dx, dy);
+  const o3 = orient(cx, cy, dx, dy, ax, ay);
+  const o4 = orient(cx, cy, dx, dy, bx, by);
+  if ((o1 > 0 && o2 < 0 || o1 < 0 && o2 > 0) && (o3 > 0 && o4 < 0 || o3 < 0 && o4 > 0)) {
+    return true;
+  }
+  return false;
 }
 
 function pointToSegmentDistSq(
@@ -107,6 +140,8 @@ export interface ActiveTransitionHighlight {
   topic: string;
   fromLabel: string;
   toLabel: string;
+  fromKey: string | null;
+  toKey: string | null;
 }
 
 interface MapPanelProps {
@@ -230,6 +265,7 @@ export const MapPanel: React.FC<MapPanelProps> = ({
   const modeMenuRef = useRef<HTMLDivElement | null>(null);
   const modeBtnRef = useRef<HTMLButtonElement | null>(null);
   const dayStripRef = useRef<HTMLDivElement | null>(null);
+  const drawOverlayRef = useRef<HTMLDivElement | null>(null);
 
   const onUpdateRef = useRef(onUpdateSelectedNodes);
   onUpdateRef.current = onUpdateSelectedNodes;
@@ -263,10 +299,25 @@ export const MapPanel: React.FC<MapPanelProps> = ({
     mainLine: L.Polyline;
   } | null>(null);
   const isErasingPointerRef = useRef(false);
+  const lastErasePxRef = useRef<{ x: number; y: number } | null>(null);
   const lastWheelZoomRef = useRef(0);
   const snapshotTimerRef = useRef<number | null>(null);
   const restoreReqIdRef = useRef(0);
   const drawingsReadyRef = useRef(false);
+
+  const cancelActiveDrawGesture = useCallback(() => {
+    isErasingPointerRef.current = false;
+    lastErasePxRef.current = null;
+    const active = activeStrokeRef.current;
+    if (active) {
+      activeStrokeRef.current = null;
+      const drawGroup = drawingLayerGroupRef.current;
+      if (drawGroup) {
+        drawGroup.removeLayer(active.haloLine);
+        drawGroup.removeLayer(active.mainLine);
+      }
+    }
+  }, []);
 
   // Close travel-mode dropdown on outside pointerdown (capture phase) or Escape
   useEffect(() => {
@@ -308,6 +359,37 @@ export const MapPanel: React.FC<MapPanelProps> = ({
       setDrawMode('idle');
     }
   }, [readOnly]);
+
+  // Clean up any active in-progress stroke or erase drag when mode/project/readOnly changes or on unmount
+  useEffect(() => {
+    return () => {
+      cancelActiveDrawGesture();
+    };
+  }, [drawMode, readOnly, project.id, sessionId, cancelActiveDrawGesture]);
+
+  // Attach native non-passive wheel listener to drawing overlay so zooming works without browser warnings
+  useEffect(() => {
+    const overlay = drawOverlayRef.current;
+    if (!overlay || drawMode === 'idle' || readOnly) return;
+
+    const onWheel = (e: WheelEvent) => {
+      const map = mapRef.current;
+      const container = mapContainerRef.current;
+      if (!map || !container) return;
+      if (e.deltaY === 0) return;
+      e.preventDefault();
+      const now = Date.now();
+      if (now - lastWheelZoomRef.current < 120) return;
+      lastWheelZoomRef.current = now;
+      const rect = container.getBoundingClientRect();
+      const ll = map.containerPointToLatLng(L.point(e.clientX - rect.left, e.clientY - rect.top));
+      const delta = e.deltaY < 0 ? 1 : -1;
+      map.setZoomAround(ll, map.getZoom() + delta);
+    };
+
+    overlay.addEventListener('wheel', onWheel, { passive: false });
+    return () => overlay.removeEventListener('wheel', onWheel);
+  }, [drawMode, readOnly]);
 
   const { nodeByKey, allNodes } = useMemo(() => {
     const map = new Map<string, MapNode>();
@@ -363,7 +445,28 @@ export const MapPanel: React.FC<MapPanelProps> = ({
     [selectedWithCoords]
   );
 
-  const isTransitionHighlight = Boolean(activeTransition && orderedSelected.length === 2);
+  const transitionExpectedKeys = useMemo(() => {
+    if (!activeTransition) return [] as string[];
+    return [activeTransition.fromKey, activeTransition.toKey].filter((k): k is string => Boolean(k));
+  }, [activeTransition]);
+
+  const isTransitionHighlight = useMemo(() => {
+    if (!activeTransition || transitionExpectedKeys.length === 0) return false;
+    if (selectedNodes.length !== transitionExpectedKeys.length) return false;
+    return transitionExpectedKeys.every((k, i) => selectedNodes[i] === k);
+  }, [activeTransition, transitionExpectedKeys, selectedNodes]);
+
+  const getTransitionPinRole = useCallback(
+    (order: number, nodeKey: string): 'S' | 'E' => {
+      if (!activeTransition) return order === 1 ? 'S' : 'E';
+      if (activeTransition.fromKey && activeTransition.toKey) {
+        return order === 1 ? 'S' : 'E';
+      }
+      if (activeTransition.fromKey && nodeKey === activeTransition.fromKey) return 'S';
+      return 'E';
+    },
+    [activeTransition]
+  );
 
   // Refs for latest render data needed by snapshot compositor
   const allNodesRef = useRef(allNodes);
@@ -376,6 +479,8 @@ export const MapPanel: React.FC<MapPanelProps> = ({
   selectedNodesRef.current = selectedNodes;
   const isTransitionHighlightRef = useRef(isTransitionHighlight);
   isTransitionHighlightRef.current = isTransitionHighlight;
+  const getTransitionPinRoleRef = useRef(getTransitionPinRole);
+  getTransitionPinRoleRef.current = getTransitionPinRole;
 
   // Determine all days represented by currently selected stops (supports multi-day highlighting!)
   const activeDateSet = useMemo(() => {
@@ -404,11 +509,16 @@ export const MapPanel: React.FC<MapPanelProps> = ({
   const centerDayButton = useCallback((dateStr: string | null) => {
     const strip = dayStripRef.current;
     if (!strip || !dateStr) return;
-    const btn = strip.querySelector<HTMLElement>(`[data-day-btn="${CSS.escape(dateStr)}"]`);
+    const btn = Array.from(strip.querySelectorAll<HTMLElement>('[data-day-btn]')).find(
+      (el) => el.dataset.dayBtn === dateStr
+    );
     if (!btn) return;
+    const stripRect = strip.getBoundingClientRect();
+    const btnRect = btn.getBoundingClientRect();
+    const btnOffsetWithinScroll = strip.scrollLeft + (btnRect.left - stripRect.left);
     const targetLeft = Math.max(
       0,
-      btn.offsetLeft - strip.clientWidth / 2 + btn.offsetWidth / 2
+      btnOffsetWithinScroll - strip.clientWidth / 2 + btnRect.width / 2
     );
     strip.scrollTo({ left: targetLeft, behavior: 'smooth' });
   }, []);
@@ -429,7 +539,7 @@ export const MapPanel: React.FC<MapPanelProps> = ({
 
   // Composite live map viewport (basemap + curved arrows + pins + drawings) & sync to server for MCP
   const captureAndSyncSnapshot = useCallback(() => {
-    if (readOnlyRef.current) return;
+    if (readOnlyRef.current || !drawingsReadyRef.current) return;
     const map = mapRef.current;
     const container = mapContainerRef.current;
     if (!map || !container) return;
@@ -438,7 +548,7 @@ export const MapPanel: React.FC<MapPanelProps> = ({
     const h = container.clientHeight;
     if (w < 40 || h < 40) return;
 
-    const scale = Math.min(1, 1024 / w);
+    const scale = Math.min(1, 1024 / w, 1024 / h);
     const outW = Math.max(1, Math.round(w * scale));
     const outH = Math.max(1, Math.round(h * scale));
 
@@ -586,7 +696,7 @@ export const MapPanel: React.FC<MapPanelProps> = ({
       const isHotel = entries.some((e) => e.node.type !== 'block');
       const bg = isTrans ? '#4f46e5' : isHotel ? '#e11d48' : '#059669';
       const label = isTrans
-        ? entries.map((e) => (e.order === 1 ? 'S' : 'E')).join('·')
+        ? entries.map((e) => getTransitionPinRoleRef.current(e.order, e.node.key)).join('·')
         : entries.map((e) => e.order).join('·');
 
       const pillH = 24 * scale;
@@ -643,8 +753,11 @@ export const MapPanel: React.FC<MapPanelProps> = ({
     if (!dataUrl) return;
 
     const bounds = map.getBounds();
-    const center = map.getCenter();
+    const wrappedCenter = map.getCenter().wrap();
     const zoom = map.getZoom();
+    const swWrapped = bounds.getSouthWest().wrap();
+    const neWrapped = bounds.getNorthEast().wrap();
+    const spansFullWorld = Math.abs(bounds.getEast() - bounds.getWest()) >= 360;
 
     void uploadMapSnapshotApi(sessionIdRef.current, {
       projectId: projectIdRef.current,
@@ -652,12 +765,12 @@ export const MapPanel: React.FC<MapPanelProps> = ({
       width: outW,
       height: outH,
       zoom,
-      center: { lat: clampLat(center.lat), lng: clampLng(center.lng) },
+      center: { lat: clampLat(wrappedCenter.lat), lng: clampLng(wrappedCenter.lng) },
       bounds: {
         north: clampLat(bounds.getNorth()),
         south: clampLat(bounds.getSouth()),
-        east: clampLng(bounds.getEast()),
-        west: clampLng(bounds.getWest()),
+        east: spansFullWorld ? 180 : clampLng(neWrapped.lng),
+        west: spansFullWorld ? -180 : clampLng(swWrapped.lng),
       },
       drawings: drawingsRef.current,
     }).catch(() => {
@@ -667,7 +780,7 @@ export const MapPanel: React.FC<MapPanelProps> = ({
 
   const scheduleSnapshotSync = useCallback(
     (delayMs = 650) => {
-      if (readOnlyRef.current) return;
+      if (readOnlyRef.current || !drawingsReadyRef.current) return;
       if (snapshotTimerRef.current !== null) {
         window.clearTimeout(snapshotTimerRef.current);
       }
@@ -683,6 +796,11 @@ export const MapPanel: React.FC<MapPanelProps> = ({
   useEffect(() => {
     const reqId = ++restoreReqIdRef.current;
     drawingsReadyRef.current = false;
+    if (snapshotTimerRef.current !== null) {
+      window.clearTimeout(snapshotTimerRef.current);
+      snapshotTimerRef.current = null;
+    }
+    drawingsRef.current = [];
     setDrawings([]);
     setDrawMode('idle');
     setLastClickedDate(null);
@@ -692,11 +810,22 @@ export const MapPanel: React.FC<MapPanelProps> = ({
       return;
     }
 
-    fetchMapSnapshotMetaApi(sessionId)
+    fetchMapSnapshotMetaApi(sessionId, project.id)
       .then((meta) => {
         if (reqId !== restoreReqIdRef.current) return;
-        if (meta && meta.projectId === project.id && Array.isArray(meta.drawings)) {
-          setDrawings(meta.drawings);
+        const restored =
+          meta && meta.projectId === project.id && Array.isArray(meta.drawings)
+            ? meta.drawings
+            : [];
+        if (restored.length > 0) {
+          setDrawings((prev) => {
+            const next =
+              prev.length > 0
+                ? [...restored, ...prev].slice(0, MAX_CLIENT_STROKES)
+                : restored.slice(0, MAX_CLIENT_STROKES);
+            drawingsRef.current = next;
+            return next;
+          });
         }
         drawingsReadyRef.current = true;
         scheduleSnapshotSync(800);
@@ -953,7 +1082,7 @@ export const MapPanel: React.FC<MapPanelProps> = ({
       const isHotel = entries.some((e) => e.node.type !== 'block');
       const bg = isTransitionHighlight ? '#4f46e5' : isHotel ? '#e11d48' : '#059669';
       const label = isTransitionHighlight
-        ? entries.map((e) => (e.order === 1 ? 'S' : 'E')).join('·')
+        ? entries.map((e) => getTransitionPinRole(e.order, e.node.key)).join('·')
         : entries.map((e) => e.order).join('·');
       const width = entries.length > 1 ? Math.max(32, 16 + label.length * 7) : 26;
       const icon = L.divIcon({
@@ -968,7 +1097,10 @@ export const MapPanel: React.FC<MapPanelProps> = ({
       }).addTo(group);
       const tooltipText = isTransitionHighlight
         ? entries
-            .map((e) => `${e.order === 1 ? 'Start' : 'End'}: ${e.node.title}`)
+            .map(
+              (e) =>
+                `${getTransitionPinRole(e.order, e.node.key) === 'S' ? 'Start' : 'End'}: ${e.node.title}`
+            )
             .join(' / ')
         : entries.map((e) => `#${e.order}: ${e.node.title}`).join(' / ');
       marker.bindTooltip(safeTooltipEl(tooltipText), { direction: 'top' });
@@ -986,6 +1118,7 @@ export const MapPanel: React.FC<MapPanelProps> = ({
     selectedWithCoords,
     selectedNodes,
     isTransitionHighlight,
+    getTransitionPinRole,
     scheduleSnapshotSync,
   ]);
 
@@ -1025,6 +1158,8 @@ export const MapPanel: React.FC<MapPanelProps> = ({
     const rect = container.getBoundingClientRect();
     const px = clientX - rect.left;
     const py = clientY - rect.top;
+    const prevPx = lastErasePxRef.current;
+    lastErasePxRef.current = { x: px, y: py };
     const hitRadiusSq = 14 * 14;
 
     const hitIds = new Set<string>();
@@ -1033,7 +1168,10 @@ export const MapPanel: React.FC<MapPanelProps> = ({
       for (let i = 0; i < screenPts.length - 1; i++) {
         const a = screenPts[i];
         const b = screenPts[i + 1];
-        if (pointToSegmentDistSq(px, py, a.x, a.y, b.x, b.y) <= hitRadiusSq) {
+        if (
+          pointToSegmentDistSq(px, py, a.x, a.y, b.x, b.y) <= hitRadiusSq ||
+          (prevPx && segmentsIntersect(prevPx.x, prevPx.y, px, py, a.x, a.y, b.x, b.y))
+        ) {
           hitIds.add(stroke.id);
           break;
         }
@@ -1058,16 +1196,17 @@ export const MapPanel: React.FC<MapPanelProps> = ({
 
     if (drawMode === 'erase') {
       isErasingPointerRef.current = true;
+      lastErasePxRef.current = null;
       eraseNearPoint(e.clientX, e.clientY);
       return;
     }
 
     if (drawMode === 'draw') {
+      cancelActiveDrawGesture();
       const rect = container.getBoundingClientRect();
       const x = e.clientX - rect.left;
       const y = e.clientY - rect.top;
-      const ll = map.containerPointToLatLng(L.point(x, y));
-      const startPt: [number, number] = [Number(ll.lat.toFixed(6)), Number(ll.lng.toFixed(6))];
+      const startPt = wrapLatLng(map.containerPointToLatLng(L.point(x, y)));
 
       const haloLine = L.polyline([startPt], {
         color: '#ffffff',
@@ -1102,6 +1241,13 @@ export const MapPanel: React.FC<MapPanelProps> = ({
     const container = mapContainerRef.current;
     if (!map || !container) return;
 
+    if ((e.buttons & 1) === 0) {
+      if (isErasingPointerRef.current || activeStrokeRef.current) {
+        finishActiveStroke();
+      }
+      return;
+    }
+
     if (drawMode === 'erase' && isErasingPointerRef.current) {
       eraseNearPoint(e.clientX, e.clientY);
       return;
@@ -1109,6 +1255,7 @@ export const MapPanel: React.FC<MapPanelProps> = ({
 
     const active = activeStrokeRef.current;
     if (!active) return;
+    if (active.points.length >= MAX_CLIENT_POINTS_PER_STROKE) return;
 
     const rect = container.getBoundingClientRect();
     const x = e.clientX - rect.left;
@@ -1116,8 +1263,7 @@ export const MapPanel: React.FC<MapPanelProps> = ({
     if (Math.hypot(x - active.lastPx.x, y - active.lastPx.y) < 3) return;
 
     active.lastPx = { x, y };
-    const ll = map.containerPointToLatLng(L.point(x, y));
-    const nextPt: [number, number] = [Number(ll.lat.toFixed(6)), Number(ll.lng.toFixed(6))];
+    const nextPt = wrapLatLng(map.containerPointToLatLng(L.point(x, y)));
     active.points.push(nextPt);
     active.haloLine.addLatLng(nextPt);
     active.mainLine.addLatLng(nextPt);
@@ -1127,9 +1273,8 @@ export const MapPanel: React.FC<MapPanelProps> = ({
     if (e && e.currentTarget.hasPointerCapture(e.pointerId)) {
       e.currentTarget.releasePointerCapture(e.pointerId);
     }
-    if (isErasingPointerRef.current) {
-      isErasingPointerRef.current = false;
-    }
+    isErasingPointerRef.current = false;
+    lastErasePxRef.current = null;
     const active = activeStrokeRef.current;
     if (!active) return;
     activeStrokeRef.current = null;
@@ -1145,32 +1290,18 @@ export const MapPanel: React.FC<MapPanelProps> = ({
     if (pts.length === 1 && map) {
       // Allow single-tap dot markings by adding a 2px offset point
       const p = map.latLngToContainerPoint(pts[0]);
-      const ll2 = map.containerPointToLatLng(L.point(p.x + 2, p.y + 1));
-      pts = [pts[0], [Number(ll2.lat.toFixed(6)), Number(ll2.lng.toFixed(6))]];
+      const pt2 = wrapLatLng(map.containerPointToLatLng(L.point(p.x + 2, p.y + 1)));
+      pts = [pts[0], pt2];
     }
 
     if (pts.length >= 2) {
       const committed: MapDrawingStroke = {
         id: active.id,
         color: active.color,
-        points: pts,
+        points: pts.slice(0, MAX_CLIENT_POINTS_PER_STROKE),
       };
-      setDrawings((prev) => [...prev, committed]);
+      setDrawings((prev) => [...prev, committed].slice(-MAX_CLIENT_STROKES));
     }
-  };
-
-  const handleDrawOverlayWheel = (e: React.WheelEvent<HTMLDivElement>) => {
-    const map = mapRef.current;
-    const container = mapContainerRef.current;
-    if (!map || !container) return;
-    e.preventDefault();
-    const now = Date.now();
-    if (now - lastWheelZoomRef.current < 120) return;
-    lastWheelZoomRef.current = now;
-    const rect = container.getBoundingClientRect();
-    const ll = map.containerPointToLatLng(L.point(e.clientX - rect.left, e.clientY - rect.top));
-    const delta = e.deltaY < 0 ? 1 : -1;
-    map.setZoomAround(ll, map.getZoom() + delta);
   };
 
   const googleMapsUrl = useMemo(() => {
@@ -1243,7 +1374,11 @@ export const MapPanel: React.FC<MapPanelProps> = ({
               className="text-xs px-2 py-0.5 rounded-full bg-indigo-50 text-indigo-700 border border-indigo-200 font-medium shrink-0 truncate max-w-[180px]"
               title={`Transition: ${activeTransition.fromLabel} → ${activeTransition.toLabel}`}
             >
-              Transition · S → E
+              {activeTransition.fromKey && activeTransition.toKey
+                ? 'Transition · S → E'
+                : activeTransition.fromKey
+                  ? 'Transition · Start'
+                  : 'Transition · End'}
             </span>
           ) : (
             <span className="text-xs px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200 font-medium tabular-nums shrink-0">
@@ -1395,12 +1530,13 @@ export const MapPanel: React.FC<MapPanelProps> = ({
         {/* Interactive Drawing / Erasing Pointer Capture Overlay (only mounted when Draw or Erase is active) */}
         {drawMode !== 'idle' && !readOnly && (
           <div
+            ref={drawOverlayRef}
             data-testid="map-draw-overlay"
             onPointerDown={handleDrawOverlayPointerDown}
             onPointerMove={handleDrawOverlayPointerMove}
             onPointerUp={finishActiveStroke}
             onPointerCancel={finishActiveStroke}
-            onWheel={handleDrawOverlayWheel}
+            onLostPointerCapture={finishActiveStroke}
             className={`absolute inset-0 z-[15] touch-none ${
               drawMode === 'draw' ? 'cursor-crosshair' : 'cursor-cell'
             }`}
@@ -1421,7 +1557,7 @@ export const MapPanel: React.FC<MapPanelProps> = ({
             </div>
             <div
               ref={dayStripRef}
-              className="flex items-center overflow-x-auto no-scrollbar px-0.5 py-0.5"
+              className="relative flex items-center overflow-x-auto no-scrollbar px-0.5 py-0.5"
             >
               {project.dates.map((d, idx) => {
                 const isActive = activeDateSet.has(d);
@@ -1501,23 +1637,11 @@ export const MapPanel: React.FC<MapPanelProps> = ({
           </button>
         </div>
 
-        {/* Floating Bottom-Left Zoom Level & Active Draw Status */}
+        {/* Floating Bottom-Left Zoom Level Badge */}
         <div className="absolute bottom-2.5 left-2.5 z-20 flex items-center gap-1.5 pointer-events-none">
           <span className="px-2 py-0.5 rounded bg-white/95 border border-slate-200 text-[11px] font-mono text-slate-700 shadow-xs">
             Zoom {zoomLevel}
           </span>
-          {drawMode !== 'idle' && (
-            <span
-              data-testid="map-draw-mode-badge"
-              className={`px-2 py-0.5 rounded text-[11px] font-medium shadow-xs border ${
-                drawMode === 'draw'
-                  ? 'bg-blue-600 text-white border-blue-700'
-                  : 'bg-rose-600 text-white border-rose-700'
-              }`}
-            >
-              {drawMode === 'draw' ? 'Drawing · Esc to pan' : 'Erasing · Esc to pan'}
-            </span>
-          )}
         </div>
 
         {/* Floating Bottom-Right Expandable Map Drawing Toolbox (No Pan button — Pan is default) */}
@@ -1526,7 +1650,7 @@ export const MapPanel: React.FC<MapPanelProps> = ({
             onWheel={(e) => e.stopPropagation()}
             onPointerDown={(e) => e.stopPropagation()}
             onDoubleClick={(e) => e.stopPropagation()}
-            className="absolute bottom-7 right-2.5 z-20"
+            className="absolute bottom-7 right-2.5 z-20 max-w-[calc(100%-20px)] flex justify-end"
           >
             {!drawBoxExpanded ? (
               <button
@@ -1550,7 +1674,7 @@ export const MapPanel: React.FC<MapPanelProps> = ({
             ) : (
               <div
                 data-testid="map-draw-toolbox"
-                className="inline-flex items-center gap-1 bg-white/95 backdrop-blur-xs border border-slate-200 rounded-lg p-1 shadow-md text-xs"
+                className="inline-flex flex-wrap items-center justify-end gap-1 bg-white/95 backdrop-blur-xs border border-slate-200 rounded-lg p-1 shadow-md text-xs max-w-full"
               >
                 <button
                   type="button"
@@ -1672,7 +1796,9 @@ export const MapPanel: React.FC<MapPanelProps> = ({
                             : 'bg-rose-600'
                       }`}
                     >
-                      {isTransitionHighlight ? (idx === 0 ? 'S' : 'E') : idx + 1}
+                      {isTransitionHighlight
+                        ? getTransitionPinRole(idx + 1, node.key)
+                        : idx + 1}
                     </span>
                     <span className="max-w-[120px] truncate">{node.title}</span>
                     {node.lat === null && (

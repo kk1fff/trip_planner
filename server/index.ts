@@ -121,7 +121,11 @@ app.post('/api/sessions/:sessionId/map-snapshot', (req, res) => {
 app.get('/api/sessions/:sessionId/map-snapshot', (req, res) => {
   const sessionId = requireSessionId(req, res);
   if (!sessionId) return;
-  const snap = getSessionMapSnapshot(sessionId);
+  const projectId =
+    typeof req.query.projectId === 'string' && req.query.projectId.trim()
+      ? req.query.projectId.trim()
+      : undefined;
+  const snap = getSessionMapSnapshot(sessionId, projectId);
   if (!snap) {
     return res.json({ snapshot: null });
   }

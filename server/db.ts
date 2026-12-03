@@ -121,8 +121,8 @@ db.exec(`
   );
 
   CREATE TABLE IF NOT EXISTS session_map_snapshots (
-    session_id TEXT PRIMARY KEY REFERENCES sessions(session_id) ON DELETE CASCADE,
-    project_id TEXT NOT NULL,
+    session_id TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
     image_base64 TEXT NOT NULL,
     width INTEGER NOT NULL,
     height INTEGER NOT NULL,
@@ -130,7 +130,8 @@ db.exec(`
     center_json TEXT NOT NULL,
     bounds_json TEXT NOT NULL,
     drawings_json TEXT NOT NULL DEFAULT '[]',
-    updated_at TEXT NOT NULL
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (session_id, project_id)
   );
 
   CREATE INDEX IF NOT EXISTS idx_projects_session ON projects(session_id);
@@ -138,6 +139,33 @@ db.exec(`
   CREATE INDEX IF NOT EXISTS idx_hotels_project ON day_hotels(project_id);
   CREATE INDEX IF NOT EXISTS idx_versions_project_num ON project_versions(project_id, version_num DESC);
 `);
+
+// Upgrade legacy single-row-per-session map snapshot table if present
+{
+  const cols = db.prepare('PRAGMA table_info(session_map_snapshots)').all() as Array<{
+    name?: string;
+    pk?: number;
+  }>;
+  const projCol = cols.find((c) => c.name === 'project_id');
+  if (projCol && Number(projCol.pk) === 0) {
+    db.exec(`
+      DROP TABLE session_map_snapshots;
+      CREATE TABLE session_map_snapshots (
+        session_id TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
+        project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        image_base64 TEXT NOT NULL,
+        width INTEGER NOT NULL,
+        height INTEGER NOT NULL,
+        zoom REAL NOT NULL,
+        center_json TEXT NOT NULL,
+        bounds_json TEXT NOT NULL,
+        drawings_json TEXT NOT NULL DEFAULT '[]',
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (session_id, project_id)
+      );
+    `);
+  }
+}
 
 function nowIso(): string {
   return new Date().toISOString();
@@ -1395,6 +1423,30 @@ const MAX_SNAPSHOT_BASE64_LEN = 4_000_000;
 const MAX_DRAWING_STROKES = 100;
 const MAX_POINTS_PER_STROKE = 2000;
 const SAFE_COLOR_RE = /^#[0-9a-fA-F]{3,8}$/;
+const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+
+function isValidPngBase64(b64: string): boolean {
+  if (!b64 || b64.length > MAX_SNAPSHOT_BASE64_LEN || !/^[A-Za-z0-9+/=]+$/.test(b64)) {
+    return false;
+  }
+  try {
+    const header = Buffer.from(b64.slice(0, 16), 'base64');
+    return header.length >= 8 && header.subarray(0, 8).equals(PNG_MAGIC);
+  } catch {
+    return false;
+  }
+}
+
+function requireFiniteCoord(val: unknown, min: number, max: number, field: string): number {
+  if (typeof val !== 'number' || !Number.isFinite(val)) {
+    throw new Error(`Invalid ${field}: expected finite number.`);
+  }
+  const checked = validateCoord(val, min, max, field);
+  if (checked === null) {
+    throw new Error(`Invalid ${field}: out of range.`);
+  }
+  return checked;
+}
 
 function sanitizeDrawings(raw: unknown): MapDrawingStroke[] {
   if (!Array.isArray(raw)) return [];
@@ -1454,7 +1506,7 @@ export function upsertSessionMapSnapshot(
   }
 
   const rawB64 = String(input.imageBase64 ?? '').replace(/^data:image\/png;base64,/, '').trim();
-  if (!rawB64 || rawB64.length > MAX_SNAPSHOT_BASE64_LEN || !/^[A-Za-z0-9+/=]+$/.test(rawB64)) {
+  if (!isValidPngBase64(rawB64)) {
     throw new Error('Invalid or oversized PNG snapshot payload.');
   }
 
@@ -1462,23 +1514,12 @@ export function upsertSessionMapSnapshot(
   const height = Math.max(1, Math.min(4096, Math.round(Number(input.height) || 0)));
   const zoom = Number.isFinite(Number(input.zoom)) ? Number(input.zoom) : 12;
 
-  const cLat = validateCoord(Number(input.center?.lat), -90, 90, 'center.lat');
-  const cLng = validateCoord(Number(input.center?.lng), -180, 180, 'center.lng');
-  const north = validateCoord(Number(input.bounds?.north), -90, 90, 'bounds.north');
-  const south = validateCoord(Number(input.bounds?.south), -90, 90, 'bounds.south');
-  const east = validateCoord(Number(input.bounds?.east), -180, 180, 'bounds.east');
-  const west = validateCoord(Number(input.bounds?.west), -180, 180, 'bounds.west');
-
-  if (
-    cLat === null ||
-    cLng === null ||
-    north === null ||
-    south === null ||
-    east === null ||
-    west === null
-  ) {
-    throw new Error('Invalid map center or bounds.');
-  }
+  const cLat = requireFiniteCoord(input.center?.lat, -90, 90, 'center.lat');
+  const cLng = requireFiniteCoord(input.center?.lng, -180, 180, 'center.lng');
+  const north = requireFiniteCoord(input.bounds?.north, -90, 90, 'bounds.north');
+  const south = requireFiniteCoord(input.bounds?.south, -90, 90, 'bounds.south');
+  const east = requireFiniteCoord(input.bounds?.east, -180, 180, 'bounds.east');
+  const west = requireFiniteCoord(input.bounds?.west, -180, 180, 'bounds.west');
 
   const center = { lat: cLat, lng: cLng };
   const bounds: MapViewportBounds = { north, south, east, west };
@@ -1490,8 +1531,7 @@ export function upsertSessionMapSnapshot(
        session_id, project_id, image_base64, width, height, zoom,
        center_json, bounds_json, drawings_json, updated_at
      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-     ON CONFLICT(session_id) DO UPDATE SET
-       project_id = excluded.project_id,
+     ON CONFLICT(session_id, project_id) DO UPDATE SET
        image_base64 = excluded.image_base64,
        width = excluded.width,
        height = excluded.height,
@@ -1528,11 +1568,21 @@ export function upsertSessionMapSnapshot(
   };
 }
 
-export function getSessionMapSnapshot(rawSessionId: string): MapSnapshotRecord | null {
+export function getSessionMapSnapshot(
+  rawSessionId: string,
+  projectId?: string
+): MapSnapshotRecord | null {
   const sessionId = sanitizeSessionId(rawSessionId);
-  const row = db
-    .prepare('SELECT * FROM session_map_snapshots WHERE session_id = ?')
-    .get(sessionId) as Record<string, unknown> | undefined;
+  const cleanProjId = projectId?.trim() || undefined;
+  const row = cleanProjId
+    ? (db
+        .prepare('SELECT * FROM session_map_snapshots WHERE session_id = ? AND project_id = ?')
+        .get(sessionId, cleanProjId) as Record<string, unknown> | undefined)
+    : (db
+        .prepare(
+          'SELECT * FROM session_map_snapshots WHERE session_id = ? ORDER BY updated_at DESC LIMIT 1'
+        )
+        .get(sessionId) as Record<string, unknown> | undefined);
   if (!row) return null;
 
   let center = { lat: 35.6812, lng: 139.7671 };

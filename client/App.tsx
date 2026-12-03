@@ -429,11 +429,23 @@ export default function App() {
       snapshot.hotels,
       blk
     );
+    const fromKey = from.blockId
+      ? `blk:${from.blockId}`
+      : from.hotelId
+        ? `hotel:${from.hotelId}`
+        : null;
+    const toKey = to.blockId
+      ? `blk:${to.blockId}`
+      : to.hotelId
+        ? `hotel:${to.hotelId}`
+        : null;
     return {
       id: blk.id,
       topic: blk.topic,
       fromLabel: from.label,
       toLabel: to.label,
+      fromKey,
+      toKey,
     };
   }, [activeTransitionId, snapshot, sessionId]);
 
@@ -474,6 +486,7 @@ export default function App() {
     additive: boolean,
     activeBlockId?: string | null
   ) => {
+    setActiveTransitionId(null);
     const cur = session.selectedNodes;
     const next = additive
       ? cur.includes(nodeKey)
@@ -502,15 +515,9 @@ export default function App() {
           ? `hotel:${to.hotelId}`
           : null;
       const endpointKeys = [fromKey, toKey].filter((k): k is string => Boolean(k));
-      setActiveTransitionId(block.id);
+      setActiveTransitionId(endpointKeys.length > 0 ? block.id : null);
       setTravelMode(block.travelMode);
-      if (endpointKeys.length > 0) {
-        updateSelectedNodes(endpointKeys, block.id);
-      } else {
-        void runAction(async () => {
-          await patchSessionState(sessionId, { activeBlockId: block.id });
-        });
-      }
+      updateSelectedNodes(endpointKeys, block.id);
     }
   };
 
@@ -1258,6 +1265,9 @@ export default function App() {
                 if (editorTarget?.type === 'block' && editorTarget.id === id) {
                   setEditorTarget(null);
                 }
+                if (activeTransitionId === id) {
+                  setActiveTransitionId(null);
+                }
                 showToast('Block deleted');
               });
             }}
@@ -1531,6 +1541,7 @@ export default function App() {
                       await runAction(async () => {
                         const created = await createBlockApi(sessionId, activeProject.id, input);
                         setEditorTarget({ type: 'block', id: created.id });
+                        setActiveTransitionId(null);
                         if (created.kind === 'activity') {
                           await patchSessionState(sessionId, {
                             selectedNodes: [...session.selectedNodes, `blk:${created.id}`],
@@ -1554,6 +1565,9 @@ export default function App() {
                       await runAction(async () => {
                         await deleteBlockApi(sessionId, blockId);
                         setEditorTarget(null);
+                        if (activeTransitionId === blockId) {
+                          setActiveTransitionId(null);
+                        }
                         showToast('Block deleted');
                       });
                     }}
