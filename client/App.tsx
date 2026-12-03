@@ -1,0 +1,630 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  CalendarPlus,
+  Check,
+  Copy,
+  Globe,
+  Layers,
+  Link2,
+  Plus,
+  RefreshCw,
+  Route,
+  Settings,
+  Wifi,
+  WifiOff,
+} from 'lucide-react';
+import type {
+  AppSnapshot,
+  DayHotel,
+  HotelSlot,
+  TravelMode,
+  TripBlock,
+} from '../shared/types';
+import {
+  COMMON_TIMEZONES,
+  addDaysIso,
+  getTimezoneOffsetMinutes,
+  getTimezoneShortName,
+  zonedLocalToUtcMs,
+} from '../shared/timezone';
+import {
+  createBlockApi,
+  createProjectApi,
+  deleteBlockApi,
+  deleteHotelApi,
+  deleteProjectApi,
+  fetchSnapshot,
+  generateSessionKey,
+  getInitialSessionKey,
+  patchSessionState,
+  subscribeSessionEvents,
+  syncUrlSession,
+  updateBlockApi,
+  updateProjectApi,
+  upsertHotelApi,
+} from './api';
+import { ScheduleGrid, type EditorTarget } from './components/ScheduleGrid';
+import { MapPanel } from './components/MapPanel';
+import { EditPanel } from './components/EditPanel';
+import { McpConnectModal } from './components/McpConnectModal';
+
+export default function App() {
+  const browserTz = useMemo(() => {
+    try {
+      return Intl.DateTimeFormat().resolvedOptions().timeZone || 'Asia/Tokyo';
+    } catch {
+      return 'Asia/Tokyo';
+    }
+  }, []);
+
+  const [sessionId, setSessionId] = useState<string>(() => getInitialSessionKey());
+  const [snapshot, setSnapshot] = useState<AppSnapshot | null>(null);
+  const [sseConnected, setSseConnected] = useState(false);
+  const [multiSelectMode, setMultiSelectMode] = useState(false);
+  const [travelMode, setTravelMode] = useState<TravelMode>('transit');
+  const [editorTarget, setEditorTarget] = useState<EditorTarget>(null);
+  const [showMcpModal, setShowMcpModal] = useState(false);
+  const [copiedSession, setCopiedSession] = useState(false);
+  const [toast, setToast] = useState<string | null>(null);
+
+  // Resizable split pane percentage (desktop)
+  const [leftPct, setLeftPct] = useState<number>(62);
+  const [isDraggingSplit, setIsDraggingSplit] = useState(false);
+  const splitContainerRef = useRef<HTMLDivElement | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
+
+  const showToast = useCallback((msg: string) => {
+    setToast(msg);
+    if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = window.setTimeout(() => setToast(null), 2600);
+  }, []);
+
+  // Load initial snapshot & subscribe to per-session SSE
+  useEffect(() => {
+    syncUrlSession(sessionId);
+    let cancelled = false;
+
+    fetchSnapshot(sessionId, browserTz)
+      .then((snap) => {
+        if (!cancelled) setSnapshot(snap);
+      })
+      .catch((err) => showToast(`Failed to load session: ${(err as Error).message}`));
+
+    const unsub = subscribeSessionEvents(
+      sessionId,
+      browserTz,
+      (snap, reason) => {
+        if (cancelled) return;
+        setSnapshot(snap);
+        if (reason && reason.startsWith('mcp:')) {
+          showToast(`MCP Agent updated workspace (${reason.slice(4)})`);
+        }
+      },
+      (ok) => {
+        if (!cancelled) setSseConnected(ok);
+      }
+    );
+
+    return () => {
+      cancelled = true;
+      unsub();
+    };
+  }, [sessionId, browserTz, showToast]);
+
+  // Split pane drag listeners
+  useEffect(() => {
+    if (!isDraggingSplit) return;
+    const onMove = (e: MouseEvent) => {
+      const container = splitContainerRef.current;
+      if (!container) return;
+      const rect = container.getBoundingClientRect();
+      const pct = ((e.clientX - rect.left) / rect.width) * 100;
+      setLeftPct(Math.max(30, Math.min(76, pct)));
+    };
+    const onUp = () => {
+      setIsDraggingSplit(false);
+      document.body.style.cursor = '';
+    };
+    document.body.style.cursor = 'col-resize';
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+    return () => {
+      document.body.style.cursor = '';
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+    };
+  }, [isDraggingSplit]);
+
+  const handleCopySession = async () => {
+    try {
+      await navigator.clipboard.writeText(sessionId);
+    } catch {
+      // ignore
+    }
+    setCopiedSession(true);
+    showToast(`Copied Session Key: ${sessionId}`);
+    setTimeout(() => setCopiedSession(false), 1800);
+  };
+
+  const handleNewSession = () => {
+    const fresh = generateSessionKey();
+    setEditorTarget(null);
+    setSessionId(fresh);
+    showToast(`Started new isolated session ${fresh}`);
+  };
+
+  const handleSwitchSession = (nextId: string) => {
+    setEditorTarget(null);
+    setSessionId(nextId);
+    showToast(`Switched to session ${nextId}`);
+  };
+
+  if (!snapshot) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-slate-50 text-slate-600 text-sm">
+        Connecting to TripCanvas session <code className="ml-1.5 font-mono font-semibold">{sessionId}</code>…
+      </div>
+    );
+  }
+
+  const { session, projects, activeProject, blocks, hotels } = snapshot;
+
+  const tzOptions = COMMON_TIMEZONES.some((t) => t.id === session.displayTimezone)
+    ? COMMON_TIMEZONES
+    : [{ id: session.displayTimezone, label: session.displayTimezone }, ...COMMON_TIMEZONES];
+
+  const tripRefMs = blocks[0]
+    ? blocks[0].startUtc
+    : activeProject.dates[0]
+      ? zonedLocalToUtcMs(activeProject.dates[0], 720, activeProject.homeTimezone)
+      : Date.now();
+
+  const tzDiffHours =
+    (getTimezoneOffsetMinutes(session.displayTimezone, tripRefMs) -
+      getTimezoneOffsetMinutes(activeProject.homeTimezone, tripRefMs)) /
+    60;
+
+  const updateSelectedNodes = async (nextNodes: string[], activeBlockId?: string | null) => {
+    await patchSessionState(sessionId, {
+      selectedNodes: nextNodes,
+      ...(activeBlockId !== undefined ? { activeBlockId } : {}),
+    });
+  };
+
+  const toggleNodeInOrder = async (nodeKey: string, additive: boolean, activeBlockId?: string | null) => {
+    const cur = session.selectedNodes;
+    const next = additive
+      ? cur.includes(nodeKey)
+        ? cur.filter((k) => k !== nodeKey)
+        : [...cur, nodeKey]
+      : [nodeKey];
+    await updateSelectedNodes(next, activeBlockId);
+  };
+
+  const handleSelectBlock = async (block: TripBlock, additive: boolean) => {
+    setEditorTarget({ type: 'block', id: block.id });
+    if (block.kind === 'activity') {
+      await toggleNodeInOrder(`blk:${block.id}`, additive, block.id);
+    } else {
+      await patchSessionState(sessionId, { activeBlockId: block.id });
+    }
+  };
+
+  const handleSelectHotel = async (hotel: DayHotel, additive: boolean) => {
+    if (!additive) {
+      setEditorTarget({ type: 'hotel', id: hotel.id });
+    }
+    await toggleNodeInOrder(`hotel:${hotel.id}`, additive);
+  };
+
+  const handleMoveBlock = async (blockId: string, targetDateStr: string, targetHour: number) => {
+    const blk = blocks.find((b) => b.id === blockId);
+    if (!blk) return;
+    const durMs = blk.endUtc - blk.startUtc;
+    const newStartUtc = zonedLocalToUtcMs(targetDateStr, targetHour * 60, session.displayTimezone);
+    await updateBlockApi(blockId, { startUtc: newStartUtc, endUtc: newStartUtc + durMs });
+    setEditorTarget({ type: 'block', id: blockId });
+    showToast(`Moved "${blk.topic}" to ${targetDateStr} ${String(targetHour).padStart(2, '0')}:00`);
+  };
+
+  const handleAddDay = async () => {
+    const last = activeProject.dates[activeProject.dates.length - 1];
+    const next = last ? addDaysIso(last, 1) : '2026-05-14';
+    await updateProjectApi(activeProject.id, { dates: [...activeProject.dates, next] });
+    showToast(`Added day ${next}`);
+  };
+
+  const handleDeleteDate = async (dateStr: string) => {
+    const remaining = activeProject.dates.filter((d) => d !== dateStr);
+    if (remaining.length === 0) return;
+    await updateProjectApi(activeProject.id, { dates: remaining });
+    showToast(`Removed date ${dateStr}`);
+  };
+
+  const handleCreateNewProject = async () => {
+    const created = await createProjectApi(sessionId, {
+      name: `Untitled Trip #${projects.length + 1}`,
+      description: 'Blank trip plan — add blocks or let your MCP agent design it.',
+      homeTimezone: session.displayTimezone,
+      numDays: 3,
+    });
+    setEditorTarget({ type: 'project' });
+    showToast(`Created blank project "${created.name}"`);
+  };
+
+  return (
+    <div className="min-h-screen bg-slate-50 text-slate-900 flex flex-col">
+      {/* Top Header */}
+      <header className="bg-white border-b border-slate-200 px-4 py-2.5 flex flex-wrap items-center justify-between gap-2.5">
+        <div className="flex flex-wrap items-center gap-2.5 min-w-0">
+          {/* Brand */}
+          <div className="flex items-center gap-2 pr-3 border-r border-slate-200">
+            <div className="w-7 h-7 rounded-lg bg-blue-600 text-white flex items-center justify-center font-bold text-sm shadow-xs">
+              T
+            </div>
+            <div>
+              <div className="font-semibold text-sm leading-tight text-slate-900">TripCanvas</div>
+              <div className="text-[11px] text-slate-500 leading-tight">MCP Trip Planner</div>
+            </div>
+          </div>
+
+          {/* Project Switcher */}
+          <div className="flex flex-wrap items-center gap-1.5">
+            <select
+              aria-label="Active Project"
+              value={activeProject.id}
+              onChange={async (e) => {
+                setEditorTarget(null);
+                await patchSessionState(sessionId, { activeProjectId: e.target.value });
+              }}
+              className="bg-slate-50 border border-slate-300 rounded-lg px-2.5 py-1.5 text-xs font-medium text-slate-900"
+            >
+              {projects.map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.name}
+                </option>
+              ))}
+            </select>
+            <button
+              type="button"
+              onClick={handleCreateNewProject}
+              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-slate-100 text-slate-800 border border-slate-300 hover:bg-slate-200 cursor-pointer"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              New Project
+            </button>
+            <button
+              type="button"
+              onClick={() => setEditorTarget({ type: 'project' })}
+              className="inline-flex items-center gap-1 px-2 py-1.5 rounded-lg text-xs font-medium bg-white text-slate-700 border border-slate-300 hover:border-blue-500 cursor-pointer"
+            >
+              <Settings className="w-3.5 h-3.5" />
+              Settings
+            </button>
+          </div>
+
+          {/* Display Timezone + Hotel Boundary Policy */}
+          <div className="flex flex-wrap items-center gap-1.5 bg-slate-50 border border-slate-300 rounded-lg px-2.5 py-1">
+            <Globe className="w-3.5 h-3.5 text-blue-600 shrink-0" />
+            <select
+              aria-label="Display Timezone"
+              value={session.displayTimezone}
+              onChange={async (e) => {
+                await patchSessionState(sessionId, { displayTimezone: e.target.value });
+                showToast(`Viewing in ${e.target.value}`);
+              }}
+              className="bg-transparent text-xs font-semibold text-slate-900 focus:outline-none cursor-pointer"
+            >
+              {tzOptions.map((t) => (
+                <option key={t.id} value={t.id}>
+                  {t.label}
+                </option>
+              ))}
+            </select>
+            <span className="h-3.5 w-px bg-slate-300" />
+            <button
+              type="button"
+              onClick={async () => {
+                const next = session.hotelTzPolicy === 'follow-tz' ? 'pin-local' : 'follow-tz';
+                await patchSessionState(sessionId, { hotelTzPolicy: next });
+                showToast(
+                  next === 'follow-tz'
+                    ? 'Timed hotels shift with timezone'
+                    : 'Hotels pinned to destination date'
+                );
+              }}
+              title="Toggle how Start/End hotels handle timezone day-boundary changes"
+              className="px-2 py-0.5 rounded text-[11px] font-medium bg-white border border-slate-300 text-slate-700 hover:border-blue-500 cursor-pointer"
+            >
+              {session.hotelTzPolicy === 'follow-tz'
+                ? 'Hotels: Shift with TZ'
+                : 'Hotels: Pin to Dest Date'}
+            </button>
+          </div>
+        </div>
+
+        {/* Right: Session Key Pill + MCP Connect */}
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="flex items-center gap-1.5 bg-slate-50 border border-slate-300 rounded-lg px-2.5 py-1">
+            {sseConnected ? (
+              <span title="Live SSE connected" className="inline-flex">
+                <Wifi className="w-3.5 h-3.5 text-emerald-600" />
+              </span>
+            ) : (
+              <span title="Reconnecting..." className="inline-flex">
+                <WifiOff className="w-3.5 h-3.5 text-amber-500" />
+              </span>
+            )}
+            <span className="text-xs text-slate-500">Session:</span>
+            <code
+              data-testid="session-key-value"
+              className="text-xs font-mono font-semibold text-slate-900"
+            >
+              {sessionId}
+            </code>
+            <button
+              type="button"
+              onClick={handleCopySession}
+              className="ml-1 inline-flex items-center gap-1 px-2 py-0.5 rounded text-xs font-medium bg-blue-600 text-white hover:bg-blue-700 cursor-pointer"
+            >
+              {copiedSession ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+              {copiedSession ? 'Copied' : 'Copy'}
+            </button>
+            <button
+              type="button"
+              onClick={handleNewSession}
+              title="Start a brand-new isolated session"
+              className="p-1 rounded text-slate-500 hover:text-slate-900 hover:bg-slate-200 cursor-pointer"
+            >
+              <RefreshCw className="w-3 h-3" />
+            </button>
+          </div>
+
+          <button
+            type="button"
+            onClick={() => setShowMcpModal(true)}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-slate-900 text-white hover:bg-slate-800 cursor-pointer"
+          >
+            <Link2 className="w-3.5 h-3.5" />
+            Connect MCP
+          </button>
+        </div>
+      </header>
+
+      {/* Action Toolbar */}
+      <div className="px-4 py-2 bg-white border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-1.5">
+          <button
+            type="button"
+            onClick={() =>
+              setEditorTarget({
+                type: 'new-block',
+                kind: 'activity',
+                dateStr: activeProject.dates[0] ?? '2026-05-14',
+                startMin: 540,
+              })
+            }
+            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-blue-600 text-white hover:bg-blue-700 cursor-pointer"
+          >
+            <Plus className="w-3.5 h-3.5" />
+            Activity Block
+          </button>
+
+          <button
+            type="button"
+            onClick={() =>
+              setEditorTarget({
+                type: 'new-block',
+                kind: 'transition',
+                dateStr: activeProject.dates[0] ?? '2026-05-14',
+                startMin: 660,
+              })
+            }
+            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-indigo-50 text-indigo-700 border border-dashed border-indigo-400 hover:bg-indigo-100 cursor-pointer"
+          >
+            <Route className="w-3.5 h-3.5" />
+            Transition Block
+          </button>
+
+          <button
+            type="button"
+            onClick={handleAddDay}
+            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-white text-slate-700 border border-slate-300 hover:border-blue-500 cursor-pointer"
+          >
+            <CalendarPlus className="w-3.5 h-3.5" />
+            Add Day
+          </button>
+
+          <span className="h-4 w-px bg-slate-300 mx-1" />
+
+          <button
+            type="button"
+            onClick={() => setMultiSelectMode((v) => !v)}
+            className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium border cursor-pointer ${
+              multiSelectMode
+                ? 'bg-emerald-600 text-white border-emerald-600'
+                : 'bg-white text-slate-700 border-slate-300 hover:border-emerald-500'
+            }`}
+          >
+            <Layers className="w-3.5 h-3.5" />
+            Multi-Select Order: {multiSelectMode ? 'ON' : 'OFF'}
+          </button>
+
+          {session.displayTimezone !== activeProject.homeTimezone && (
+            <span className="text-xs px-2.5 py-1 rounded-md bg-blue-50 text-blue-700 border border-blue-200 font-medium">
+              Viewing in {getTimezoneShortName(session.displayTimezone, tripRefMs)} (
+              {tzDiffHours >= 0 ? `+${tzDiffHours}` : tzDiffHours}h vs Home{' '}
+              {getTimezoneShortName(activeProject.homeTimezone, tripRefMs)})
+            </span>
+          )}
+        </div>
+
+        <div className="text-xs text-slate-500 hidden md:block">
+          Drag center divider to resize · Shift/Cmd+Click blocks to build ordered map route
+        </div>
+      </div>
+
+      {/* Resizable Main Workspace */}
+      <main
+        ref={splitContainerRef}
+        className="flex-1 p-3 flex flex-col lg:flex-row items-stretch gap-3 lg:gap-0 min-h-0"
+      >
+        {/* LEFT PANE: Horizontally Scrollable Schedule Grid */}
+        <section
+          style={{ flex: `0 0 ${leftPct}%` }}
+          className="min-w-0 bg-white border border-slate-200 rounded-xl overflow-hidden shadow-xs flex flex-col max-h-[calc(100vh-140px)]"
+        >
+          <div className="px-3.5 py-2 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 bg-white">
+            <div className="min-w-0 flex items-center gap-2">
+              <h2 className="text-sm font-semibold text-slate-900 truncate">
+                {activeProject.name}
+              </h2>
+              <span className="text-[11px] px-2 py-0.5 rounded-full bg-slate-100 border border-slate-200 text-slate-600 shrink-0">
+                Home: {getTimezoneShortName(activeProject.homeTimezone)}
+              </span>
+            </div>
+            <div className="text-xs text-slate-500 shrink-0">
+              {blocks.length} blocks · {activeProject.dates.length} days
+            </div>
+          </div>
+
+          <ScheduleGrid
+            project={activeProject}
+            blocks={blocks}
+            hotels={hotels}
+            displayTimezone={session.displayTimezone}
+            hotelTzPolicy={session.hotelTzPolicy}
+            selectedNodes={session.selectedNodes}
+            editorTarget={editorTarget}
+            multiSelectMode={multiSelectMode}
+            onSelectBlock={handleSelectBlock}
+            onSelectHotel={handleSelectHotel}
+            onAddHotelClick={(slot: HotelSlot, localDate: string) =>
+              setEditorTarget({ type: 'new-hotel', slot, localDate })
+            }
+            onEmptySlotClick={(dateStr, hour) =>
+              setEditorTarget({
+                type: 'new-block',
+                kind: 'activity',
+                dateStr,
+                startMin: hour * 60,
+              })
+            }
+            onMoveBlock={handleMoveBlock}
+            onDeleteBlock={async (id) => {
+              await deleteBlockApi(id);
+              if (editorTarget?.type === 'block' && editorTarget.id === id) {
+                setEditorTarget(null);
+              }
+              showToast('Block deleted');
+            }}
+            onDeleteDate={handleDeleteDate}
+          />
+        </section>
+
+        {/* DRAGGABLE RESIZE HANDLE */}
+        <div
+          data-testid="split-resizer"
+          onMouseDown={(e) => {
+            e.preventDefault();
+            setIsDraggingSplit(true);
+          }}
+          title="Drag to resize Schedule and Map panes"
+          className={`resizer-handle hidden lg:flex ${isDraggingSplit ? 'dragging' : ''}`}
+        >
+          <div className="resizer-bar" />
+        </div>
+
+        {/* RIGHT PANE: Zoomable Leaflet Map + Unified Edit Interface */}
+        <aside
+          style={{ flex: `1 1 ${100 - leftPct}%` }}
+          className="min-w-[300px] space-y-3 overflow-y-auto max-h-[calc(100vh-140px)]"
+        >
+          <MapPanel
+            project={activeProject}
+            blocks={blocks}
+            hotels={hotels}
+            selectedNodes={session.selectedNodes}
+            travelMode={travelMode}
+            onChangeTravelMode={setTravelMode}
+            onUpdateSelectedNodes={(nextNodes) => updateSelectedNodes(nextNodes)}
+          />
+
+          <EditPanel
+            project={activeProject}
+            projectsCount={projects.length}
+            blocks={blocks}
+            hotels={hotels}
+            displayTimezone={session.displayTimezone}
+            selectedNodes={session.selectedNodes}
+            target={editorTarget}
+            onChangeTarget={setEditorTarget}
+            onCreateBlock={async (input) => {
+              const created = await createBlockApi(activeProject.id, input);
+              setEditorTarget({ type: 'block', id: created.id });
+              if (created.kind === 'activity') {
+                await updateSelectedNodes(
+                  [...session.selectedNodes, `blk:${created.id}`],
+                  created.id
+                );
+              } else {
+                await patchSessionState(sessionId, { activeBlockId: created.id });
+              }
+              showToast(created.kind === 'transition' ? 'Transition added' : 'Activity added');
+            }}
+            onUpdateBlock={async (blockId, patch) => {
+              await updateBlockApi(blockId, patch);
+              showToast('Saved changes');
+            }}
+            onDeleteBlock={async (blockId) => {
+              await deleteBlockApi(blockId);
+              setEditorTarget(null);
+              showToast('Block deleted');
+            }}
+            onSaveHotel={async (input, applyToAllDays) => {
+              if (applyToAllDays) {
+                for (const d of activeProject.dates) {
+                  await upsertHotelApi(activeProject.id, { ...input, localDate: d });
+                }
+                showToast(`Applied ${input.name} to all ${activeProject.dates.length} days`);
+              } else {
+                const saved = await upsertHotelApi(activeProject.id, input);
+                setEditorTarget({ type: 'hotel', id: saved.id });
+                showToast(`Saved ${input.slot} hotel: ${saved.name}`);
+              }
+            }}
+            onDeleteHotel={async (hotelId) => {
+              await deleteHotelApi(hotelId);
+              setEditorTarget(null);
+              showToast('Hotel removed');
+            }}
+            onUpdateProject={async (patch) => {
+              await updateProjectApi(activeProject.id, patch);
+              showToast('Project settings updated');
+            }}
+            onDeleteProject={async () => {
+              await deleteProjectApi(sessionId, activeProject.id);
+              setEditorTarget(null);
+              showToast('Project deleted');
+            }}
+            onToggleMapNode={(nodeKey) => toggleNodeInOrder(nodeKey, true)}
+          />
+        </aside>
+      </main>
+
+      {showMcpModal && (
+        <McpConnectModal
+          sessionId={sessionId}
+          onClose={() => setShowMcpModal(false)}
+          onSwitchSession={handleSwitchSession}
+        />
+      )}
+
+      {toast && (
+        <div className="fixed bottom-4 right-4 z-50 px-3.5 py-2 rounded-lg bg-slate-900 text-white text-xs font-medium shadow-lg">
+          {toast}
+        </div>
+      )}
+    </div>
+  );
+}
