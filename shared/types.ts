@@ -165,3 +165,30 @@ export interface ResolvedEndpoint {
   blockId?: string;
   hotelId?: string;
 }
+
+export interface MapDrawingStroke {
+  id: string;
+  color: string;
+  points: Array<[number, number]>; // [lat, lng] geo coordinates
+}
+
+export interface MapViewportBounds {
+  north: number;
+  south: number;
+  east: number;
+  west: number;
+}
+
+export interface MapSnapshotRecord {
+  sessionId: string;
+  projectId: string;
+  imageBase64: string;
+  mimeType: 'image/png';
+  width: number;
+  height: number;
+  zoom: number;
+  center: { lat: number; lng: number };
+  bounds: MapViewportBounds;
+  drawings: MapDrawingStroke[];
+  updatedAt: string;
+}

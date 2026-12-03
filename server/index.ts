@@ -19,6 +19,7 @@ import {
   getHotel,
   getProject,
   getProjectVersion,
+  getSessionMapSnapshot,
   getSnapshot,
   listProjectVersions,
   listProjects,
@@ -31,6 +32,7 @@ import {
   updateProject,
   updateSessionState,
   upsertDayHotel,
+  upsertSessionMapSnapshot,
 } from './db.js';
 import { broadcastSessionUpdate, getSseStats, registerSseClient } from './events.js';
 import { fetchOsrmMultiRoute, geocodeLocation } from './geo.js';
@@ -42,7 +44,7 @@ const ALLOWED_TRAVEL_MODES = new Set<TravelMode>(['transit', 'walking', 'driving
 const app = express();
 
 app.use(cors());
-app.use(express.json({ limit: '2mb' }));
+app.use(express.json({ limit: '5mb' }));
 
 function requireSessionId(req: express.Request, res: express.Response): string | null {
   const raw =
@@ -93,6 +95,41 @@ app.patch('/api/sessions/:sessionId/state', (req, res) => {
   } catch (err) {
     res.status(400).json({ error: (err as Error).message });
   }
+});
+
+// --- Session Map Viewport Snapshot & Freehand Drawings (for MCP collaboration) ---
+app.post('/api/sessions/:sessionId/map-snapshot', (req, res) => {
+  const sessionId = requireSessionId(req, res);
+  if (!sessionId) return;
+  try {
+    const saved = upsertSessionMapSnapshot(sessionId, req.body ?? {});
+    res.json({
+      ok: true,
+      sessionId: saved.sessionId,
+      projectId: saved.projectId,
+      width: saved.width,
+      height: saved.height,
+      zoom: saved.zoom,
+      drawingCount: saved.drawings.length,
+      updatedAt: saved.updatedAt,
+    });
+  } catch (err) {
+    res.status(400).json({ error: (err as Error).message });
+  }
+});
+
+app.get('/api/sessions/:sessionId/map-snapshot', (req, res) => {
+  const sessionId = requireSessionId(req, res);
+  if (!sessionId) return;
+  const snap = getSessionMapSnapshot(sessionId);
+  if (!snap) {
+    return res.json({ snapshot: null });
+  }
+  if (req.query.includeImage === '0') {
+    const { imageBase64: _omit, ...meta } = snap;
+    return res.json({ snapshot: meta });
+  }
+  res.json({ snapshot: snap });
 });
 
 // --- Projects (strictly session-scoped) ---

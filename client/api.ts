@@ -5,6 +5,9 @@ import type {
   DayHotel,
   HotelSlot,
   HotelTzPolicy,
+  MapDrawingStroke,
+  MapSnapshotRecord,
+  MapViewportBounds,
   Project,
   ProjectVersionDetail,
   ProjectVersionSummary,
@@ -114,6 +117,44 @@ export function fetchSnapshot(sessionId: string, preferredTz?: string): Promise<
     undefined,
     clean
   );
+}
+
+export type MapSnapshotMeta = Omit<MapSnapshotRecord, 'imageBase64'>;
+
+export function uploadMapSnapshotApi(
+  sessionId: string,
+  payload: {
+    projectId: string;
+    imageBase64: string;
+    width: number;
+    height: number;
+    zoom: number;
+    center: { lat: number; lng: number };
+    bounds: MapViewportBounds;
+    drawings: MapDrawingStroke[];
+  }
+): Promise<{ ok: boolean; updatedAt: string; drawingCount: number }> {
+  const clean = sanitizeClientSessionKey(sessionId);
+  return apiJson(
+    `/api/sessions/${encodeURIComponent(clean)}/map-snapshot`,
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    },
+    clean
+  );
+}
+
+export async function fetchMapSnapshotMetaApi(
+  sessionId: string
+): Promise<MapSnapshotMeta | null> {
+  const clean = sanitizeClientSessionKey(sessionId);
+  const res = await apiJson<{ snapshot: MapSnapshotMeta | null }>(
+    `/api/sessions/${encodeURIComponent(clean)}/map-snapshot?includeImage=0`,
+    undefined,
+    clean
+  );
+  return res.snapshot ?? null;
 }
 
 export function patchSessionState(
