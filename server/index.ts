@@ -154,7 +154,10 @@ app.post('/api/projects/:id/plan', (req, res) => {
     return res.status(404).json({ error: 'Project not found' });
   }
   try {
-    const result = replaceProjectPlan(req.params.id, req.body);
+    const result = replaceProjectPlan(req.params.id, {
+      ...req.body,
+      actor: 'user',
+    });
     broadcastSessionUpdate(existing.sessionId, 'ui:replace_plan');
     res.json(result);
   } catch (err) {
@@ -203,9 +206,14 @@ app.patch('/api/blocks/:id', (req, res) => {
       ...req.body,
       updatedBy: req.body?.updatedBy ?? 'user',
     });
+    const allowedBlockActions = new Set(['update_block', 'move_block']);
+    const action =
+      typeof req.body?.action === 'string' && allowedBlockActions.has(req.body.action)
+        ? req.body.action
+        : 'update_block';
     recordProjectVersion(proj.id, {
       actor: req.body?.updatedBy === 'agent' ? 'agent' : 'user',
-      action: req.body?.action || 'update_block',
+      action,
     });
     broadcastSessionUpdate(proj.sessionId, 'ui:update_block');
     res.json(updated);

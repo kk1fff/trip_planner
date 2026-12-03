@@ -90,6 +90,9 @@ export default function App() {
   const [loadingVersions, setLoadingVersions] = useState(false);
   const [previewVersion, setPreviewVersion] = useState<ProjectVersionDetail | null>(null);
   const [showPreviewDiff, setShowPreviewDiff] = useState(true);
+  const [historyRefreshTick, setHistoryRefreshTick] = useState(0);
+  const versionsReqIdRef = useRef(0);
+  const previewReqIdRef = useRef(0);
 
   const [leftPct, setLeftPct] = useState<number>(() => {
     try {
@@ -150,6 +153,9 @@ export default function App() {
         setSessionId(snap.session.sessionId);
       }
       setSnapshot(snap);
+      if (reason === 'ui:checkpoint') {
+        setHistoryRefreshTick((t) => t + 1);
+      }
       if (reason && reason.startsWith('mcp:')) {
         showToast(`MCP Agent updated workspace (${reason.slice(4)})`);
       }
@@ -180,6 +186,7 @@ export default function App() {
 
   const refreshVersions = useCallback(async () => {
     if (!activeProjectIdForHistory) return;
+    const reqId = ++versionsReqIdRef.current;
     setLoadingVersions(true);
     try {
       const list = await listVersionsApi(sessionId, activeProjectIdForHistory, {
@@ -192,31 +199,47 @@ export default function App() {
         checkpointsOnly: historyFilter === 'checkpoints',
         blockId: historyBlockFilter?.id,
       });
-      setVersions(list);
+      if (reqId === versionsReqIdRef.current) {
+        setVersions(list);
+      }
     } catch (err) {
-      showToast(`Failed to load history: ${(err as Error).message}`);
+      if (reqId === versionsReqIdRef.current) {
+        showToast(`Failed to load history: ${(err as Error).message}`);
+      }
     } finally {
-      setLoadingVersions(false);
+      if (reqId === versionsReqIdRef.current) {
+        setLoadingVersions(false);
+      }
     }
   }, [sessionId, activeProjectIdForHistory, historyFilter, historyBlockFilter, showToast]);
 
   useEffect(() => {
     if (!showHistory) return;
     void refreshVersions();
-  }, [showHistory, currentVersionNumForHistory, refreshVersions]);
+  }, [showHistory, currentVersionNumForHistory, historyRefreshTick, refreshVersions]);
 
-  // Clear preview if user switches active project or session
+  // Clear preview & invalidate in-flight history/preview requests if project or session changes
   useEffect(() => {
+    versionsReqIdRef.current += 1;
+    previewReqIdRef.current += 1;
     setPreviewVersion(null);
     setHistoryBlockFilter(null);
   }, [activeProjectIdForHistory, sessionId]);
 
+  const exitVersionPreview = useCallback(() => {
+    previewReqIdRef.current += 1;
+    setPreviewVersion(null);
+  }, []);
+
   const handleSelectVersionPreview = useCallback(
     (versionId: string) => {
       if (!activeProjectIdForHistory) return;
+      const reqId = ++previewReqIdRef.current;
       void runAction(async () => {
         const detail = await getVersionDetailApi(sessionId, activeProjectIdForHistory, versionId);
-        setPreviewVersion(detail);
+        if (reqId === previewReqIdRef.current) {
+          setPreviewVersion(detail);
+        }
       });
     },
     [sessionId, activeProjectIdForHistory, runAction]
@@ -579,15 +602,17 @@ export default function App() {
         <div className="flex flex-wrap items-center gap-1.5">
           <button
             type="button"
-            onClick={() =>
+            disabled={Boolean(previewVersion)}
+            onClick={() => {
+              setShowHistory(false);
               setEditorTarget({
                 type: 'new-block',
                 kind: 'activity',
                 dateStr: activeProject.dates[0] ?? '2026-05-14',
                 startMin: 540,
-              })
-            }
-            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-blue-600 text-white hover:bg-blue-700 cursor-pointer"
+              });
+            }}
+            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-blue-600 text-white hover:bg-blue-700 disabled:opacity-40 cursor-pointer"
           >
             <Plus className="w-3.5 h-3.5" />
             Activity Block
@@ -595,15 +620,17 @@ export default function App() {
 
           <button
             type="button"
-            onClick={() =>
+            disabled={Boolean(previewVersion)}
+            onClick={() => {
+              setShowHistory(false);
               setEditorTarget({
                 type: 'new-block',
                 kind: 'transition',
                 dateStr: activeProject.dates[0] ?? '2026-05-14',
                 startMin: 660,
-              })
-            }
-            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-indigo-50 text-indigo-700 border border-dashed border-indigo-400 hover:bg-indigo-100 cursor-pointer"
+              });
+            }}
+            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-indigo-50 text-indigo-700 border border-dashed border-indigo-400 hover:bg-indigo-100 disabled:opacity-40 cursor-pointer"
           >
             <Route className="w-3.5 h-3.5" />
             Transition Block
@@ -611,8 +638,9 @@ export default function App() {
 
           <button
             type="button"
+            disabled={Boolean(previewVersion)}
             onClick={handleAddDay}
-            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-white text-slate-700 border border-slate-300 hover:border-blue-500 cursor-pointer"
+            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-white text-slate-700 border border-slate-300 hover:border-blue-500 disabled:opacity-40 cursor-pointer"
           >
             <CalendarPlus className="w-3.5 h-3.5" />
             Add Day
@@ -734,7 +762,8 @@ export default function App() {
                           activeProject.id,
                           previewVersion.id
                         );
-                        setPreviewVersion(null);
+                        exitVersionPreview();
+                        setEditorTarget(null);
                         showToast(
                           `Restored v${previewVersion.versionNum} as new v${res.newVersion.versionNum}`
                         );
@@ -755,7 +784,8 @@ export default function App() {
                         activeProject.id,
                         previewVersion.id
                       );
-                      setPreviewVersion(null);
+                      exitVersionPreview();
+                      setEditorTarget(null);
                       setShowHistory(false);
                       showToast(`Branched into "${branched.name}"`);
                     });
@@ -767,7 +797,7 @@ export default function App() {
                 </button>
                 <button
                   type="button"
-                  onClick={() => setPreviewVersion(null)}
+                  onClick={exitVersionPreview}
                   className="px-2 py-1 rounded-md bg-white border border-slate-300 text-slate-700 font-medium hover:bg-slate-100 cursor-pointer"
                 >
                   Exit Preview
@@ -885,12 +915,12 @@ export default function App() {
             }
             blocks={previewVersion ? previewVersion.snapshot.blocks : blocks}
             hotels={previewVersion ? previewVersion.snapshot.hotels : hotels}
-            selectedNodes={session.selectedNodes}
+            selectedNodes={previewVersion ? [] : session.selectedNodes}
             travelMode={travelMode}
             mapWidthPct={Math.round(100 - leftPct)}
             onResizeMapWidthPct={(mapPct) => setAndPersistLeftPct(100 - mapPct)}
             onChangeTravelMode={setTravelMode}
-            onUpdateSelectedNodes={updateSelectedNodes}
+            onUpdateSelectedNodes={previewVersion ? () => {} : updateSelectedNodes}
           />
 
           {showHistory ? (
@@ -904,7 +934,7 @@ export default function App() {
               onChangeFilter={setHistoryFilter}
               onClearBlockFilter={() => setHistoryBlockFilter(null)}
               onSelectVersion={handleSelectVersionPreview}
-              onExitPreview={() => setPreviewVersion(null)}
+              onExitPreview={exitVersionPreview}
               onSaveCheckpoint={async (checkpointName, versionId) => {
                 await runAction(async () => {
                   const saved = await saveCheckpointApi(sessionId, activeProject.id, {
@@ -925,7 +955,8 @@ export default function App() {
               onRestoreVersion={async (versionId) => {
                 await runAction(async () => {
                   const res = await restoreVersionApi(sessionId, activeProject.id, versionId);
-                  setPreviewVersion(null);
+                  exitVersionPreview();
+                  setEditorTarget(null);
                   await refreshVersions();
                   showToast(
                     `Restored v${res.restoredVersion.versionNum} as new v${res.newVersion.versionNum}`
@@ -935,14 +966,15 @@ export default function App() {
               onBranchVersion={async (versionId) => {
                 await runAction(async () => {
                   const branched = await branchVersionApi(sessionId, activeProject.id, versionId);
-                  setPreviewVersion(null);
+                  exitVersionPreview();
+                  setEditorTarget(null);
                   setShowHistory(false);
                   showToast(`Branched into "${branched.name}"`);
                 });
               }}
               onClose={() => {
                 setShowHistory(false);
-                setPreviewVersion(null);
+                exitVersionPreview();
                 setHistoryBlockFilter(null);
               }}
             />

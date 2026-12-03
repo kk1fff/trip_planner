@@ -307,4 +307,34 @@ test('Version diff engine tracks added, modified, and removed blocks/hotels accu
   assert.equal(mod?.status, 'modified');
   assert.equal(mod?.changes?.[0].field, 'notes');
   assert.match(summarizeVersionDiff('mcp:augment_block', diff), /\+1 blocks/);
+
+  // Coordinate-only update on a block and address/coordinate update on a hotel must be detected
+  const hotelBefore: DayHotel = {
+    id: 'htl_1',
+    projectId: 'proj_1',
+    slot: 'start',
+    localDate: '2026-05-14',
+    localTimezone: 'Asia/Tokyo',
+    localTime: '08:30',
+    instantUtc: null,
+    name: 'Conrad Tokyo',
+    location: 'Shiodome',
+    address: '',
+    lat: null,
+    lng: null,
+    notes: '',
+    updatedAt: '',
+  };
+  const coordDiff = computeVersionDiff(
+    { ...prevSnap, blocks: [b1], hotels: [hotelBefore] },
+    {
+      ...prevSnap,
+      blocks: [{ ...b1, lat: 35.715, lng: 139.797 }],
+      hotels: [{ ...hotelBefore, address: '1-9-1 Higashi-Shinbashi', lat: 35.6628, lng: 139.7611 }],
+    }
+  );
+  assert.equal(coordDiff.modifiedCount, 2);
+  assert.equal(coordDiff.blocks[0].changes?.[0].field, 'coordinates');
+  assert.equal(coordDiff.hotels[0].changes?.some((c) => c.field === 'address'), true);
+  assert.equal(coordDiff.hotels[0].changes?.some((c) => c.field === 'coordinates'), true);
 });

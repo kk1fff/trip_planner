@@ -18,11 +18,22 @@ function truncate(val: string, max = 90): string {
 function fmtBlockRange(block: TripBlock, tz: string): string {
   const s = utcMsToZonedParts(block.startUtc, tz);
   const e = utcMsToZonedParts(block.endUtc, tz);
+  if (s.dateStr !== e.dateStr) {
+    return `${s.dateStr} ${formatMinutes(s.minutes)}–${e.dateStr} ${formatMinutes(e.minutes)}`;
+  }
   return `${s.dateStr} ${formatMinutes(s.minutes)}–${formatMinutes(e.minutes)}`;
+}
+
+function fmtCoords(lat: number | null, lng: number | null): string {
+  if (lat === null || lng === null) return '(none)';
+  return `${lat.toFixed(4)}, ${lng.toFixed(4)}`;
 }
 
 function diffBlockFields(prev: TripBlock, next: TripBlock, tz: string): FieldChange[] {
   const changes: FieldChange[] = [];
+  if (prev.kind !== next.kind) {
+    changes.push({ field: 'kind', before: prev.kind, after: next.kind });
+  }
   if (prev.topic !== next.topic) {
     changes.push({ field: 'topic', before: prev.topic, after: next.topic });
   }
@@ -45,6 +56,13 @@ function diffBlockFields(prev: TripBlock, next: TripBlock, tz: string): FieldCha
       field: 'address',
       before: truncate(prev.address || '(none)', 60),
       after: truncate(next.address || '(none)', 60),
+    });
+  }
+  if (prev.lat !== next.lat || prev.lng !== next.lng) {
+    changes.push({
+      field: 'coordinates',
+      before: fmtCoords(prev.lat, prev.lng),
+      after: fmtCoords(next.lat, next.lng),
     });
   }
   if (prev.category !== next.category && next.kind === 'activity') {
@@ -87,6 +105,20 @@ function diffHotelFields(prev: DayHotel, next: DayHotel): FieldChange[] {
       field: 'location',
       before: prev.location || '(none)',
       after: next.location || '(none)',
+    });
+  }
+  if (prev.address !== next.address) {
+    changes.push({
+      field: 'address',
+      before: truncate(prev.address || '(none)', 60),
+      after: truncate(next.address || '(none)', 60),
+    });
+  }
+  if (prev.lat !== next.lat || prev.lng !== next.lng) {
+    changes.push({
+      field: 'coordinates',
+      before: fmtCoords(prev.lat, prev.lng),
+      after: fmtCoords(next.lat, next.lng),
     });
   }
   if (prev.localTime !== next.localTime || prev.localTimezone !== next.localTimezone) {
@@ -138,10 +170,16 @@ export function computeVersionDiff(
       });
     }
     if (prev.project.dates.join(',') !== next.project.dates.join(',')) {
+      const fmtDates = (ds: string[]) =>
+        ds.length === 0
+          ? '0 days'
+          : ds.length === 1
+            ? `1 day (${ds[0]})`
+            : `${ds.length} days (${ds[0]}..${ds[ds.length - 1]})`;
       projectChanges.push({
         field: 'dates',
-        before: `${prev.project.dates.length} days`,
-        after: `${next.project.dates.length} days`,
+        before: fmtDates(prev.project.dates),
+        after: fmtDates(next.project.dates),
       });
     }
   }

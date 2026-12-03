@@ -298,7 +298,11 @@ export const EditPanel: React.FC<EditPanelProps> = ({
     return { startUtc, endUtc };
   };
 
-  if (!target) {
+  if (
+    !target ||
+    (target.type === 'block' && !activeBlock) ||
+    (target.type === 'hotel' && !activeHotel)
+  ) {
     return (
       <div className="bg-white border border-slate-200 rounded-xl p-4 shadow-xs text-xs text-slate-500">
         <div className="font-semibold text-sm text-slate-900 mb-1">Edit Interface</div>

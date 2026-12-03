@@ -821,6 +821,7 @@ export function replaceProjectPlan(
     homeTimezone?: string;
     dates?: string[];
     clearExisting?: boolean;
+    actor?: VersionActor;
     hotels?: Array<{
       slot: HotelSlot;
       localDate: string;
@@ -856,6 +857,7 @@ export function replaceProjectPlan(
     throw new Error('plan.blocks must be an array.');
   }
 
+  const actor: VersionActor = plan.actor ?? 'agent';
   // Capture baseline before bulk plan replacement if project has no versions yet
   ensureBaselineVersion(projectId);
 
@@ -882,8 +884,15 @@ export function replaceProjectPlan(
     }
 
     for (const b of plan.blocks) {
-      createBlock({ projectId, ...b, updatedBy: 'agent' });
+      createBlock({ projectId, ...b, updatedBy: actor });
     }
+
+    const updatedProj = getProject(projectId)!;
+    recordProjectVersion(projectId, {
+      actor,
+      action: actor === 'agent' ? 'mcp:build_full_plan' : 'replace_plan',
+      summary: `Built full plan "${updatedProj.name}" (${listBlocks(projectId).length} blocks, ${listHotels(projectId).length} hotels)`,
+    });
 
     db.exec('COMMIT');
   } catch (err) {
@@ -908,12 +917,6 @@ export function replaceProjectPlan(
       });
     }
   }
-
-  recordProjectVersion(projectId, {
-    actor: 'agent',
-    action: 'mcp:build_full_plan',
-    summary: `Built full plan "${updatedProj.name}" (${listBlocks(projectId).length} blocks, ${listHotels(projectId).length} hotels)`,
-  });
 
   return {
     project: updatedProj,
@@ -1165,6 +1168,7 @@ export function restoreProjectVersion(
 
   const snap = target.snapshot;
   const now = nowIso();
+  let newVersion: ProjectVersionSummary;
 
   db.exec('BEGIN');
   try {
@@ -1240,6 +1244,13 @@ export function restoreProjectVersion(
       );
     }
 
+    // Non-destructive restore: appends a brand-new version atomically inside the same transaction
+    newVersion = recordProjectVersion(projectId, {
+      actor,
+      action: actor === 'agent' ? 'mcp:restore_version' : 'restore_version',
+      summary: `Restored from v${target.versionNum}${target.checkpointName ? ` (${target.checkpointName})` : ''}`,
+    });
+
     db.exec('COMMIT');
   } catch (err) {
     db.exec('ROLLBACK');
@@ -1254,13 +1265,6 @@ export function restoreProjectVersion(
       activeBlockId: null,
     });
   }
-
-  // Non-destructive restore: appends a brand-new version so full history is preserved!
-  const newVersion = recordProjectVersion(projectId, {
-    actor,
-    action: actor === 'agent' ? 'mcp:restore_version' : 'restore_version',
-    summary: `Restored from v${target.versionNum}${target.checkpointName ? ` (${target.checkpointName})` : ''}`,
-  });
 
   return { restoredVersion: target, newVersion };
 }
@@ -1285,18 +1289,21 @@ export function branchProjectFromVersion(
   const branchName =
     newName?.trim() || `${snap.project.name} (from v${target.versionNum})`;
 
-  const branched = createProject(sessionId, {
-    name: branchName,
-    description: snap.project.description,
-    homeTimezone: snap.project.homeTimezone,
-    dates: snap.project.dates,
-    switchTo: true,
-    skipInitialVersion: true,
-  });
-
   const now = nowIso();
+  let branchedId: string;
+
   db.exec('BEGIN');
   try {
+    const branched = createProject(sessionId, {
+      name: branchName,
+      description: snap.project.description,
+      homeTimezone: snap.project.homeTimezone,
+      dates: snap.project.dates,
+      switchTo: true,
+      skipInitialVersion: true,
+    });
+    branchedId = branched.id;
+
     for (const b of snap.blocks) {
       createBlock({
         projectId: branched.id,
@@ -1332,20 +1339,21 @@ export function branchProjectFromVersion(
       });
     }
     db.prepare('UPDATE projects SET updated_at = ? WHERE id = ?').run(now, branched.id);
+
+    recordProjectVersion(branched.id, {
+      actor: 'user',
+      action: 'branch_version',
+      summary: `Branched from "${srcProj.name}" v${target.versionNum}`,
+      checkpointName: `Branched from v${target.versionNum}`,
+    });
+
     db.exec('COMMIT');
   } catch (err) {
     db.exec('ROLLBACK');
     throw err;
   }
 
-  recordProjectVersion(branched.id, {
-    actor: 'user',
-    action: 'branch_version',
-    summary: `Branched from "${srcProj.name}" v${target.versionNum}`,
-    checkpointName: `Branched from v${target.versionNum}`,
-  });
-
-  return getProject(branched.id)!;
+  return getProject(branchedId)!;
 }
 
 export function getSnapshot(rawSessionId: string, preferredTz?: string): AppSnapshot {
