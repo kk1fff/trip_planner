@@ -28,9 +28,43 @@ export const COMMON_TIMEZONES: TimezoneOption[] = [
   { id: 'UTC', label: 'UTC' },
 ];
 
+export const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+const dtfPartsCache = new Map<string, Intl.DateTimeFormat>();
+const dtfShortCache = new Map<string, Intl.DateTimeFormat>();
+
+function getPartsFormatter(tz: string): Intl.DateTimeFormat {
+  let fmt = dtfPartsCache.get(tz);
+  if (!fmt) {
+    fmt = new Intl.DateTimeFormat('en-CA', {
+      timeZone: tz,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      hourCycle: 'h23',
+    });
+    dtfPartsCache.set(tz, fmt);
+  }
+  return fmt;
+}
+
+function getShortNameFormatter(tz: string): Intl.DateTimeFormat {
+  let fmt = dtfShortCache.get(tz);
+  if (!fmt) {
+    fmt = new Intl.DateTimeFormat('en-US', {
+      timeZone: tz,
+      timeZoneName: 'short',
+    });
+    dtfShortCache.set(tz, fmt);
+  }
+  return fmt;
+}
+
 export function isValidTimezone(tz: string): boolean {
   try {
-    new Intl.DateTimeFormat('en-US', { timeZone: tz });
+    getPartsFormatter(tz);
     return true;
   } catch {
     return false;
@@ -42,18 +76,34 @@ export function normalizeTimezone(tz: string | undefined | null, fallback = 'Asi
   return isValidTimezone(fallback) ? fallback : 'UTC';
 }
 
+export function assertIsoDate(dateStr: string): void {
+  if (!ISO_DATE_RE.test(dateStr)) {
+    throw new Error(`Invalid date "${dateStr}". Expected YYYY-MM-DD.`);
+  }
+  const [y, m, d] = dateStr.split('-').map(Number);
+  const check = new Date(Date.UTC(y, m - 1, d));
+  if (
+    check.getUTCFullYear() !== y ||
+    check.getUTCMonth() + 1 !== m ||
+    check.getUTCDate() !== d
+  ) {
+    throw new Error(`Calendar date out of range: "${dateStr}".`);
+  }
+}
+
 export function getTodayDateStr(timeZone = 'UTC'): string {
   return utcMsToZonedParts(Date.now(), normalizeTimezone(timeZone, 'UTC')).dateStr;
 }
 
 export function addDaysIso(dateStr: string, delta: number): string {
+  assertIsoDate(dateStr);
   const [y, m, d] = dateStr.split('-').map(Number);
   const dt = new Date(Date.UTC(y, m - 1, d + delta));
   return dt.toISOString().slice(0, 10);
 }
 
 export function formatNiceDate(isoDate: string): string {
-  if (!isoDate || !/^\d{4}-\d{2}-\d{2}$/.test(isoDate)) return isoDate || 'No date';
+  if (!isoDate || !ISO_DATE_RE.test(isoDate)) return isoDate || 'No date';
   const [y, m, d] = isoDate.split('-').map(Number);
   const dt = new Date(Date.UTC(y, m - 1, d));
   return dt.toLocaleDateString('en-US', {
@@ -65,7 +115,9 @@ export function formatNiceDate(isoDate: string): string {
 }
 
 export function formatMinutes(minutes: number): string {
-  const clamped = ((Math.round(minutes) % 1440) + 1440) % 1440;
+  const rounded = Math.round(minutes);
+  if (rounded === 1440) return '24:00';
+  const clamped = ((rounded % 1440) + 1440) % 1440;
   const h = Math.floor(clamped / 60);
   const m = clamped % 60;
   return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`;
@@ -100,15 +152,7 @@ export interface ZonedParts {
 
 export function utcMsToZonedParts(utcMs: number, timeZone: string): ZonedParts {
   const tz = normalizeTimezone(timeZone, 'UTC');
-  const fmt = new Intl.DateTimeFormat('en-CA', {
-    timeZone: tz,
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-    hourCycle: 'h23',
-  });
+  const fmt = getPartsFormatter(tz);
   const parts = fmt.formatToParts(new Date(utcMs));
   const getNum = (type: string) => Number(parts.find((p) => p.type === type)?.value ?? '0');
   const year = getNum('year');
@@ -129,10 +173,6 @@ export function utcMsToZonedParts(utcMs: number, timeZone: string): ZonedParts {
   };
 }
 
-/**
- * Compute offset in minutes such that: localWallTimeAsUtcMs - offsetMinutes*60000 = actualUtcMs
- * e.g., Asia/Tokyo (UTC+9) -> +540, America/Los_Angeles (PDT, UTC-7) -> -420
- */
 export function getTimezoneOffsetMinutes(timeZone: string, referenceUtcMs: number): number {
   const p = utcMsToZonedParts(referenceUtcMs, timeZone);
   const asUtc = Date.UTC(p.year, p.month - 1, p.day, p.hour, p.minute, 0, 0);
@@ -142,14 +182,12 @@ export function getTimezoneOffsetMinutes(timeZone: string, referenceUtcMs: numbe
 
 /**
  * Convert local wall date ('YYYY-MM-DD') + minutes from midnight in an IANA timezone -> UTC epoch ms.
- * Two-pass adjustment ensures DST transitions resolve cleanly.
  */
 export function zonedLocalToUtcMs(dateStr: string, minutes: number, timeZone: string): number {
+  assertIsoDate(dateStr);
   const tz = normalizeTimezone(timeZone, 'UTC');
   const [y, m, d] = dateStr.split('-').map(Number);
-  const h = Math.floor(minutes / 60);
-  const min = minutes % 60;
-  const guessUtc = Date.UTC(y, m - 1, d, h, min, 0, 0);
+  const guessUtc = Date.UTC(y, m - 1, d, 0, 0, 0, 0) + Math.round(minutes) * 60000;
   const off1 = getTimezoneOffsetMinutes(tz, guessUtc);
   const cand1 = guessUtc - off1 * 60000;
   const off2 = getTimezoneOffsetMinutes(tz, cand1);
@@ -159,10 +197,7 @@ export function zonedLocalToUtcMs(dateStr: string, minutes: number, timeZone: st
 export function getTimezoneShortName(timeZone: string, referenceUtcMs = Date.now()): string {
   const tz = normalizeTimezone(timeZone, 'UTC');
   try {
-    const parts = new Intl.DateTimeFormat('en-US', {
-      timeZone: tz,
-      timeZoneName: 'short',
-    }).formatToParts(new Date(referenceUtcMs));
+    const parts = getShortNameFormatter(tz).formatToParts(new Date(referenceUtcMs));
     return parts.find((p) => p.type === 'timeZoneName')?.value ?? tz;
   } catch {
     return tz;
@@ -183,13 +218,13 @@ export function projectBlockSegments(block: TripBlock, displayTz: string): Proje
   const endExact = utcMsToZonedParts(block.endUtc, displayTz);
 
   if (startL.dateStr === endMinusOne.dateStr) {
-    const endMin = endExact.dateStr !== startL.dateStr ? 1440 : endExact.minutes;
+    const rawEndMin = endExact.dateStr !== startL.dateStr ? 1440 : endExact.minutes;
     return [
       {
         block,
         dateStr: startL.dateStr,
         startMin: startL.minutes,
-        endMin: Math.max(startL.minutes + 15, endMin),
+        endMin: Math.min(1440, Math.max(startL.minutes + 15, rawEndMin)),
         part: 'single',
       },
     ];
@@ -205,7 +240,6 @@ export function projectBlockSegments(block: TripBlock, displayTz: string): Proje
       part: 'start',
     },
   ];
-  // Intermediate full days if multi-day span
   let curDate = addDaysIso(startL.dateStr, 1);
   while (curDate < endMinusOne.dateStr) {
     segments.push({
@@ -217,7 +251,8 @@ export function projectBlockSegments(block: TripBlock, displayTz: string): Proje
     });
     curDate = addDaysIso(curDate, 1);
   }
-  const tailEnd = endExact.dateStr !== endMinusOne.dateStr ? 1440 : Math.max(15, endExact.minutes);
+  const tailEnd =
+    endExact.dateStr !== endMinusOne.dateStr ? 1440 : Math.min(1440, Math.max(15, endExact.minutes));
   segments.push({
     block,
     dateStr: endMinusOne.dateStr,
@@ -270,31 +305,40 @@ export function projectHotel(
   };
 }
 
+/**
+ * Resolve From and To endpoints for a transition block scoped to its home-timezone day
+ * so multi-day trips accurately resolve first/last transitions to that day's Start/End hotels.
+ */
 export function resolveTransitionEndpoints(
   project: Project,
   blocks: TripBlock[],
   hotels: DayHotel[],
   trBlock: TripBlock
 ): { from: ResolvedEndpoint; to: ResolvedEndpoint } {
-  const activities = blocks
-    .filter((b) => b.kind === 'activity')
+  const trHomeDate = utcMsToZonedParts(trBlock.startUtc, project.homeTimezone).dateStr;
+
+  const sameDayActivities = blocks
+    .filter(
+      (b) =>
+        b.kind === 'activity' &&
+        utcMsToZonedParts(b.startUtc, project.homeTimezone).dateStr === trHomeDate
+    )
     .sort((a, b) => a.startUtc - b.startUtc);
 
   let prevAct: TripBlock | null = null;
-  for (const act of activities) {
+  for (const act of sameDayActivities) {
     if (act.endUtc <= trBlock.startUtc || act.startUtc < trBlock.startUtc) {
       prevAct = act;
     }
   }
   let nextAct: TripBlock | null = null;
-  for (const act of activities) {
+  for (const act of sameDayActivities) {
     if (act.startUtc >= trBlock.endUtc || (act.startUtc > trBlock.startUtc && act !== prevAct)) {
       nextAct = act;
       break;
     }
   }
 
-  const trHomeDate = utcMsToZonedParts(trBlock.startUtc, project.homeTimezone).dateStr;
   const startHotel = hotels.find((h) => h.slot === 'start' && h.localDate === trHomeDate);
   const endHotel = hotels.find((h) => h.slot === 'end' && h.localDate === trHomeDate);
 

@@ -8,12 +8,10 @@ import {
   ensureSession,
   getBlock,
   getHotel,
-  getMostRecentSessionId,
   getProject,
   listBlocks,
   listHotels,
   listProjects,
-  listSessionIds,
   replaceProjectPlan,
   sanitizeSessionId,
   updateBlock,
@@ -22,6 +20,7 @@ import {
 } from './db.js';
 import { broadcastSessionUpdate } from './events.js';
 import {
+  ISO_DATE_RE,
   addDaysIso,
   buildGoogleMapsDirectionsUrl,
   buildGoogleMapsPlaceUrl,
@@ -46,6 +45,7 @@ const CATEGORY_ENUM = z.enum(['sightseeing', 'food', 'activity', 'hotel', 'other
 const TRAVEL_MODE_ENUM = z.enum(['transit', 'walking', 'driving', 'bicycling']);
 const BLOCK_KIND_ENUM = z.enum(['activity', 'transition']);
 const HOTEL_SLOT_ENUM = z.enum(['start', 'end']);
+const ISO_DATE_SCHEMA = z.string().regex(ISO_DATE_RE, 'Expected date in YYYY-MM-DD format');
 
 function jsonText(data: unknown): { content: Array<{ type: 'text'; text: string }> } {
   return {
@@ -53,14 +53,36 @@ function jsonText(data: unknown): { content: Array<{ type: 'text'; text: string 
   };
 }
 
-function resolveTargetSessionId(explicitSessionId?: string, defaultSessionId?: string): string {
-  if (explicitSessionId && explicitSessionId.trim()) {
-    return sanitizeSessionId(explicitSessionId);
+/**
+ * Enforces strict multi-user session isolation:
+ * - If the MCP connection is pinned to a scoped `defaultSessionId` (via `/mcp?session=<key>` or `X-Session-Id`),
+ *   reject any attempt to target a different session.
+ * - If unscoped, require an explicit `sessionId` parameter (never silently fall back to another user's session).
+ */
+function resolveTargetSessionId(
+  explicitSessionId?: string,
+  defaultSessionId?: string
+): { sessionId: string } | { error: string } {
+  const scoped = defaultSessionId?.trim() ? sanitizeSessionId(defaultSessionId) : null;
+  const explicit = explicitSessionId?.trim() ? sanitizeSessionId(explicitSessionId) : null;
+
+  if (scoped) {
+    if (explicit && explicit !== scoped) {
+      return {
+        error: `This MCP connection is scoped to session "${scoped}" and cannot access session "${explicit}".`,
+      };
+    }
+    return { sessionId: scoped };
   }
-  if (defaultSessionId && defaultSessionId.trim()) {
-    return sanitizeSessionId(defaultSessionId);
+
+  if (explicit) {
+    return { sessionId: explicit };
   }
-  return getMostRecentSessionId() ?? 'sess_default';
+
+  return {
+    error:
+      'Missing sessionId. Ask the user to copy their Session Key from the TripCanvas header and pass it as `sessionId` (or connect using `/mcp?session=<key>`).',
+  };
 }
 
 function formatBlockForAgent(
@@ -153,6 +175,10 @@ function parseBlockTimingToUtc(args: {
 }
 
 export function createTripPlannerMcpServer(defaultSessionId?: string): McpServer {
+  const scopedSessionId = defaultSessionId?.trim()
+    ? sanitizeSessionId(defaultSessionId)
+    : undefined;
+
   const server = new McpServer(
     {
       name: 'trip-planner-mcp',
@@ -162,7 +188,7 @@ export function createTripPlannerMcpServer(defaultSessionId?: string): McpServer
       instructions: [
         'You are connected to TripCanvas, a multi-user web-based Trip Planner.',
         'Workflow guidelines:',
-        '1. Multi-user sessions: Each browser user has a unique Session Key (e.g., "sess_7f9a2c"). Pass that `sessionId` to tools whenever the user gives it to you (or connect via `/mcp?session=<key>`).',
+        '1. Multi-user sessions: Each browser user has a unique Session Key (e.g., "sess_..."). Pass that `sessionId` to tools whenever the user gives it to you (or connect via `/mcp?session=<key>`).',
         '2. Always call `get_active_context` first when the user refers to "my selected block", "these selected places", "this transition", or "my current trip".',
         '3. YOU (the AI agent) are responsible for searching the web to research real places, exact addresses, accurate lat/lng coordinates, opening hours, and detailed transit/driving/walking transition instructions.',
         '4. Ordered multi-node selection: `orderedSelectedNodes` reflects the exact order in which the user clicked blocks/hotels on the UI & map (1 -> 2 -> 3). Use that order when evaluating routes or optimizing a sequence.',
@@ -173,16 +199,16 @@ export function createTripPlannerMcpServer(defaultSessionId?: string): McpServer
     }
   );
 
-  // --- Session & Context Tools ---
+  // --- Session Info & Active Context ---
 
   server.tool(
-    'list_sessions',
-    'List known active session keys in TripCanvas.',
+    'get_session_info',
+    'Inspect whether this MCP connection is pinned to a specific Session Key.',
     {},
     async () => {
       return jsonText({
-        defaultSessionId: defaultSessionId ?? null,
-        sessions: listSessionIds(),
+        scopedSessionId: scopedSessionId ?? null,
+        requiresSessionIdParam: !scopedSessionId,
       });
     }
   );
@@ -194,10 +220,13 @@ export function createTripPlannerMcpServer(defaultSessionId?: string): McpServer
       sessionId: z
         .string()
         .optional()
-        .describe('User Session Key copied from the TripCanvas UI (e.g. "sess_7f9a2c")'),
+        .describe('User Session Key copied from the TripCanvas UI'),
     },
     async ({ sessionId }) => {
-      const sid = resolveTargetSessionId(sessionId, defaultSessionId);
+      const resolved = resolveTargetSessionId(sessionId, scopedSessionId);
+      if ('error' in resolved) return jsonText({ error: resolved.error });
+      const sid = resolved.sessionId;
+
       const sess = ensureSession(sid);
       const project = getProject(sess.activeProjectId);
       if (!project) {
@@ -205,7 +234,10 @@ export function createTripPlannerMcpServer(defaultSessionId?: string): McpServer
       }
       const blocks = listBlocks(project.id);
       const hotels = listHotels(project.id);
-      const activeBlock = sess.activeBlockId ? getBlock(sess.activeBlockId) : null;
+      // Strictly resolve activeBlock within the session's active project
+      const activeBlock = sess.activeBlockId
+        ? blocks.find((b) => b.id === sess.activeBlockId) ?? null
+        : null;
 
       const orderedSelectedNodes = sess.selectedNodes
         .map((key, idx) => {
@@ -237,7 +269,11 @@ export function createTripPlannerMcpServer(defaultSessionId?: string): McpServer
         .map((n) => {
           if (!n) return '';
           if (n.type === 'block' && 'block' in n && n.block) {
-            return ('address' in n.block && n.block.address) || ('location' in n.block && n.block.location) || n.block.topic;
+            return (
+              ('address' in n.block && n.block.address) ||
+              ('location' in n.block && n.block.location) ||
+              n.block.topic
+            );
           }
           if ('hotel' in n && n.hotel) {
             return n.hotel.address || n.hotel.location || n.hotel.name;
@@ -284,7 +320,10 @@ export function createTripPlannerMcpServer(defaultSessionId?: string): McpServer
       sessionId: z.string().optional().describe('User Session Key'),
     },
     async ({ sessionId }) => {
-      const sid = resolveTargetSessionId(sessionId, defaultSessionId);
+      const resolved = resolveTargetSessionId(sessionId, scopedSessionId);
+      if ('error' in resolved) return jsonText({ error: resolved.error });
+      const sid = resolved.sessionId;
+
       const sess = ensureSession(sid);
       const projects = listProjects(sid).map((p) => ({
         ...p,
@@ -302,13 +341,19 @@ export function createTripPlannerMcpServer(defaultSessionId?: string): McpServer
       sessionId: z.string().optional().describe('User Session Key'),
       name: z.string().min(1).describe('Trip title'),
       description: z.string().optional().describe('Short trip summary'),
-      homeTimezone: z.string().optional().describe('IANA timezone for trip destination, e.g. "Asia/Tokyo"'),
-      startDate: z.string().optional().describe('Start date YYYY-MM-DD'),
+      homeTimezone: z
+        .string()
+        .optional()
+        .describe('IANA timezone for trip destination, e.g. "Asia/Tokyo"'),
+      startDate: ISO_DATE_SCHEMA.optional().describe('Start date YYYY-MM-DD'),
       numDays: z.number().int().min(1).max(30).optional().describe('Number of days (default 3)'),
       switchTo: z.boolean().optional().describe('Switch UI to this project (default true)'),
     },
     async (args) => {
-      const sid = resolveTargetSessionId(args.sessionId, defaultSessionId);
+      const resolved = resolveTargetSessionId(args.sessionId, scopedSessionId);
+      if ('error' in resolved) return jsonText({ error: resolved.error });
+      const sid = resolved.sessionId;
+
       ensureSession(sid);
       const project = createProject(sid, {
         name: args.name,
@@ -331,10 +376,17 @@ export function createTripPlannerMcpServer(defaultSessionId?: string): McpServer
       projectId: z.string().describe('Project ID to activate'),
     },
     async ({ sessionId, projectId }) => {
-      const sid = resolveTargetSessionId(sessionId, defaultSessionId);
-      const sess = updateSessionState(sid, { activeProjectId: projectId });
-      broadcastSessionUpdate(sid, 'mcp:switch_project');
-      return jsonText({ session: sess, project: getProject(projectId) });
+      const resolved = resolveTargetSessionId(sessionId, scopedSessionId);
+      if ('error' in resolved) return jsonText({ error: resolved.error });
+      const sid = resolved.sessionId;
+
+      try {
+        const sess = updateSessionState(sid, { activeProjectId: projectId });
+        broadcastSessionUpdate(sid, 'mcp:switch_project');
+        return jsonText({ session: sess, project: getProject(projectId) });
+      } catch (err) {
+        return jsonText({ error: (err as Error).message });
+      }
     }
   );
 
@@ -346,7 +398,10 @@ export function createTripPlannerMcpServer(defaultSessionId?: string): McpServer
       projectId: z.string().optional().describe('Optional project ID; defaults to active project'),
     },
     async ({ sessionId, projectId }) => {
-      const sid = resolveTargetSessionId(sessionId, defaultSessionId);
+      const resolved = resolveTargetSessionId(sessionId, scopedSessionId);
+      if ('error' in resolved) return jsonText({ error: resolved.error });
+      const sid = resolved.sessionId;
+
       const sess = ensureSession(sid);
       const targetId = projectId ?? sess.activeProjectId;
       const project = getProject(targetId);
@@ -360,7 +415,9 @@ export function createTripPlannerMcpServer(defaultSessionId?: string): McpServer
         displayTimezone: sess.displayTimezone,
         project,
         hotels,
-        blocks: blocks.map((b) => formatBlockForAgent(project, blocks, hotels, b, sess.displayTimezone)),
+        blocks: blocks.map((b) =>
+          formatBlockForAgent(project, blocks, hotels, b, sess.displayTimezone)
+        ),
       });
     }
   );
@@ -374,63 +431,82 @@ export function createTripPlannerMcpServer(defaultSessionId?: string): McpServer
       sessionId: z.string().optional().describe('User Session Key'),
       projectId: z.string().optional().describe('Optional project ID; defaults to active project'),
       kind: BLOCK_KIND_ENUM.optional().describe('"activity" (default) or "transition"'),
-      date: z.string().describe('Date in YYYY-MM-DD (interpreted in timezone or project homeTimezone)'),
-      endDate: z.string().optional().describe('Optional end date YYYY-MM-DD if crossing midnight'),
+      date: ISO_DATE_SCHEMA.describe('Date in YYYY-MM-DD'),
+      endDate: ISO_DATE_SCHEMA.optional().describe('Optional end date YYYY-MM-DD if crossing midnight'),
       startTime: z.string().describe('Start time in HH:MM 24h format'),
       endTime: z.string().describe('End time in HH:MM 24h format'),
-      timezone: z.string().optional().describe('Optional IANA timezone for date/times; defaults to project homeTimezone'),
+      timezone: z
+        .string()
+        .optional()
+        .describe('Optional IANA timezone for date/times; defaults to project homeTimezone'),
       topic: z.string().min(1).describe('Main topic/title'),
       location: z.string().optional().describe('Place/venue name (for activity blocks)'),
       address: z.string().optional().describe('Street address'),
       lat: z.number().min(-90).max(90).nullable().optional().describe('Latitude for Leaflet map pin'),
-      lng: z.number().min(-180).max(180).nullable().optional().describe('Longitude for Leaflet map pin'),
+      lng: z
+        .number()
+        .min(-180)
+        .max(180)
+        .nullable()
+        .optional()
+        .describe('Longitude for Leaflet map pin'),
       category: CATEGORY_ENUM.optional().describe('Category color for activity blocks'),
       travelMode: TRAVEL_MODE_ENUM.optional().describe('Mode for transition blocks'),
-      durationText: z.string().optional().describe('Duration label for transition blocks, e.g. "24 min"'),
-      costEstimate: z.string().optional().describe('Cost estimate for transition blocks, e.g. "¥220"'),
-      notes: z.string().optional().describe('Tips, opening hours, or step-by-step transition instructions'),
+      durationText: z.string().optional().describe('Duration label for transition blocks'),
+      costEstimate: z.string().optional().describe('Cost estimate for transition blocks'),
+      notes: z
+        .string()
+        .optional()
+        .describe('Tips, opening hours, or step-by-step transition instructions'),
     },
     async (args) => {
-      const sid = resolveTargetSessionId(args.sessionId, defaultSessionId);
+      const resolved = resolveTargetSessionId(args.sessionId, scopedSessionId);
+      if ('error' in resolved) return jsonText({ error: resolved.error });
+      const sid = resolved.sessionId;
+
       const sess = ensureSession(sid);
       const targetId = args.projectId ?? sess.activeProjectId;
       const project = getProject(targetId);
       if (!project || project.sessionId !== sid) {
         return jsonText({ error: `Project "${targetId}" not found in session "${sid}".` });
       }
-      const tz = normalizeTimezone(args.timezone, project.homeTimezone);
-      const { startUtc, endUtc } = parseBlockTimingToUtc({
-        date: args.date,
-        endDate: args.endDate,
-        startTime: args.startTime,
-        endTime: args.endTime,
-        timezone: tz,
-      });
+      try {
+        const tz = normalizeTimezone(args.timezone, project.homeTimezone);
+        const { startUtc, endUtc } = parseBlockTimingToUtc({
+          date: args.date,
+          endDate: args.endDate,
+          startTime: args.startTime,
+          endTime: args.endTime,
+          timezone: tz,
+        });
 
-      const created = createBlock({
-        projectId: project.id,
-        kind: (args.kind ?? 'activity') as BlockKind,
-        startUtc,
-        endUtc,
-        topic: args.topic,
-        location: args.location ?? '',
-        address: args.address ?? '',
-        lat: args.lat ?? null,
-        lng: args.lng ?? null,
-        category: (args.category ?? 'activity') as BlockCategory,
-        travelMode: (args.travelMode ?? 'transit') as TravelMode,
-        durationText: args.durationText ?? '',
-        costEstimate: args.costEstimate ?? '',
-        notes: args.notes ?? '',
-        updatedBy: 'agent',
-      });
-      broadcastSessionUpdate(sid, 'mcp:create_block');
-      const blocks = listBlocks(project.id);
-      const hotels = listHotels(project.id);
-      return jsonText({
-        sessionId: sid,
-        created: formatBlockForAgent(project, blocks, hotels, created, sess.displayTimezone),
-      });
+        const created = createBlock({
+          projectId: project.id,
+          kind: (args.kind ?? 'activity') as BlockKind,
+          startUtc,
+          endUtc,
+          topic: args.topic,
+          location: args.location ?? '',
+          address: args.address ?? '',
+          lat: args.lat ?? null,
+          lng: args.lng ?? null,
+          category: (args.category ?? 'activity') as BlockCategory,
+          travelMode: (args.travelMode ?? 'transit') as TravelMode,
+          durationText: args.durationText ?? '',
+          costEstimate: args.costEstimate ?? '',
+          notes: args.notes ?? '',
+          updatedBy: 'agent',
+        });
+        broadcastSessionUpdate(sid, 'mcp:create_block');
+        const blocks = listBlocks(project.id);
+        const hotels = listHotels(project.id);
+        return jsonText({
+          sessionId: sid,
+          created: formatBlockForAgent(project, blocks, hotels, created, sess.displayTimezone),
+        });
+      } catch (err) {
+        return jsonText({ error: (err as Error).message });
+      }
     }
   );
 
@@ -439,12 +515,18 @@ export function createTripPlannerMcpServer(defaultSessionId?: string): McpServer
     'Update or enrich an existing Activity or Transition block. If blockId is omitted, automatically targets the user’s currently focused block in the UI.',
     {
       sessionId: z.string().optional().describe('User Session Key'),
-      blockId: z.string().optional().describe('Block ID to augment; omit to target activeBlockId in UI'),
-      date: z.string().optional().describe('Optional new date YYYY-MM-DD'),
-      endDate: z.string().optional().describe('Optional new end date YYYY-MM-DD'),
+      blockId: z
+        .string()
+        .optional()
+        .describe('Block ID to augment; omit to target activeBlockId in UI'),
+      date: ISO_DATE_SCHEMA.optional().describe('Optional new date YYYY-MM-DD'),
+      endDate: ISO_DATE_SCHEMA.optional().describe('Optional new end date YYYY-MM-DD'),
       startTime: z.string().optional().describe('Optional new start time HH:MM'),
       endTime: z.string().optional().describe('Optional new end time HH:MM'),
-      timezone: z.string().optional().describe('Optional timezone for updated times; defaults to displayTimezone'),
+      timezone: z
+        .string()
+        .optional()
+        .describe('Optional timezone for updated times; defaults to displayTimezone'),
       topic: z.string().optional(),
       location: z.string().optional(),
       address: z.string().optional(),
@@ -455,10 +537,16 @@ export function createTripPlannerMcpServer(defaultSessionId?: string): McpServer
       durationText: z.string().optional(),
       costEstimate: z.string().optional(),
       notes: z.string().optional().describe('Replace notes'),
-      appendNotes: z.string().optional().describe('Append researched info without erasing existing notes'),
+      appendNotes: z
+        .string()
+        .optional()
+        .describe('Append researched info without erasing existing notes'),
     },
     async (args) => {
-      const sid = resolveTargetSessionId(args.sessionId, defaultSessionId);
+      const resolved = resolveTargetSessionId(args.sessionId, scopedSessionId);
+      if ('error' in resolved) return jsonText({ error: resolved.error });
+      const sid = resolved.sessionId;
+
       const sess = ensureSession(sid);
       const fallbackBlockFromSelection = sess.selectedNodes
         .find((k) => k.startsWith('blk:'))
@@ -477,49 +565,53 @@ export function createTripPlannerMcpServer(defaultSessionId?: string): McpServer
         return jsonText({ error: `Block "${targetId}" does not belong to session "${sid}".` });
       }
 
-      let startUtc: number | undefined;
-      let endUtc: number | undefined;
-      if (args.date || args.startTime || args.endTime || args.endDate) {
-        const tz = normalizeTimezone(args.timezone, sess.displayTimezone);
-        const curStart = utcMsToZonedParts(current.startUtc, tz);
-        const curEnd = utcMsToZonedParts(current.endUtc, tz);
-        const computed = parseBlockTimingToUtc({
-          date: args.date ?? curStart.dateStr,
-          endDate: args.endDate,
-          startTime: args.startTime ?? formatMinutes(curStart.minutes),
-          endTime: args.endTime ?? formatMinutes(curEnd.minutes),
-          timezone: tz,
+      try {
+        let startUtc: number | undefined;
+        let endUtc: number | undefined;
+        if (args.date || args.startTime || args.endTime || args.endDate) {
+          const tz = normalizeTimezone(args.timezone, sess.displayTimezone);
+          const curStart = utcMsToZonedParts(current.startUtc, tz);
+          const curEnd = utcMsToZonedParts(current.endUtc, tz);
+          const computed = parseBlockTimingToUtc({
+            date: args.date ?? curStart.dateStr,
+            endDate: args.endDate ?? (args.date ? undefined : curEnd.dateStr),
+            startTime: args.startTime ?? formatMinutes(curStart.minutes),
+            endTime: args.endTime ?? formatMinutes(curEnd.minutes),
+            timezone: tz,
+          });
+          startUtc = computed.startUtc;
+          endUtc = computed.endUtc;
+        }
+
+        const updated = updateBlock(targetId, {
+          startUtc,
+          endUtc,
+          topic: args.topic,
+          location: args.location,
+          address: args.address,
+          lat: args.lat,
+          lng: args.lng,
+          category: args.category as BlockCategory | undefined,
+          travelMode: args.travelMode as TravelMode | undefined,
+          durationText: args.durationText,
+          costEstimate: args.costEstimate,
+          notes: args.notes,
+          appendNotes: args.appendNotes,
+          updatedBy: 'agent',
         });
-        startUtc = computed.startUtc;
-        endUtc = computed.endUtc;
+
+        broadcastSessionUpdate(sid, 'mcp:augment_block');
+        const blocks = listBlocks(project.id);
+        const hotels = listHotels(project.id);
+        return jsonText({
+          sessionId: sid,
+          updated: updated
+            ? formatBlockForAgent(project, blocks, hotels, updated, sess.displayTimezone)
+            : null,
+        });
+      } catch (err) {
+        return jsonText({ error: (err as Error).message });
       }
-
-      const updated = updateBlock(targetId, {
-        startUtc,
-        endUtc,
-        topic: args.topic,
-        location: args.location,
-        address: args.address,
-        lat: args.lat,
-        lng: args.lng,
-        category: args.category as BlockCategory | undefined,
-        travelMode: args.travelMode as TravelMode | undefined,
-        durationText: args.durationText,
-        costEstimate: args.costEstimate,
-        notes: args.notes,
-        appendNotes: args.appendNotes,
-        updatedBy: 'agent',
-      });
-
-      broadcastSessionUpdate(sid, 'mcp:augment_block');
-      const blocks = listBlocks(project.id);
-      const hotels = listHotels(project.id);
-      return jsonText({
-        sessionId: sid,
-        updated: updated
-          ? formatBlockForAgent(project, blocks, hotels, updated, sess.displayTimezone)
-          : null,
-      });
     }
   );
 
@@ -531,7 +623,10 @@ export function createTripPlannerMcpServer(defaultSessionId?: string): McpServer
       blockId: z.string().describe('Block ID to delete'),
     },
     async ({ sessionId, blockId }) => {
-      const sid = resolveTargetSessionId(sessionId, defaultSessionId);
+      const resolved = resolveTargetSessionId(sessionId, scopedSessionId);
+      if ('error' in resolved) return jsonText({ error: resolved.error });
+      const sid = resolved.sessionId;
+
       const blk = getBlock(blockId);
       if (!blk) return jsonText({ deleted: false, error: 'Block not found' });
       const proj = getProject(blk.projectId);
@@ -552,10 +647,18 @@ export function createTripPlannerMcpServer(defaultSessionId?: string): McpServer
     {
       sessionId: z.string().optional().describe('User Session Key'),
       projectId: z.string().optional().describe('Optional project ID; defaults to active project'),
-      slot: HOTEL_SLOT_ENUM.describe('"start" (morning departure hotel) or "end" (evening arrival hotel)'),
-      localDate: z.string().describe('Canonical destination date YYYY-MM-DD'),
-      localTimezone: z.string().optional().describe('IANA timezone for this hotel; defaults to project homeTimezone'),
-      localTime: z.string().optional().describe('Optional flexible departure/arrival time HH:MM, or omit/empty for flexible'),
+      slot: HOTEL_SLOT_ENUM.describe(
+        '"start" (morning departure hotel) or "end" (evening arrival hotel)'
+      ),
+      localDate: ISO_DATE_SCHEMA.describe('Canonical destination date YYYY-MM-DD'),
+      localTimezone: z
+        .string()
+        .optional()
+        .describe('IANA timezone for this hotel; defaults to project homeTimezone'),
+      localTime: z
+        .string()
+        .optional()
+        .describe('Optional flexible departure/arrival time HH:MM, or omit/empty for flexible'),
       name: z.string().min(1).describe('Hotel or lodging name'),
       location: z.string().optional().describe('Place name for search/map'),
       address: z.string().optional().describe('Full street address'),
@@ -564,28 +667,35 @@ export function createTripPlannerMcpServer(defaultSessionId?: string): McpServer
       notes: z.string().optional(),
     },
     async (args) => {
-      const sid = resolveTargetSessionId(args.sessionId, defaultSessionId);
+      const resolved = resolveTargetSessionId(args.sessionId, scopedSessionId);
+      if ('error' in resolved) return jsonText({ error: resolved.error });
+      const sid = resolved.sessionId;
+
       const sess = ensureSession(sid);
       const targetId = args.projectId ?? sess.activeProjectId;
       const project = getProject(targetId);
       if (!project || project.sessionId !== sid) {
         return jsonText({ error: `Project "${targetId}" not found in session "${sid}".` });
       }
-      const hotel = upsertDayHotel({
-        projectId: project.id,
-        slot: args.slot as HotelSlot,
-        localDate: args.localDate,
-        localTimezone: args.localTimezone ?? project.homeTimezone,
-        localTime: args.localTime ?? '',
-        name: args.name,
-        location: args.location,
-        address: args.address,
-        lat: args.lat ?? null,
-        lng: args.lng ?? null,
-        notes: args.notes,
-      });
-      broadcastSessionUpdate(sid, 'mcp:set_day_hotel');
-      return jsonText({ sessionId: sid, hotel });
+      try {
+        const hotel = upsertDayHotel({
+          projectId: project.id,
+          slot: args.slot as HotelSlot,
+          localDate: args.localDate,
+          localTimezone: args.localTimezone ?? project.homeTimezone,
+          localTime: args.localTime ?? '',
+          name: args.name,
+          location: args.location,
+          address: args.address,
+          lat: args.lat ?? null,
+          lng: args.lng ?? null,
+          notes: args.notes,
+        });
+        broadcastSessionUpdate(sid, 'mcp:set_day_hotel');
+        return jsonText({ sessionId: sid, hotel });
+      } catch (err) {
+        return jsonText({ error: (err as Error).message });
+      }
     }
   );
 
@@ -597,7 +707,10 @@ export function createTripPlannerMcpServer(defaultSessionId?: string): McpServer
       hotelId: z.string().describe('Hotel ID to remove'),
     },
     async ({ sessionId, hotelId }) => {
-      const sid = resolveTargetSessionId(sessionId, defaultSessionId);
+      const resolved = resolveTargetSessionId(sessionId, scopedSessionId);
+      if ('error' in resolved) return jsonText({ error: resolved.error });
+      const sid = resolved.sessionId;
+
       const h = getHotel(hotelId);
       if (!h) return jsonText({ deleted: false, error: 'Hotel not found' });
       const proj = getProject(h.projectId);
@@ -621,13 +734,13 @@ export function createTripPlannerMcpServer(defaultSessionId?: string): McpServer
       name: z.string().optional().describe('Trip title'),
       description: z.string().optional().describe('Trip overview'),
       homeTimezone: z.string().optional().describe('Destination IANA timezone, e.g. "Asia/Tokyo"'),
-      dates: z.array(z.string()).optional().describe('Array of YYYY-MM-DD dates for the columns'),
+      dates: z.array(ISO_DATE_SCHEMA).optional().describe('Array of YYYY-MM-DD dates for the columns'),
       clearExisting: z.boolean().optional().describe('Clear existing blocks first (default true)'),
       hotels: z
         .array(
           z.object({
             slot: HOTEL_SLOT_ENUM,
-            localDate: z.string(),
+            localDate: ISO_DATE_SCHEMA,
             localTimezone: z.string().optional(),
             localTime: z.string().optional(),
             name: z.string().min(1),
@@ -643,8 +756,8 @@ export function createTripPlannerMcpServer(defaultSessionId?: string): McpServer
         .array(
           z.object({
             kind: BLOCK_KIND_ENUM.optional(),
-            date: z.string().describe('YYYY-MM-DD in homeTimezone'),
-            endDate: z.string().optional(),
+            date: ISO_DATE_SCHEMA.describe('YYYY-MM-DD in homeTimezone'),
+            endDate: ISO_DATE_SCHEMA.optional(),
             startTime: z.string().describe('HH:MM'),
             endTime: z.string().describe('HH:MM'),
             topic: z.string().min(1),
@@ -662,64 +775,71 @@ export function createTripPlannerMcpServer(defaultSessionId?: string): McpServer
         .min(1),
     },
     async (args) => {
-      const sid = resolveTargetSessionId(args.sessionId, defaultSessionId);
+      const resolved = resolveTargetSessionId(args.sessionId, scopedSessionId);
+      if ('error' in resolved) return jsonText({ error: resolved.error });
+      const sid = resolved.sessionId;
+
       const sess = ensureSession(sid);
       const targetId = args.projectId ?? sess.activeProjectId;
       const existing = getProject(targetId);
       if (!existing || existing.sessionId !== sid) {
         return jsonText({ error: `Project "${targetId}" not found in session "${sid}".` });
       }
-      const tz = normalizeTimezone(args.homeTimezone, existing.homeTimezone);
-      const derivedDates = Array.from(
-        new Set([
-          ...(args.dates ?? []),
-          ...args.blocks.map((b) => b.date),
-          ...(args.hotels ?? []).map((h) => h.localDate),
-        ])
-      )
-        .filter((d) => /^\d{4}-\d{2}-\d{2}$/.test(d))
-        .sort();
+      try {
+        const tz = normalizeTimezone(args.homeTimezone, existing.homeTimezone);
+        const derivedDates = Array.from(
+          new Set([
+            ...(args.dates ?? []),
+            ...args.blocks.map((b) => b.date),
+            ...(args.hotels ?? []).map((h) => h.localDate),
+          ])
+        )
+          .filter((d) => ISO_DATE_RE.test(d))
+          .sort();
 
-      const result = replaceProjectPlan(existing.id, {
-        name: args.name,
-        description: args.description,
-        homeTimezone: tz,
-        dates: derivedDates.length > 0 ? derivedDates : existing.dates,
-        clearExisting: args.clearExisting ?? true,
-        hotels: args.hotels,
-        blocks: args.blocks.map((b) => {
-          const { startUtc, endUtc } = parseBlockTimingToUtc({
-            date: b.date,
-            endDate: b.endDate,
-            startTime: b.startTime,
-            endTime: b.endTime,
-            timezone: tz,
-          });
-          return {
-            kind: (b.kind ?? 'activity') as BlockKind,
-            startUtc,
-            endUtc,
-            topic: b.topic,
-            location: b.location ?? '',
-            address: b.address ?? '',
-            lat: b.lat ?? null,
-            lng: b.lng ?? null,
-            category: (b.category ?? 'activity') as BlockCategory,
-            travelMode: (b.travelMode ?? 'transit') as TravelMode,
-            durationText: b.durationText ?? '',
-            costEstimate: b.costEstimate ?? '',
-            notes: b.notes ?? '',
-          };
-        }),
-      });
+        const result = replaceProjectPlan(existing.id, {
+          name: args.name,
+          description: args.description,
+          homeTimezone: tz,
+          dates: derivedDates.length > 0 ? derivedDates : existing.dates,
+          clearExisting: args.clearExisting ?? true,
+          hotels: args.hotels,
+          blocks: args.blocks.map((b) => {
+            const { startUtc, endUtc } = parseBlockTimingToUtc({
+              date: b.date,
+              endDate: b.endDate,
+              startTime: b.startTime,
+              endTime: b.endTime,
+              timezone: tz,
+            });
+            return {
+              kind: (b.kind ?? 'activity') as BlockKind,
+              startUtc,
+              endUtc,
+              topic: b.topic,
+              location: b.location ?? '',
+              address: b.address ?? '',
+              lat: b.lat ?? null,
+              lng: b.lng ?? null,
+              category: (b.category ?? 'activity') as BlockCategory,
+              travelMode: (b.travelMode ?? 'transit') as TravelMode,
+              durationText: b.durationText ?? '',
+              costEstimate: b.costEstimate ?? '',
+              notes: b.notes ?? '',
+            };
+          }),
+        });
 
-      broadcastSessionUpdate(sid, 'mcp:build_full_plan');
-      return jsonText({
-        sessionId: sid,
-        project: result.project,
-        hotelsCreated: result.hotels.length,
-        blocksCreated: result.blocks.length,
-      });
+        broadcastSessionUpdate(sid, 'mcp:build_full_plan');
+        return jsonText({
+          sessionId: sid,
+          project: result.project,
+          hotelsCreated: result.hotels.length,
+          blocksCreated: result.blocks.length,
+        });
+      } catch (err) {
+        return jsonText({ error: (err as Error).message });
+      }
     }
   );
 
@@ -730,8 +850,19 @@ export function createTripPlannerMcpServer(defaultSessionId?: string): McpServer
     new ResourceTemplate('trip://sessions/{sessionId}/context', { list: undefined }),
     { description: 'Live UI context for a specific TripCanvas session key.' },
     async (uri, { sessionId }) => {
-      const sid = sanitizeSessionId(String(sessionId));
-      const sess = ensureSession(sid);
+      const resolved = resolveTargetSessionId(String(sessionId), scopedSessionId);
+      if ('error' in resolved) {
+        return {
+          contents: [
+            {
+              uri: uri.href,
+              mimeType: 'application/json',
+              text: JSON.stringify({ error: resolved.error }, null, 2),
+            },
+          ],
+        };
+      }
+      const sess = ensureSession(resolved.sessionId);
       const project = getProject(sess.activeProjectId);
       return {
         contents: [

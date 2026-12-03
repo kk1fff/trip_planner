@@ -13,6 +13,7 @@ export interface OsrmRouteResult {
   mode: TravelMode;
 }
 
+const MAX_GEOCODE_CACHE = 500;
 const geocodeCache = new Map<string, GeocodeResult[]>();
 
 export async function geocodeLocation(query: string): Promise<GeocodeResult[]> {
@@ -31,6 +32,7 @@ export async function geocodeLocation(query: string): Promise<GeocodeResult[]> {
       'User-Agent': 'TripCanvas-MCP-TripPlanner/1.0 (local-app)',
       Accept: 'application/json',
     },
+    signal: AbortSignal.timeout(8000),
   });
 
   if (!res.ok) {
@@ -49,6 +51,10 @@ export async function geocodeLocation(query: string): Promise<GeocodeResult[]> {
     lng: Number(item.lon),
   }));
 
+  if (geocodeCache.size >= MAX_GEOCODE_CACHE) {
+    const oldestKey = geocodeCache.keys().next().value;
+    if (oldestKey !== undefined) geocodeCache.delete(oldestKey);
+  }
   geocodeCache.set(key, results);
   return results;
 }
@@ -71,6 +77,7 @@ export async function fetchOsrmMultiRoute(params: {
   try {
     const res = await fetch(url, {
       headers: { 'User-Agent': 'TripCanvas-MCP-TripPlanner/1.0' },
+      signal: AbortSignal.timeout(8000),
     });
     if (!res.ok) return null;
     const data = (await res.json()) as {

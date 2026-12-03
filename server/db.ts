@@ -15,7 +15,9 @@ import type {
   TripBlock,
 } from '../shared/types.js';
 import {
+  ISO_DATE_RE,
   addDaysIso,
+  assertIsoDate,
   getTodayDateStr,
   normalizeTimezone,
   parseTimeToMinutes,
@@ -29,6 +31,8 @@ const DB_PATH = path.join(DATA_DIR, 'trip_planner.db');
 const db = new DatabaseSync(DB_PATH);
 
 db.exec(`
+  PRAGMA journal_mode = WAL;
+  PRAGMA busy_timeout = 5000;
   PRAGMA foreign_keys = ON;
 
   CREATE TABLE IF NOT EXISTS sessions (
@@ -91,6 +95,10 @@ db.exec(`
     updated_at TEXT NOT NULL,
     UNIQUE(project_id, slot, local_date)
   );
+
+  CREATE INDEX IF NOT EXISTS idx_projects_session ON projects(session_id);
+  CREATE INDEX IF NOT EXISTS idx_blocks_project_start ON blocks(project_id, start_utc);
+  CREATE INDEX IF NOT EXISTS idx_hotels_project ON day_hotels(project_id);
 `);
 
 function nowIso(): string {
@@ -106,21 +114,15 @@ export function sanitizeSessionId(raw: string | undefined | null): string {
     .trim()
     .replace(/[^a-zA-Z0-9_-]/g, '')
     .slice(0, 64);
-  return cleaned || `sess_${crypto.randomBytes(4).toString('hex')}`;
+  return cleaned || `sess_${crypto.randomBytes(16).toString('hex')}`;
 }
 
-export function getMostRecentSessionId(): string | null {
-  const row = db
-    .prepare('SELECT session_id FROM sessions ORDER BY updated_at DESC LIMIT 1')
-    .get() as { session_id: string } | undefined;
-  return row ? row.session_id : null;
-}
-
-export function listSessionIds(): string[] {
-  const rows = db
-    .prepare('SELECT session_id FROM sessions ORDER BY updated_at DESC')
-    .all() as Array<{ session_id: string }>;
-  return rows.map((r) => r.session_id);
+function validateCoord(val: number | null | undefined, min: number, max: number, label: string): number | null {
+  if (val === null || val === undefined) return null;
+  if (typeof val !== 'number' || !Number.isFinite(val) || val < min || val > max) {
+    throw new Error(`Invalid ${label}: must be between ${min} and ${max}.`);
+  }
+  return val;
 }
 
 function mapProject(row: Record<string, unknown>): Project {
@@ -226,7 +228,6 @@ export function ensureSession(rawSessionId: string, preferredTz = 'Asia/Tokyo'):
        ) VALUES (?, NULL, ?, 'follow-tz', '[]', NULL, ?, ?)`
     ).run(sessionId, tz, now, now);
 
-    // Create an initial blank project so the user starts on a clean canvas
     const blank = createProject(sessionId, {
       name: 'Untitled Trip',
       description: 'Blank trip plan — add blocks manually or paste your Session Key to an MCP agent.',
@@ -246,7 +247,6 @@ export function ensureSession(rawSessionId: string, preferredTz = 'Asia/Tokyo'):
     db.prepare('SELECT * FROM sessions WHERE session_id = ?').get(sessionId) as Record<string, unknown>
   );
 
-  // Ensure activeProjectId points to a valid project owned by this session
   const projects = listProjects(sessionId);
   if (!sess.activeProjectId || !projects.some((p) => p.id === sess.activeProjectId)) {
     const fallback =
@@ -258,11 +258,11 @@ export function ensureSession(rawSessionId: string, preferredTz = 'Asia/Tokyo'):
         dates: defaultThreeDates(sess.displayTimezone),
         switchTo: true,
       });
-    db.prepare('UPDATE sessions SET active_project_id = ?, updated_at = ? WHERE session_id = ?').run(
-      fallback.id,
-      nowIso(),
-      sessionId
-    );
+    db.prepare(
+      `UPDATE sessions
+       SET active_project_id = ?, selected_nodes_json = '[]', active_block_id = NULL, updated_at = ?
+       WHERE session_id = ?`
+    ).run(fallback.id, nowIso(), sessionId);
     sess = mapSession(
       db.prepare('SELECT * FROM sessions WHERE session_id = ?').get(sessionId) as Record<string, unknown>
     );
@@ -309,19 +309,28 @@ export function updateSessionState(
     hotelTzPolicy = patch.hotelTzPolicy === 'pin-local' ? 'pin-local' : 'follow-tz';
   }
   if (patch.selectedNodes !== undefined) {
-    // Preserve exact click order while deduplicating
+    const validBlockIds = new Set(listBlocks(activeProjectId).map((b) => `blk:${b.id}`));
+    const validHotelIds = new Set(listHotels(activeProjectId).map((h) => `hotel:${h.id}`));
     const seen = new Set<string>();
     selectedNodes = [];
     for (const k of patch.selectedNodes) {
       const s = String(k).trim();
-      if (s && !seen.has(s)) {
+      if (s && !seen.has(s) && (validBlockIds.has(s) || validHotelIds.has(s))) {
         seen.add(s);
         selectedNodes.push(s);
       }
     }
   }
   if (patch.activeBlockId !== undefined) {
-    activeBlockId = patch.activeBlockId;
+    if (patch.activeBlockId === null) {
+      activeBlockId = null;
+    } else {
+      const blk = getBlock(patch.activeBlockId);
+      if (!blk || blk.projectId !== activeProjectId) {
+        throw new Error(`Block "${patch.activeBlockId}" does not belong to the active project.`);
+      }
+      activeBlockId = blk.id;
+    }
   }
 
   db.prepare(
@@ -372,7 +381,6 @@ export function createProject(
   }
 ): Project {
   const sessionId = sanitizeSessionId(rawSessionId);
-  // Make sure session row exists without infinite recursion
   const sessExists = db
     .prepare('SELECT session_id FROM sessions WHERE session_id = ?')
     .get(sessionId);
@@ -391,10 +399,10 @@ export function createProject(
   let dates: string[] = [];
 
   if (input.dates && input.dates.length > 0) {
-    dates = Array.from(new Set(input.dates.filter((d) => /^\d{4}-\d{2}-\d{2}$/.test(d)))).sort();
+    dates = Array.from(new Set(input.dates.filter((d) => ISO_DATE_RE.test(d)))).sort();
   } else {
     const start =
-      input.startDate && /^\d{4}-\d{2}-\d{2}$/.test(input.startDate)
+      input.startDate && ISO_DATE_RE.test(input.startDate)
         ? input.startDate
         : getTodayDateStr(homeTimezone);
     const numDays = Math.max(1, Math.min(30, Math.round(input.numDays ?? 3)));
@@ -449,9 +457,10 @@ export function updateProject(
       : current.homeTimezone;
   let dates = current.dates;
   if (patch.dates !== undefined) {
-    const cleaned = Array.from(
-      new Set(patch.dates.filter((d) => /^\d{4}-\d{2}-\d{2}$/.test(d)))
-    ).sort();
+    if (!Array.isArray(patch.dates)) {
+      throw new Error('dates must be an array of YYYY-MM-DD strings.');
+    }
+    const cleaned = Array.from(new Set(patch.dates.filter((d) => ISO_DATE_RE.test(d)))).sort();
     if (cleaned.length > 0) dates = cleaned;
   }
 
@@ -469,8 +478,17 @@ export function deleteProject(rawSessionId: string, projectId: string): boolean 
   const proj = getProject(projectId);
   if (!proj || proj.sessionId !== sessionId) return false;
 
+  const sess = ensureSession(sessionId);
+  const wasActive = sess.activeProjectId === projectId;
+
   db.prepare('DELETE FROM projects WHERE id = ?').run(projectId);
-  // Ensure session still has a valid active project
+  if (wasActive) {
+    db.prepare(
+      `UPDATE sessions
+       SET active_project_id = NULL, selected_nodes_json = '[]', active_block_id = NULL, updated_at = ?
+       WHERE session_id = ?`
+    ).run(nowIso(), sessionId);
+  }
   ensureSession(sessionId);
   return true;
 }
@@ -510,7 +528,15 @@ export function createBlock(input: {
 }): TripBlock {
   const proj = getProject(input.projectId);
   if (!proj) throw new Error(`Project "${input.projectId}" not found.`);
+  if (typeof input.startUtc !== 'number' || !Number.isFinite(input.startUtc)) {
+    throw new Error('startUtc must be a finite epoch millisecond timestamp.');
+  }
+  if (typeof input.endUtc !== 'number' || !Number.isFinite(input.endUtc)) {
+    throw new Error('endUtc must be a finite epoch millisecond timestamp.');
+  }
 
+  const lat = validateCoord(input.lat, -90, 90, 'lat');
+  const lng = validateCoord(input.lng, -180, 180, 'lng');
   const id = genId(input.kind === 'transition' ? 'tr' : 'blk');
   const now = nowIso();
   const startUtc = Math.round(input.startUtc);
@@ -533,8 +559,8 @@ export function createBlock(input: {
     input.topic?.trim() || (kind === 'transition' ? 'Transition' : 'Untitled Block'),
     input.location?.trim() ?? '',
     input.address?.trim() ?? '',
-    input.lat ?? null,
-    input.lng ?? null,
+    lat,
+    lng,
     input.category ?? 'activity',
     input.travelMode ?? 'transit',
     input.durationText?.trim() ?? '',
@@ -572,6 +598,15 @@ export function updateBlock(
   const current = getBlock(id);
   if (!current) return null;
 
+  if (patch.startUtc !== undefined && (typeof patch.startUtc !== 'number' || !Number.isFinite(patch.startUtc))) {
+    throw new Error('startUtc must be a finite epoch millisecond timestamp.');
+  }
+  if (patch.endUtc !== undefined && (typeof patch.endUtc !== 'number' || !Number.isFinite(patch.endUtc))) {
+    throw new Error('endUtc must be a finite epoch millisecond timestamp.');
+  }
+
+  const lat = patch.lat !== undefined ? validateCoord(patch.lat, -90, 90, 'lat') : current.lat;
+  const lng = patch.lng !== undefined ? validateCoord(patch.lng, -180, 180, 'lng') : current.lng;
   const startUtc = patch.startUtc !== undefined ? Math.round(patch.startUtc) : current.startUtc;
   const rawEnd = patch.endUtc !== undefined ? Math.round(patch.endUtc) : current.endUtc;
   const endUtc = Math.max(startUtc + 15 * 60000, rawEnd);
@@ -598,8 +633,8 @@ export function updateBlock(
     patch.topic !== undefined ? patch.topic.trim() || current.topic : current.topic,
     patch.location !== undefined ? patch.location.trim() : current.location,
     patch.address !== undefined ? patch.address.trim() : current.address,
-    patch.lat !== undefined ? patch.lat : current.lat,
-    patch.lng !== undefined ? patch.lng : current.lng,
+    lat,
+    lng,
     patch.category ?? current.category,
     patch.travelMode ?? current.travelMode,
     patch.durationText !== undefined ? patch.durationText.trim() : current.durationText,
@@ -658,7 +693,7 @@ export function upsertDayHotel(input: {
   slot: HotelSlot;
   localDate: string;
   localTimezone?: string;
-  localTime?: string; // '' or 'HH:MM'
+  localTime?: string;
   name: string;
   location?: string;
   address?: string;
@@ -668,10 +703,12 @@ export function upsertDayHotel(input: {
 }): DayHotel {
   const proj = getProject(input.projectId);
   if (!proj) throw new Error(`Project "${input.projectId}" not found.`);
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(input.localDate)) {
-    throw new Error(`Invalid localDate "${input.localDate}". Expected YYYY-MM-DD.`);
-  }
+  assertIsoDate(input.localDate);
+  const name = String(input.name ?? '').trim();
+  if (!name) throw new Error('Hotel name is required.');
 
+  const lat = validateCoord(input.lat, -90, 90, 'lat');
+  const lng = validateCoord(input.lng, -180, 180, 'lng');
   const slot: HotelSlot = input.slot === 'end' ? 'end' : 'start';
   const localTimezone = normalizeTimezone(input.localTimezone, proj.homeTimezone);
   const localTime = (input.localTime ?? '').trim();
@@ -710,16 +747,15 @@ export function upsertDayHotel(input: {
     localTimezone,
     localTime,
     instantUtc,
-    input.name.trim(),
-    input.location?.trim() || input.name.trim(),
+    name,
+    input.location?.trim() || name,
     input.address?.trim() ?? '',
-    input.lat ?? null,
-    input.lng ?? null,
+    lat,
+    lng,
     input.notes ?? '',
     now
   );
 
-  // Add date to project dates if missing
   if (!proj.dates.includes(input.localDate)) {
     updateProject(proj.id, { dates: [...proj.dates, input.localDate] });
   } else {
@@ -784,6 +820,9 @@ export function replaceProjectPlan(
 ): { project: Project; blocks: TripBlock[]; hotels: DayHotel[] } {
   const existing = getProject(projectId);
   if (!existing) throw new Error(`Project "${projectId}" not found.`);
+  if (!Array.isArray(plan?.blocks)) {
+    throw new Error('plan.blocks must be an array.');
+  }
 
   db.exec('BEGIN');
   try {
@@ -818,17 +857,21 @@ export function replaceProjectPlan(
   }
 
   const updatedProj = getProject(projectId)!;
-  if (plan.homeTimezone) {
-    updateSessionState(updatedProj.sessionId, {
-      displayTimezone: updatedProj.homeTimezone,
-      selectedNodes: [],
-      activeBlockId: null,
-    });
-  } else if (plan.clearExisting !== false) {
-    updateSessionState(updatedProj.sessionId, {
-      selectedNodes: [],
-      activeBlockId: null,
-    });
+  const sess = ensureSession(updatedProj.sessionId);
+  // Only adjust session UI state if this project is the session's active project
+  if (sess.activeProjectId === projectId) {
+    if (plan.homeTimezone) {
+      updateSessionState(updatedProj.sessionId, {
+        displayTimezone: updatedProj.homeTimezone,
+        selectedNodes: [],
+        activeBlockId: null,
+      });
+    } else if (plan.clearExisting !== false) {
+      updateSessionState(updatedProj.sessionId, {
+        selectedNodes: [],
+        activeBlockId: null,
+      });
+    }
   }
 
   return {
@@ -851,6 +894,14 @@ export function getSnapshot(rawSessionId: string, preferredTz?: string): AppSnap
     blocks,
     hotels,
   };
+}
+
+export function closeDatabase(): void {
+  try {
+    db.close();
+  } catch {
+    // ignore if already closed
+  }
 }
 
 export { DATA_DIR, DB_PATH };

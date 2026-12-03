@@ -8,6 +8,7 @@ export function registerSseClient(rawSessionId: string, res: Response, preferred
   res.setHeader('Content-Type', 'text/event-stream');
   res.setHeader('Cache-Control', 'no-cache');
   res.setHeader('Connection', 'keep-alive');
+  res.setHeader('X-Accel-Buffering', 'no');
   res.flushHeaders?.();
 
   let set = sessionClients.get(sessionId);
@@ -30,6 +31,11 @@ export function registerSseClient(rawSessionId: string, res: Response, preferred
     } catch {
       clearInterval(heartbeat);
       removeClient(sessionId, res);
+      try {
+        res.end();
+      } catch {
+        // ignore
+      }
     }
   }, 25000);
 
@@ -64,6 +70,11 @@ export function broadcastSessionUpdate(rawSessionId: string, reason: string): vo
       res.write(`data: ${msg}\n\n`);
     } catch {
       removeClient(sessionId, res);
+      try {
+        res.end();
+      } catch {
+        // ignore
+      }
     }
   }
 }
