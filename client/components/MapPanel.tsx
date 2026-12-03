@@ -269,7 +269,11 @@ export const MapPanel: React.FC<MapPanelProps> = ({
       return;
     }
     const bounds = L.latLngBounds(pts.map((p) => [p.lat!, p.lng!] as [number, number]));
-    map.fitBounds(bounds, { padding: [36, 36], maxZoom: 15 });
+    map.fitBounds(bounds, {
+      paddingTopLeft: [48, 56],
+      paddingBottomRight: [54, 40],
+      maxZoom: 15,
+    });
   }, [selectedWithCoords, allNodes]);
 
   useEffect(() => {

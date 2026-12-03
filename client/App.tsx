@@ -86,15 +86,18 @@ export default function App() {
   const [drawerHeight, setDrawerHeight] = useState<number>(() => {
     try {
       const saved = Number(localStorage.getItem('tripcanvas_editor_drawer_height'));
-      if (Number.isFinite(saved) && saved >= 180 && saved <= 720) return saved;
+      if (Number.isFinite(saved) && saved >= 180 && saved <= 1600) return saved;
     } catch {
       // ignore
     }
     return 320;
   });
   const [isDraggingDrawer, setIsDraggingDrawer] = useState(false);
+  const isDraggingDrawerRef = useRef(false);
+  const latestDrawerHeightRef = useRef(drawerHeight);
   const drawerDragStartRef = useRef<{ y: number; h: number } | null>(null);
   const schedulePaneRef = useRef<HTMLElement | null>(null);
+  const editorOverlayRef = useRef<HTMLDivElement | null>(null);
 
   const [showMcpMenu, setShowMcpMenu] = useState(false);
   const [showHotelPolicyMenu, setShowHotelPolicyMenu] = useState(false);
@@ -136,19 +139,32 @@ export default function App() {
     return 90;
   });
   const [isDraggingSplit, setIsDraggingSplit] = useState(false);
+  const isDraggingSplitRef = useRef(false);
+  const latestLeftPctRef = useRef(leftPct);
   const splitContainerRef = useRef<HTMLDivElement | null>(null);
   const toastTimerRef = useRef<number | null>(null);
   const copyTimerRef = useRef<number | null>(null);
 
-  const setAndPersistLeftPct = useCallback((next: number) => {
-    const clamped = Math.max(20, Math.min(78, next));
-    setLeftPct(clamped);
-    try {
-      localStorage.setItem('tripcanvas_split_left_pct', String(Math.round(clamped)));
-    } catch {
-      // ignore
-    }
+  const clampLeftPct = useCallback((next: number, containerWidth?: number) => {
+    const width = containerWidth ?? splitContainerRef.current?.clientWidth ?? 0;
+    const maxPct =
+      width >= 1024 ? Math.min(78, Math.max(20, ((width - 261) / width) * 100)) : 78;
+    return Math.max(20, Math.min(maxPct, next));
   }, []);
+
+  const setAndPersistLeftPct = useCallback(
+    (next: number) => {
+      const clamped = clampLeftPct(next);
+      latestLeftPctRef.current = clamped;
+      setLeftPct(clamped);
+      try {
+        localStorage.setItem('tripcanvas_split_left_pct', String(Math.round(clamped)));
+      } catch {
+        // ignore
+      }
+    },
+    [clampLeftPct]
+  );
 
   const setAndPersistZoomPct = useCallback((next: number) => {
     const snapped = Math.max(45, Math.min(200, Math.round(next / 5) * 5));
@@ -160,15 +176,20 @@ export default function App() {
     }
   }, []);
 
-  const clampDrawerHeight = useCallback((next: number) => {
+  const getMaxDrawerHeight = useCallback(() => {
     const paneH = schedulePaneRef.current?.clientHeight ?? 760;
-    const maxH = Math.max(200, Math.round(paneH * 0.85));
-    return Math.round(Math.max(180, Math.min(maxH, next)));
+    return Math.max(200, Math.round(paneH * 0.85));
   }, []);
+
+  const clampDrawerHeight = useCallback(
+    (next: number) => Math.round(Math.max(180, Math.min(getMaxDrawerHeight(), next))),
+    [getMaxDrawerHeight]
+  );
 
   const setAndPersistDrawerHeight = useCallback(
     (next: number) => {
       const clamped = clampDrawerHeight(next);
+      latestDrawerHeightRef.current = clamped;
       setDrawerHeight(clamped);
       try {
         localStorage.setItem('tripcanvas_editor_drawer_height', String(clamped));
@@ -434,6 +455,7 @@ export default function App() {
   };
 
   const handleSelectBlock = (block: TripBlock, additive: boolean) => {
+    if (!previewVersion) setShowHistory(false);
     setEditorTarget({ type: 'block', id: block.id });
     if (block.kind === 'activity') {
       toggleNodeInOrder(`blk:${block.id}`, additive, block.id);
@@ -446,6 +468,7 @@ export default function App() {
 
   const handleSelectHotel = (hotel: DayHotel, additive: boolean) => {
     if (!additive) {
+      if (!previewVersion) setShowHistory(false);
       setEditorTarget({ type: 'hotel', id: hotel.id });
     }
     toggleNodeInOrder(`hotel:${hotel.id}`, additive);
@@ -509,7 +532,7 @@ export default function App() {
   const dispShort = getTimezoneShortName(session.displayTimezone, tripRefMs);
 
   const drawerMeta = (() => {
-    if (showHistory && editorDrawerOpen) {
+    if (showHistory) {
       return {
         title: 'Version & Edit History',
         summary: `v${snapshot.currentVersionNum} · ${
@@ -578,7 +601,7 @@ export default function App() {
   return (
     <div className="min-h-screen md:h-screen md:overflow-hidden bg-white text-slate-900 flex flex-col">
       {/* Compact Laptop-Friendly Top Title Bar */}
-      <header className="h-11 shrink-0 bg-white border-b border-slate-200 px-3 flex items-center justify-between gap-2 z-40">
+      <header className="h-11 shrink-0 bg-white border-b border-slate-200 px-3 flex items-center justify-between gap-2 z-50">
         <div className="flex items-center gap-2 min-w-0">
           <div className="flex items-center gap-2 pr-2.5 border-r border-slate-200 shrink-0">
             <div className="w-6 h-6 rounded-md bg-blue-600 text-white flex items-center justify-center font-bold text-xs shadow-xs">
@@ -601,7 +624,7 @@ export default function App() {
                   await patchSessionState(sessionId, { activeProjectId: nextProjId });
                 });
               }}
-              className="bg-slate-50 border border-slate-300 rounded-md px-2 py-1 text-xs font-medium text-slate-900 max-w-[180px] truncate cursor-pointer"
+              className="bg-slate-50 border border-slate-300 rounded-md px-2 py-1 text-xs font-medium text-slate-900 min-w-0 max-w-[120px] sm:max-w-[180px] truncate cursor-pointer"
             >
               {projects.map((p) => (
                 <option key={p.id} value={p.id}>
@@ -622,7 +645,7 @@ export default function App() {
               type="button"
               onClick={() => {
                 setShowHistory(false);
-                setPreviewVersion(null);
+                exitVersionPreview();
                 setEditorTarget({ type: 'project' });
                 setEditorDrawerOpen(true);
               }}
@@ -639,7 +662,7 @@ export default function App() {
                 if (showHistory && editorDrawerOpen) {
                   setShowHistory(false);
                   setEditorDrawerOpen(false);
-                  setPreviewVersion(null);
+                  exitVersionPreview();
                   setHistoryBlockFilter(null);
                 } else {
                   setShowHistory(true);
@@ -753,6 +776,7 @@ export default function App() {
                   <button
                     type="button"
                     onClick={handleNewSession}
+                    aria-label="Start a brand-new isolated session"
                     title="Start a brand-new isolated session"
                     className="p-1 rounded text-slate-500 hover:text-slate-900 hover:bg-slate-200 cursor-pointer shrink-0"
                   >
@@ -867,12 +891,12 @@ export default function App() {
         {/* LEFT PANE: Edge-to-edge Schedule Grid + Foldable Bottom Overlay Editor */}
         <section
           ref={schedulePaneRef}
-          className={`w-full md:w-[var(--left-pane-pct)] md:shrink-0 min-w-0 bg-white flex flex-col min-h-[520px] md:min-h-0 md:h-full overflow-hidden relative ${
+          className={`w-full md:w-[var(--left-pane-pct)] lg:max-w-[calc(100%-261px)] md:shrink-0 min-w-0 bg-white flex flex-col h-[68vh] min-h-[480px] md:min-h-0 md:h-full overflow-hidden relative ${
             isDraggingSplit ? 'pointer-events-none' : ''
           }`}
         >
           {/* Schedule Title Bar (Hosts Timezone Dropdown, Hotel Policy Gear Icon, Compact +/- Zoom) */}
-          <div className="shrink-0 px-3 py-1.5 border-b border-slate-200 flex items-center justify-between gap-2 bg-white z-20">
+          <div className="shrink-0 px-3 py-1.5 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 bg-white z-40">
             <div className="min-w-0 flex items-center gap-2">
               <h2 className="text-sm font-semibold text-slate-900 truncate">
                 {previewVersion ? previewVersion.snapshot.project.name : activeProject.name}
@@ -888,7 +912,7 @@ export default function App() {
               </span>
             </div>
 
-            <div className="flex items-center gap-1.5 shrink-0">
+            <div className="flex flex-wrap items-center gap-1.5 shrink-0">
               {/* Timezone Dropdown + Hotel Policy Gear Icon */}
               <div
                 ref={hotelPolicyMenuRef}
@@ -905,7 +929,7 @@ export default function App() {
                       showToast(`Viewing in ${nextTz}`);
                     });
                   }}
-                  className="bg-transparent text-xs font-semibold text-slate-900 focus:outline-none cursor-pointer max-w-[140px]"
+                  className="bg-transparent text-xs font-semibold text-slate-900 focus:outline-none cursor-pointer max-w-[125px] sm:max-w-[140px]"
                 >
                   {tzOptions.map((t) => (
                     <option key={t.id} value={t.id}>
@@ -918,6 +942,7 @@ export default function App() {
                   type="button"
                   data-testid="hotel-policy-gear-btn"
                   aria-label="Hotel timezone policy settings"
+                  aria-haspopup="true"
                   aria-expanded={showHotelPolicyMenu}
                   onClick={() => {
                     setShowMcpMenu(false);
@@ -936,7 +961,7 @@ export default function App() {
                 {showHotelPolicyMenu && (
                   <div
                     data-testid="hotel-policy-popover"
-                    className="absolute right-0 top-full mt-1.5 w-60 bg-white border border-slate-200 rounded-xl shadow-xl p-2 space-y-1.5 z-50"
+                    className="absolute right-0 top-full mt-1.5 w-60 max-w-[calc(100vw-24px)] bg-white border border-slate-200 rounded-xl shadow-xl p-2 space-y-1.5 z-50"
                   >
                     <div className="text-[11px] font-semibold text-slate-900 px-1">
                       Hotel Timezone Policy
@@ -1152,11 +1177,18 @@ export default function App() {
             previewDiff={previewVersion && showPreviewDiff ? previewVersion.diff : null}
             onSelectBlock={handleSelectBlock}
             onDoubleClickBlock={(blk) => {
+              exitVersionPreview();
               setShowHistory(false);
               setEditorTarget({ type: 'block', id: blk.id });
               setEditorDrawerOpen(true);
             }}
             onSelectHotel={handleSelectHotel}
+            onDoubleClickHotel={(htl) => {
+              exitVersionPreview();
+              setShowHistory(false);
+              setEditorTarget({ type: 'hotel', id: htl.id });
+              setEditorDrawerOpen(true);
+            }}
             onAddHotelClick={(slot: HotelSlot, localDate: string) => {
               setShowHistory(false);
               setEditorTarget({ type: 'new-hotel', slot, localDate });
@@ -1188,7 +1220,9 @@ export default function App() {
           {/* Folded Bottom Dock Bar (Always reserves bottom strip so schedule scrollbar isn't covered) */}
           <div
             role="button"
-            tabIndex={0}
+            tabIndex={editorDrawerOpen ? -1 : 0}
+            aria-hidden={editorDrawerOpen}
+            aria-expanded={editorDrawerOpen}
             data-testid="editor-dock-bar"
             onClick={() => setEditorDrawerOpen(true)}
             onKeyDown={(e) => {
@@ -1222,6 +1256,7 @@ export default function App() {
           {/* Expanded Resizable, Scrollable, Width-Responsive Overlay Drawer */}
           {editorDrawerOpen && (
             <div
+              ref={editorOverlayRef}
               data-testid="editor-overlay"
               style={{ height: `${drawerHeight}px`, maxHeight: '85%' }}
               className="editor-drawer-shell absolute inset-x-0 bottom-0 z-30 bg-white border-t border-slate-300 shadow-[0_-6px_24px_rgba(15,23,42,0.14)] flex flex-col"
@@ -1233,38 +1268,54 @@ export default function App() {
                 aria-orientation="horizontal"
                 aria-label="Resize editor overlay height"
                 aria-valuemin={180}
-                aria-valuemax={720}
-                aria-valuenow={Math.round(drawerHeight)}
+                aria-valuemax={getMaxDrawerHeight()}
+                aria-valuenow={Math.round(clampDrawerHeight(drawerHeight))}
                 data-testid="editor-overlay-resizer"
                 title="Drag vertically to resize editor overlay"
                 onPointerDown={(e) => {
                   if (e.button !== 0) return;
                   e.preventDefault();
-                  e.currentTarget.setPointerCapture(e.pointerId);
-                  drawerDragStartRef.current = { y: e.clientY, h: drawerHeight };
+                  const renderedH =
+                    editorOverlayRef.current?.getBoundingClientRect().height ??
+                    clampDrawerHeight(drawerHeight);
+                  const startH = clampDrawerHeight(renderedH);
+                  latestDrawerHeightRef.current = startH;
+                  drawerDragStartRef.current = { y: e.clientY, h: startH };
+                  isDraggingDrawerRef.current = true;
+                  setDrawerHeight(startH);
                   setIsDraggingDrawer(true);
+                  e.currentTarget.setPointerCapture(e.pointerId);
                 }}
                 onPointerMove={(e) => {
-                  if (!isDraggingDrawer || !drawerDragStartRef.current) return;
+                  if (!isDraggingDrawerRef.current || !drawerDragStartRef.current) return;
                   const deltaY = drawerDragStartRef.current.y - e.clientY;
-                  setDrawerHeight(clampDrawerHeight(drawerDragStartRef.current.h + deltaY));
+                  const nextH = clampDrawerHeight(drawerDragStartRef.current.h + deltaY);
+                  latestDrawerHeightRef.current = nextH;
+                  setDrawerHeight(nextH);
                 }}
                 onPointerUp={(e) => {
-                  if (!isDraggingDrawer) return;
+                  if (!isDraggingDrawerRef.current) return;
+                  const finalH = latestDrawerHeightRef.current;
+                  isDraggingDrawerRef.current = false;
+                  drawerDragStartRef.current = null;
+                  setIsDraggingDrawer(false);
                   if (e.currentTarget.hasPointerCapture(e.pointerId)) {
                     e.currentTarget.releasePointerCapture(e.pointerId);
                   }
-                  setIsDraggingDrawer(false);
-                  drawerDragStartRef.current = null;
-                  setAndPersistDrawerHeight(drawerHeight);
+                  setAndPersistDrawerHeight(finalH);
                 }}
                 onLostPointerCapture={() => {
-                  setIsDraggingDrawer(false);
+                  if (!isDraggingDrawerRef.current) return;
+                  const finalH = latestDrawerHeightRef.current;
+                  isDraggingDrawerRef.current = false;
                   drawerDragStartRef.current = null;
+                  setIsDraggingDrawer(false);
+                  setAndPersistDrawerHeight(finalH);
                 }}
                 onPointerCancel={() => {
-                  setIsDraggingDrawer(false);
+                  isDraggingDrawerRef.current = false;
                   drawerDragStartRef.current = null;
+                  setIsDraggingDrawer(false);
                 }}
                 onKeyDown={(e) => {
                   if (e.key === 'ArrowUp') {
@@ -1302,7 +1353,10 @@ export default function App() {
                   <div className="inline-flex items-center rounded-md border border-slate-200 bg-white p-0.5 text-[11px]">
                     <button
                       type="button"
-                      onClick={() => setShowHistory(false)}
+                      onClick={() => {
+                        exitVersionPreview();
+                        setShowHistory(false);
+                      }}
                       className={`px-2 py-0.5 rounded font-semibold cursor-pointer ${
                         !showHistory
                           ? 'bg-blue-600 text-white'
@@ -1515,27 +1569,42 @@ export default function App() {
           onPointerDown={(e) => {
             if (e.button !== 0) return;
             e.preventDefault();
-            e.currentTarget.setPointerCapture(e.pointerId);
+            latestLeftPctRef.current = leftPct;
+            isDraggingSplitRef.current = true;
             setIsDraggingSplit(true);
+            e.currentTarget.setPointerCapture(e.pointerId);
           }}
           onPointerMove={(e) => {
-            if (!isDraggingSplit) return;
+            if (!isDraggingSplitRef.current) return;
             const container = splitContainerRef.current;
             if (!container) return;
             const rect = container.getBoundingClientRect();
-            const pct = ((e.clientX - rect.left) / rect.width) * 100;
-            setLeftPct(Math.max(20, Math.min(78, pct)));
+            const rawPct = ((e.clientX - rect.left) / rect.width) * 100;
+            const clamped = clampLeftPct(rawPct, rect.width);
+            latestLeftPctRef.current = clamped;
+            setLeftPct(clamped);
           }}
           onPointerUp={(e) => {
-            if (!isDraggingSplit) return;
+            if (!isDraggingSplitRef.current) return;
+            const finalPct = latestLeftPctRef.current;
+            isDraggingSplitRef.current = false;
+            setIsDraggingSplit(false);
             if (e.currentTarget.hasPointerCapture(e.pointerId)) {
               e.currentTarget.releasePointerCapture(e.pointerId);
             }
-            setIsDraggingSplit(false);
-            setAndPersistLeftPct(leftPct);
+            setAndPersistLeftPct(finalPct);
           }}
-          onLostPointerCapture={() => setIsDraggingSplit(false)}
-          onPointerCancel={() => setIsDraggingSplit(false)}
+          onLostPointerCapture={() => {
+            if (!isDraggingSplitRef.current) return;
+            const finalPct = latestLeftPctRef.current;
+            isDraggingSplitRef.current = false;
+            setIsDraggingSplit(false);
+            setAndPersistLeftPct(finalPct);
+          }}
+          onPointerCancel={() => {
+            isDraggingSplitRef.current = false;
+            setIsDraggingSplit(false);
+          }}
           onDoubleClick={() => setAndPersistLeftPct(50)}
           onKeyDown={(e) => {
             if (e.key === 'ArrowLeft') {

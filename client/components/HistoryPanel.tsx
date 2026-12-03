@@ -370,9 +370,11 @@ export const HistoryPanel: React.FC<HistoryPanelProps> = ({
           }
         >
           {loading ? (
-            <div className="text-center py-6 text-slate-400">Loading edit history…</div>
+            <div className="col-span-full text-center py-6 text-slate-400">
+              Loading edit history…
+            </div>
           ) : versions.length === 0 ? (
-            <div className="text-center py-6 text-slate-400">
+            <div className="col-span-full text-center py-6 text-slate-400">
               No revisions match this filter yet.
             </div>
           ) : (
