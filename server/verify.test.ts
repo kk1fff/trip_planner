@@ -1,0 +1,249 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  formatMinutes,
+  projectBlockSegments,
+  projectHotel,
+  resolveTransitionEndpoints,
+  utcMsToZonedParts,
+  zonedLocalToUtcMs,
+} from '../shared/timezone.js';
+import type { DayHotel, Project, TripBlock } from '../shared/types.js';
+
+test('IANA timezone conversion and midnight block splitting', () => {
+  const startUtc = zonedLocalToUtcMs('2026-05-14', 9 * 60, 'Asia/Tokyo');
+  const endUtc = zonedLocalToUtcMs('2026-05-14', 18 * 60, 'Asia/Tokyo');
+
+  const tokyoParts = utcMsToZonedParts(startUtc, 'Asia/Tokyo');
+  assert.equal(tokyoParts.dateStr, '2026-05-14');
+  assert.equal(tokyoParts.minutes, 9 * 60);
+
+  const laStart = utcMsToZonedParts(startUtc, 'America/Los_Angeles');
+  assert.equal(laStart.dateStr, '2026-05-13');
+  assert.equal(laStart.minutes, 17 * 60);
+
+  const block: TripBlock = {
+    id: 'blk_test',
+    projectId: 'proj_1',
+    kind: 'activity',
+    startUtc,
+    endUtc,
+    topic: 'Full Day Tour',
+    location: 'Tokyo',
+    address: '',
+    lat: 35.68,
+    lng: 139.76,
+    category: 'sightseeing',
+    travelMode: 'transit',
+    durationText: '',
+    costEstimate: '',
+    notes: '',
+    updatedBy: 'user',
+    createdAt: '',
+    updatedAt: '',
+  };
+
+  const tokyoSegs = projectBlockSegments(block, 'Asia/Tokyo');
+  assert.equal(tokyoSegs.length, 1);
+  assert.equal(tokyoSegs[0].dateStr, '2026-05-14');
+  assert.equal(tokyoSegs[0].part, 'single');
+
+  const laSegs = projectBlockSegments(block, 'America/Los_Angeles');
+  assert.equal(laSegs.length, 2);
+  assert.equal(laSegs[0].dateStr, '2026-05-13');
+  assert.equal(laSegs[0].startMin, 17 * 60);
+  assert.equal(laSegs[0].endMin, 1440);
+  assert.equal(laSegs[0].part, 'start');
+  assert.equal(laSegs[1].dateStr, '2026-05-14');
+  assert.equal(laSegs[1].startMin, 0);
+  assert.equal(laSegs[1].endMin, 2 * 60);
+  assert.equal(laSegs[1].part, 'cont');
+});
+
+test('Late-night block after 23:45 clamps cleanly to 1440 (24:00)', () => {
+  const startUtc = zonedLocalToUtcMs('2026-05-14', 23 * 60 + 50, 'Asia/Tokyo');
+  const endUtc = zonedLocalToUtcMs('2026-05-14', 24 * 60, 'Asia/Tokyo');
+  const lateBlock: TripBlock = {
+    id: 'blk_late',
+    projectId: 'proj_1',
+    kind: 'activity',
+    startUtc,
+    endUtc,
+    topic: 'Late Arrival',
+    location: 'Tokyo',
+    address: '',
+    lat: null,
+    lng: null,
+    category: 'other',
+    travelMode: 'transit',
+    durationText: '',
+    costEstimate: '',
+    notes: '',
+    updatedBy: 'user',
+    createdAt: '',
+    updatedAt: '',
+  };
+
+  const segs = projectBlockSegments(lateBlock, 'Asia/Tokyo');
+  assert.equal(segs.length, 1);
+  assert.equal(segs[0].startMin, 1430);
+  assert.equal(segs[0].endMin, 1440);
+  assert.equal(formatMinutes(segs[0].endMin), '24:00');
+});
+
+test('Hotel timezone boundary policies (follow-tz vs pin-local)', () => {
+  const departUtc = zonedLocalToUtcMs('2026-05-14', 8 * 60 + 30, 'Asia/Tokyo');
+  const hotel: DayHotel = {
+    id: 'htl_1',
+    projectId: 'proj_1',
+    slot: 'start',
+    localDate: '2026-05-14',
+    localTimezone: 'Asia/Tokyo',
+    localTime: '08:30',
+    instantUtc: departUtc,
+    name: 'Shinjuku Granbell',
+    location: 'Shinjuku, Tokyo',
+    address: '',
+    lat: 35.695,
+    lng: 139.704,
+    notes: '',
+    updatedAt: '',
+  };
+
+  const shifted = projectHotel(hotel, 'America/Los_Angeles', 'follow-tz');
+  assert.equal(shifted.displayDate, '2026-05-13');
+  assert.match(shifted.displayTime, /16:30/);
+
+  const pinned = projectHotel(hotel, 'America/Los_Angeles', 'pin-local');
+  assert.equal(pinned.displayDate, '2026-05-14');
+  assert.match(pinned.displayTime, /08:30/);
+});
+
+test('Multi-day Transition endpoints resolve to each day’s Start/End hotels instead of leaking across days', () => {
+  const project: Project = {
+    id: 'proj_1',
+    sessionId: 'sess_test',
+    name: 'Tokyo to Kyoto',
+    description: '',
+    homeTimezone: 'Asia/Tokyo',
+    dates: ['2026-05-14', '2026-05-15'],
+    createdAt: '',
+    updatedAt: '',
+  };
+
+  const hotels: DayHotel[] = [
+    {
+      id: 'htl_d1_start',
+      projectId: 'proj_1',
+      slot: 'start',
+      localDate: '2026-05-14',
+      localTimezone: 'Asia/Tokyo',
+      localTime: '08:30',
+      instantUtc: zonedLocalToUtcMs('2026-05-14', 510, 'Asia/Tokyo'),
+      name: 'Tokyo Hotel',
+      location: 'Shinjuku',
+      address: '',
+      lat: 35.69,
+      lng: 139.7,
+      notes: '',
+      updatedAt: '',
+    },
+    {
+      id: 'htl_d1_end',
+      projectId: 'proj_1',
+      slot: 'end',
+      localDate: '2026-05-14',
+      localTimezone: 'Asia/Tokyo',
+      localTime: '21:00',
+      instantUtc: zonedLocalToUtcMs('2026-05-14', 1260, 'Asia/Tokyo'),
+      name: 'Tokyo Hotel',
+      location: 'Shinjuku',
+      address: '',
+      lat: 35.69,
+      lng: 139.7,
+      notes: '',
+      updatedAt: '',
+    },
+    {
+      id: 'htl_d2_start',
+      projectId: 'proj_1',
+      slot: 'start',
+      localDate: '2026-05-15',
+      localTimezone: 'Asia/Tokyo',
+      localTime: '08:00',
+      instantUtc: zonedLocalToUtcMs('2026-05-15', 480, 'Asia/Tokyo'),
+      name: 'Kyoto Ryokan',
+      location: 'Kyoto',
+      address: '',
+      lat: 35.0,
+      lng: 135.76,
+      notes: '',
+      updatedAt: '',
+    },
+  ];
+
+  const base: Omit<TripBlock, 'id' | 'startUtc' | 'endUtc' | 'topic' | 'kind'> = {
+    projectId: 'proj_1',
+    location: 'Place',
+    address: '',
+    lat: 35.7,
+    lng: 139.7,
+    category: 'sightseeing',
+    travelMode: 'transit',
+    durationText: '',
+    costEstimate: '',
+    notes: '',
+    updatedBy: 'user',
+    createdAt: '',
+    updatedAt: '',
+  };
+
+  const d1Act: TripBlock = {
+    ...base,
+    id: 'blk_d1',
+    kind: 'activity',
+    startUtc: zonedLocalToUtcMs('2026-05-14', 600, 'Asia/Tokyo'),
+    endUtc: zonedLocalToUtcMs('2026-05-14', 720, 'Asia/Tokyo'),
+    topic: 'Senso-ji',
+  };
+  const d1EveningTr: TripBlock = {
+    ...base,
+    id: 'tr_d1_end',
+    kind: 'transition',
+    startUtc: zonedLocalToUtcMs('2026-05-14', 720, 'Asia/Tokyo'),
+    endUtc: zonedLocalToUtcMs('2026-05-14', 765, 'Asia/Tokyo'),
+    topic: 'Back to Hotel',
+  };
+  const d2MorningTr: TripBlock = {
+    ...base,
+    id: 'tr_d2_start',
+    kind: 'transition',
+    startUtc: zonedLocalToUtcMs('2026-05-15', 510, 'Asia/Tokyo'),
+    endUtc: zonedLocalToUtcMs('2026-05-15', 540, 'Asia/Tokyo'),
+    topic: 'Ryokan to Fushimi',
+  };
+  const d2Act: TripBlock = {
+    ...base,
+    id: 'blk_d2',
+    kind: 'activity',
+    startUtc: zonedLocalToUtcMs('2026-05-15', 540, 'Asia/Tokyo'),
+    endUtc: zonedLocalToUtcMs('2026-05-15', 690, 'Asia/Tokyo'),
+    topic: 'Fushimi Inari',
+  };
+
+  const allBlocks = [d1Act, d1EveningTr, d2MorningTr, d2Act];
+
+  // Day 1 evening transition must resolve to Day 1 End Hotel (NOT Day 2 Fushimi Inari!)
+  const d1Res = resolveTransitionEndpoints(project, allBlocks, hotels, d1EveningTr);
+  assert.equal(d1Res.from.label, 'Senso-ji');
+  assert.equal(d1Res.from.source, 'Previous Block');
+  assert.equal(d1Res.to.label, 'Tokyo Hotel');
+  assert.equal(d1Res.to.source, 'Day End Hotel');
+
+  // Day 2 morning transition must resolve from Day 2 Start Hotel (NOT Day 1 Senso-ji!)
+  const d2Res = resolveTransitionEndpoints(project, allBlocks, hotels, d2MorningTr);
+  assert.equal(d2Res.from.label, 'Kyoto Ryokan');
+  assert.equal(d2Res.from.source, 'Day Start Hotel');
+  assert.equal(d2Res.to.label, 'Fushimi Inari');
+  assert.equal(d2Res.to.source, 'Next Block');
+});
