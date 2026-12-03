@@ -12,8 +12,15 @@ import type {
 
 const STORAGE_KEY = 'tripcanvas_session_id';
 
+export function sanitizeClientSessionKey(raw: string | undefined | null): string {
+  return String(raw ?? '')
+    .trim()
+    .replace(/[^a-zA-Z0-9_-]/g, '')
+    .slice(0, 64);
+}
+
 export function generateSessionKey(): string {
-  const bytes = new Uint8Array(4);
+  const bytes = new Uint8Array(16);
   crypto.getRandomValues(bytes);
   const hex = Array.from(bytes)
     .map((b) => b.toString(16).padStart(2, '0'))
@@ -21,36 +28,68 @@ export function generateSessionKey(): string {
   return `sess_${hex}`;
 }
 
+function safeStorageGet(key: string): string | null {
+  try {
+    return localStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+function safeStorageSet(key: string, value: string): void {
+  try {
+    localStorage.setItem(key, value);
+  } catch {
+    // ignore storage errors in private/restricted modes
+  }
+}
+
 export function getInitialSessionKey(): string {
   const params = new URLSearchParams(window.location.search);
-  const fromUrl = params.get('session')?.trim();
+  const fromUrl = sanitizeClientSessionKey(params.get('session'));
   if (fromUrl) {
-    localStorage.setItem(STORAGE_KEY, fromUrl);
+    safeStorageSet(STORAGE_KEY, fromUrl);
+    syncUrlSession(fromUrl);
     return fromUrl;
   }
-  const fromStorage = localStorage.getItem(STORAGE_KEY)?.trim();
+  const fromStorage = sanitizeClientSessionKey(safeStorageGet(STORAGE_KEY));
   if (fromStorage) {
     syncUrlSession(fromStorage);
     return fromStorage;
   }
   const fresh = generateSessionKey();
-  localStorage.setItem(STORAGE_KEY, fresh);
+  safeStorageSet(STORAGE_KEY, fresh);
   syncUrlSession(fresh);
   return fresh;
 }
 
 export function syncUrlSession(sessionId: string): void {
-  localStorage.setItem(STORAGE_KEY, sessionId);
+  const clean = sanitizeClientSessionKey(sessionId);
+  if (!clean) return;
+  safeStorageSet(STORAGE_KEY, clean);
   const url = new URL(window.location.href);
-  url.searchParams.set('session', sessionId);
+  url.searchParams.set('session', clean);
   window.history.replaceState({}, '', url.toString());
 }
 
-async function apiJson<T>(url: string, init?: RequestInit): Promise<T> {
+async function apiJson<T>(url: string, init?: RequestInit, sessionId?: string): Promise<T> {
+  const mergedHeaders: Record<string, string> = {
+    'Content-Type': 'application/json',
+    ...(sessionId ? { 'X-Session-Id': sanitizeClientSessionKey(sessionId) } : {}),
+  };
+
+  if (init?.headers) {
+    const extra = new Headers(init.headers);
+    extra.forEach((v, k) => {
+      mergedHeaders[k] = v;
+    });
+  }
+
   const res = await fetch(url, {
-    headers: { 'Content-Type': 'application/json', ...(init?.headers ?? {}) },
     ...init,
+    headers: mergedHeaders,
   });
+
   if (!res.ok) {
     let msg = `Request failed (${res.status})`;
     try {
@@ -65,8 +104,13 @@ async function apiJson<T>(url: string, init?: RequestInit): Promise<T> {
 }
 
 export function fetchSnapshot(sessionId: string, preferredTz?: string): Promise<AppSnapshot> {
+  const clean = sanitizeClientSessionKey(sessionId);
   const qs = preferredTz ? `?tz=${encodeURIComponent(preferredTz)}` : '';
-  return apiJson<AppSnapshot>(`/api/sessions/${encodeURIComponent(sessionId)}/snapshot${qs}`);
+  return apiJson<AppSnapshot>(
+    `/api/sessions/${encodeURIComponent(clean)}/snapshot${qs}`,
+    undefined,
+    clean
+  );
 }
 
 export function patchSessionState(
@@ -79,10 +123,15 @@ export function patchSessionState(
     activeBlockId?: string | null;
   }
 ): Promise<unknown> {
-  return apiJson(`/api/sessions/${encodeURIComponent(sessionId)}/state`, {
-    method: 'PATCH',
-    body: JSON.stringify(patch),
-  });
+  const clean = sanitizeClientSessionKey(sessionId);
+  return apiJson(
+    `/api/sessions/${encodeURIComponent(clean)}/state`,
+    {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    },
+    clean
+  );
 }
 
 export function createProjectApi(
@@ -96,13 +145,19 @@ export function createProjectApi(
     dates?: string[];
   }
 ): Promise<Project> {
-  return apiJson<Project>(`/api/sessions/${encodeURIComponent(sessionId)}/projects`, {
-    method: 'POST',
-    body: JSON.stringify(input),
-  });
+  const clean = sanitizeClientSessionKey(sessionId);
+  return apiJson<Project>(
+    `/api/sessions/${encodeURIComponent(clean)}/projects`,
+    {
+      method: 'POST',
+      body: JSON.stringify(input),
+    },
+    clean
+  );
 }
 
 export function updateProjectApi(
+  sessionId: string,
   projectId: string,
   patch: {
     name?: string;
@@ -111,19 +166,27 @@ export function updateProjectApi(
     dates?: string[];
   }
 ): Promise<Project> {
-  return apiJson<Project>(`/api/projects/${encodeURIComponent(projectId)}`, {
-    method: 'PATCH',
-    body: JSON.stringify(patch),
-  });
+  return apiJson<Project>(
+    `/api/projects/${encodeURIComponent(projectId)}`,
+    {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    },
+    sessionId
+  );
 }
 
 export function deleteProjectApi(sessionId: string, projectId: string): Promise<void> {
-  return apiJson(`/api/sessions/${encodeURIComponent(sessionId)}/projects/${encodeURIComponent(projectId)}`, {
-    method: 'DELETE',
-  });
+  const clean = sanitizeClientSessionKey(sessionId);
+  return apiJson(
+    `/api/sessions/${encodeURIComponent(clean)}/projects/${encodeURIComponent(projectId)}`,
+    { method: 'DELETE' },
+    clean
+  );
 }
 
 export function createBlockApi(
+  sessionId: string,
   projectId: string,
   input: {
     kind: BlockKind;
@@ -141,13 +204,18 @@ export function createBlockApi(
     notes?: string;
   }
 ): Promise<TripBlock> {
-  return apiJson<TripBlock>(`/api/projects/${encodeURIComponent(projectId)}/blocks`, {
-    method: 'POST',
-    body: JSON.stringify(input),
-  });
+  return apiJson<TripBlock>(
+    `/api/projects/${encodeURIComponent(projectId)}/blocks`,
+    {
+      method: 'POST',
+      body: JSON.stringify(input),
+    },
+    sessionId
+  );
 }
 
 export function updateBlockApi(
+  sessionId: string,
   blockId: string,
   patch: Partial<{
     kind: BlockKind;
@@ -165,19 +233,26 @@ export function updateBlockApi(
     notes: string;
   }>
 ): Promise<TripBlock> {
-  return apiJson<TripBlock>(`/api/blocks/${encodeURIComponent(blockId)}`, {
-    method: 'PATCH',
-    body: JSON.stringify(patch),
-  });
+  return apiJson<TripBlock>(
+    `/api/blocks/${encodeURIComponent(blockId)}`,
+    {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    },
+    sessionId
+  );
 }
 
-export function deleteBlockApi(blockId: string): Promise<void> {
-  return apiJson(`/api/blocks/${encodeURIComponent(blockId)}`, {
-    method: 'DELETE',
-  });
+export function deleteBlockApi(sessionId: string, blockId: string): Promise<void> {
+  return apiJson(
+    `/api/blocks/${encodeURIComponent(blockId)}`,
+    { method: 'DELETE' },
+    sessionId
+  );
 }
 
 export function upsertHotelApi(
+  sessionId: string,
   projectId: string,
   input: {
     slot: HotelSlot;
@@ -192,16 +267,22 @@ export function upsertHotelApi(
     notes?: string;
   }
 ): Promise<DayHotel> {
-  return apiJson<DayHotel>(`/api/projects/${encodeURIComponent(projectId)}/hotels`, {
-    method: 'PUT',
-    body: JSON.stringify(input),
-  });
+  return apiJson<DayHotel>(
+    `/api/projects/${encodeURIComponent(projectId)}/hotels`,
+    {
+      method: 'PUT',
+      body: JSON.stringify(input),
+    },
+    sessionId
+  );
 }
 
-export function deleteHotelApi(hotelId: string): Promise<void> {
-  return apiJson(`/api/hotels/${encodeURIComponent(hotelId)}`, {
-    method: 'DELETE',
-  });
+export function deleteHotelApi(sessionId: string, hotelId: string): Promise<void> {
+  return apiJson(
+    `/api/hotels/${encodeURIComponent(hotelId)}`,
+    { method: 'DELETE' },
+    sessionId
+  );
 }
 
 export interface GeocodeResult {
@@ -241,7 +322,8 @@ export function subscribeSessionEvents(
   onSnapshot: (snap: AppSnapshot, reason?: string) => void,
   onStatus: (connected: boolean) => void
 ): () => void {
-  const url = `/api/events?session=${encodeURIComponent(sessionId)}&tz=${encodeURIComponent(preferredTz)}`;
+  const clean = sanitizeClientSessionKey(sessionId);
+  const url = `/api/events?session=${encodeURIComponent(clean)}&tz=${encodeURIComponent(preferredTz)}`;
   const es = new EventSource(url);
 
   es.onopen = () => onStatus(true);

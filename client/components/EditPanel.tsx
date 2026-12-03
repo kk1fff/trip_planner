@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { ExternalLink, MapPin, Plus, Search, Trash2 } from 'lucide-react';
 import type {
   BlockCategory,
@@ -30,6 +30,7 @@ interface EditPanelProps {
   blocks: TripBlock[];
   hotels: DayHotel[];
   displayTimezone: string;
+  tripRefMs: number;
   selectedNodes: string[];
   target: EditorTarget;
   onChangeTarget: (next: EditorTarget) => void;
@@ -92,12 +93,19 @@ interface EditPanelProps {
   onToggleMapNode: (nodeKey: string) => void;
 }
 
+function buildTzOptions(currentTz: string) {
+  return COMMON_TIMEZONES.some((t) => t.id === currentTz)
+    ? COMMON_TIMEZONES
+    : [{ id: currentTz, label: currentTz }, ...COMMON_TIMEZONES];
+}
+
 export const EditPanel: React.FC<EditPanelProps> = ({
   project,
   projectsCount,
   blocks,
   hotels,
   displayTimezone,
+  tripRefMs,
   selectedNodes,
   target,
   onChangeTarget,
@@ -110,9 +118,10 @@ export const EditPanel: React.FC<EditPanelProps> = ({
   onDeleteProject,
   onToggleMapNode,
 }) => {
-  const dispShort = getTimezoneShortName(displayTimezone);
+  const dispShort = getTimezoneShortName(displayTimezone, tripRefMs);
   const [geocoding, setGeocoding] = useState(false);
   const [geoMessage, setGeoMessage] = useState<string | null>(null);
+  const [formError, setFormError] = useState<string | null>(null);
 
   // Project form state
   const [projName, setProjName] = useState(project.name);
@@ -120,7 +129,7 @@ export const EditPanel: React.FC<EditPanelProps> = ({
   const [projTz, setProjTz] = useState(project.homeTimezone);
   const [newDateVal, setNewDateVal] = useState('');
 
-  // Block form state (for both new & existing)
+  // Block form state
   const [kind, setKind] = useState<'activity' | 'transition'>('activity');
   const [dateStr, setDateStr] = useState(project.dates[0] ?? '2026-05-14');
   const [startTime, setStartTime] = useState('09:00');
@@ -150,9 +159,35 @@ export const EditPanel: React.FC<EditPanelProps> = ({
   const activeHotel =
     target?.type === 'hotel' ? hotels.find((h) => h.id === target.id) ?? null : null;
 
-  // Hydrate form whenever target or displayTimezone changes
+  // Hydrate form ONLY when the target identity, displayTimezone, or the edited item's own updatedAt changes.
+  // Never wipe unsaved typing when unrelated SSE updates (map clicks, other blocks, etc.) arrive!
+  const hydrationKey = useMemo(() => {
+    if (!target) return 'none';
+    if (target.type === 'block') {
+      return `block:${target.id}:${activeBlock?.updatedAt ?? ''}:${displayTimezone}`;
+    }
+    if (target.type === 'hotel') {
+      return `hotel:${target.id}:${activeHotel?.updatedAt ?? ''}`;
+    }
+    if (target.type === 'project') {
+      return `project:${project.id}:${project.updatedAt}`;
+    }
+    if (target.type === 'new-block') {
+      return `new-block:${target.kind}:${target.dateStr}:${target.startMin}`;
+    }
+    return `new-hotel:${target.slot}:${target.localDate}`;
+  }, [
+    target,
+    activeBlock?.updatedAt,
+    activeHotel?.updatedAt,
+    project.id,
+    project.updatedAt,
+    displayTimezone,
+  ]);
+
   useEffect(() => {
     setGeoMessage(null);
+    setFormError(null);
     if (!target) return;
 
     if (target.type === 'project') {
@@ -224,9 +259,13 @@ export const EditPanel: React.FC<EditPanelProps> = ({
       setHotelLng(activeHotel.lng);
       setHotelNotes(activeHotel.notes);
     }
-  }, [target, activeBlock, activeHotel, project, displayTimezone]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [hydrationKey]);
 
-  const handleGeocode = async (query: string, onFound: (r: { lat: number; lng: number; displayName: string }) => void) => {
+  const handleGeocode = async (
+    query: string,
+    onFound: (r: { lat: number; lng: number; displayName: string }) => void
+  ) => {
     if (!query.trim()) return;
     setGeocoding(true);
     setGeoMessage(null);
@@ -246,6 +285,9 @@ export const EditPanel: React.FC<EditPanelProps> = ({
   };
 
   const computeUtcRange = (dStr: string, sStr: string, eStr: string) => {
+    if (!dStr || !sStr || !eStr) {
+      throw new Error('Date, start time, and end time are required.');
+    }
     const sMin = parseTimeToMinutes(sStr);
     const eMin = parseTimeToMinutes(eStr);
     const startUtc = zonedLocalToUtcMs(dStr, sMin, displayTimezone);
@@ -266,6 +308,7 @@ export const EditPanel: React.FC<EditPanelProps> = ({
 
   // 1. Project Settings
   if (target.type === 'project') {
+    const projTzOptions = buildTzOptions(projTz);
     return (
       <div className="bg-white border border-slate-200 rounded-xl overflow-hidden shadow-xs">
         <div className="px-3.5 py-2.5 border-b border-slate-200 flex items-center justify-between">
@@ -276,6 +319,7 @@ export const EditPanel: React.FC<EditPanelProps> = ({
           className="p-3 space-y-2.5 text-xs"
           onSubmit={async (e) => {
             e.preventDefault();
+            setFormError(null);
             await onUpdateProject({
               name: projName,
               description: projDesc,
@@ -287,6 +331,7 @@ export const EditPanel: React.FC<EditPanelProps> = ({
             <label className="block text-slate-500 mb-1">Trip Name</label>
             <input
               type="text"
+              required
               value={projName}
               onChange={(e) => setProjName(e.target.value)}
               className="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 text-xs"
@@ -299,7 +344,7 @@ export const EditPanel: React.FC<EditPanelProps> = ({
               onChange={(e) => setProjTz(e.target.value)}
               className="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 text-xs bg-white"
             >
-              {COMMON_TIMEZONES.map((t) => (
+              {projTzOptions.map((t) => (
                 <option key={t.id} value={t.id}>
                   {t.label}
                 </option>
@@ -362,12 +407,17 @@ export const EditPanel: React.FC<EditPanelProps> = ({
 
   // 2. Day Start / End Hotel Editor
   if (target.type === 'new-hotel' || (target.type === 'hotel' && activeHotel)) {
-    const slot: HotelSlot = activeHotel ? activeHotel.slot : target.type === 'new-hotel' ? target.slot : 'start';
+    const slot: HotelSlot = activeHotel
+      ? activeHotel.slot
+      : target.type === 'new-hotel'
+        ? target.slot
+        : 'start';
     const localDate = activeHotel
       ? activeHotel.localDate
       : target.type === 'new-hotel'
         ? target.localDate
         : project.dates[0];
+    const hotelTzOptions = buildTzOptions(hotelTz);
 
     const buildPayload = () => ({
       slot,
@@ -393,7 +443,11 @@ export const EditPanel: React.FC<EditPanelProps> = ({
           className="p-3 space-y-2.5 text-xs"
           onSubmit={async (e) => {
             e.preventDefault();
-            if (!hotelName.trim()) return;
+            if (!hotelName.trim()) {
+              setFormError('Hotel name is required.');
+              return;
+            }
+            setFormError(null);
             await onSaveHotel(buildPayload(), false);
           }}
         >
@@ -401,6 +455,11 @@ export const EditPanel: React.FC<EditPanelProps> = ({
             Optional lodging anchor for this day. Can differ across days or between morning
             departure and evening arrival.
           </p>
+          {formError && (
+            <div className="p-2 rounded-lg bg-rose-50 border border-rose-200 text-rose-700">
+              {formError}
+            </div>
+          )}
           <div>
             <label className="block text-slate-500 mb-1">Hotel / Place Name</label>
             <input
@@ -459,7 +518,7 @@ export const EditPanel: React.FC<EditPanelProps> = ({
                 onChange={(e) => setHotelTz(e.target.value)}
                 className="w-full px-2 py-1.5 rounded-lg border border-slate-300 text-xs bg-white"
               >
-                {COMMON_TIMEZONES.map((t) => (
+                {hotelTzOptions.map((t) => (
                   <option key={t.id} value={t.id}>
                     {t.label}
                   </option>
@@ -487,7 +546,11 @@ export const EditPanel: React.FC<EditPanelProps> = ({
               <button
                 type="button"
                 onClick={async () => {
-                  if (!hotelName.trim()) return;
+                  if (!hotelName.trim()) {
+                    setFormError('Hotel name is required.');
+                    return;
+                  }
+                  setFormError(null);
                   await onSaveHotel(buildPayload(), true);
                 }}
                 className="px-2.5 py-1.5 rounded-lg bg-slate-100 border border-slate-300 text-slate-700 font-medium hover:bg-slate-200 cursor-pointer"
@@ -533,12 +596,20 @@ export const EditPanel: React.FC<EditPanelProps> = ({
 
   const handleSubmitBlock = async (e: React.FormEvent) => {
     e.preventDefault();
-    const { startUtc, endUtc } = computeUtcRange(dateStr, startTime, endTime);
+    setFormError(null);
+    let range: { startUtc: number; endUtc: number };
+    try {
+      range = computeUtcRange(dateStr, startTime, endTime);
+    } catch (err) {
+      setFormError((err as Error).message);
+      return;
+    }
+
     if (isNew) {
       await onCreateBlock({
         kind,
-        startUtc,
-        endUtc,
+        startUtc: range.startUtc,
+        endUtc: range.endUtc,
         topic: topic.trim() || (isTransition ? 'Transition' : 'New Activity'),
         location: isTransition ? '' : location.trim(),
         address: isTransition ? '' : address.trim(),
@@ -552,8 +623,8 @@ export const EditPanel: React.FC<EditPanelProps> = ({
       });
     } else if (activeBlock) {
       await onUpdateBlock(activeBlock.id, {
-        startUtc,
-        endUtc,
+        startUtc: range.startUtc,
+        endUtc: range.endUtc,
         topic: topic.trim() || activeBlock.topic,
         location: location.trim(),
         address: address.trim(),
@@ -586,6 +657,12 @@ export const EditPanel: React.FC<EditPanelProps> = ({
       </div>
 
       <form className="p-3 space-y-2.5 text-xs" onSubmit={handleSubmitBlock}>
+        {formError && (
+          <div className="p-2 rounded-lg bg-rose-50 border border-rose-200 text-rose-700">
+            {formError}
+          </div>
+        )}
+
         {isNew && (
           <div className="grid grid-cols-2 gap-1.5">
             <button
@@ -619,7 +696,9 @@ export const EditPanel: React.FC<EditPanelProps> = ({
             {transitionEndpoints ? (
               <>
                 <div className="flex items-center justify-between gap-2">
-                  <span className="text-indigo-700/80">From ({transitionEndpoints.from.source}):</span>
+                  <span className="text-indigo-700/80">
+                    From ({transitionEndpoints.from.source}):
+                  </span>
                   <span className="font-semibold text-indigo-950 truncate">
                     {transitionEndpoints.from.label}
                   </span>
@@ -653,12 +732,13 @@ export const EditPanel: React.FC<EditPanelProps> = ({
           </div>
         )}
 
-        {/* Date + Start/End Time (interpreted in Display Timezone) */}
+        {/* Date + Start/End Time */}
         <div className="grid grid-cols-3 gap-2">
           <div>
             <label className="block text-slate-500 mb-1">Date ({dispShort})</label>
             <input
               type="date"
+              required
               value={dateStr}
               onChange={(e) => setDateStr(e.target.value)}
               className="w-full px-1.5 py-1.5 rounded-lg border border-slate-300 text-xs"
@@ -668,6 +748,7 @@ export const EditPanel: React.FC<EditPanelProps> = ({
             <label className="block text-slate-500 mb-1">Start</label>
             <input
               type="time"
+              required
               value={startTime}
               onChange={(e) => setStartTime(e.target.value)}
               className="w-full px-1.5 py-1.5 rounded-lg border border-slate-300 text-xs"
@@ -677,6 +758,7 @@ export const EditPanel: React.FC<EditPanelProps> = ({
             <label className="block text-slate-500 mb-1">End</label>
             <input
               type="time"
+              required
               value={endTime}
               onChange={(e) => setEndTime(e.target.value)}
               className="w-full px-1.5 py-1.5 rounded-lg border border-slate-300 text-xs"
