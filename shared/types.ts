@@ -7,6 +7,24 @@ export type BlockCategory =
   | 'hotel'
   | 'other';
 
+export type PlaceType =
+  | 'restaurant'
+  | 'cafe'
+  | 'shop'
+  | 'activity'
+  | 'sight'
+  | 'other';
+
+/** A mini-place to visit while at a block's location (store, restaurant, ...). */
+export interface BlockPlace {
+  id: string;
+  type: PlaceType;
+  title: string;
+  address: string;
+  lat: number | null;
+  lng: number | null;
+}
+
 export type TravelMode = 'transit' | 'walking' | 'driving' | 'bicycling';
 
 export type HotelSlot = 'start' | 'end';
@@ -42,6 +60,8 @@ export interface TripBlock {
   durationText: string;
   costEstimate: string;
   notes: string;
+  /** Ordered mini-places to visit at this block's location (activity blocks). */
+  places: BlockPlace[];
   updatedBy: VersionActor;
   createdAt: string;
   updatedAt: string;

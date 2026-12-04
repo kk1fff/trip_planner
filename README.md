@@ -18,6 +18,7 @@ A self-contained, single-folder web-based trip planner designed for live collabo
 - **MCP Server (`/mcp` Streamable HTTP)**:
   - Live Server-Sent Events (SSE) push every MCP mutation straight to the browser UI.
   - Tools: `get_session_info`, `get_active_context`, `get_map_snapshot`, `get_project_plan`, `create_block`, `augment_block`, `delete_block`, `set_day_hotel`, `remove_day_hotel`, `build_full_plan`.
+  - `create_block`, `augment_block` (`places` replaces, `addPlaces` appends) and `build_full_plan` accept an ordered `places` list (stores, restaurants, things to do) for activity blocks; places show in the editor and as small map markers when only that block is selected.
 
 ## Quick Start (Local)
 

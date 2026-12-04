@@ -1,6 +1,7 @@
 import type {
   AppSnapshot,
   BlockCategory,
+  BlockPlace,
   BlockKind,
   DayHotel,
   HotelSlot,
@@ -268,6 +269,7 @@ export function createBlockApi(
     durationText?: string;
     costEstimate?: string;
     notes?: string;
+    places?: BlockPlace[];
   }
 ): Promise<TripBlock> {
   return apiJson<TripBlock>(`${proj(projectId)}/blocks`, {
@@ -293,6 +295,7 @@ export function updateBlockApi(
     durationText: string;
     costEstimate: string;
     notes: string;
+    places: BlockPlace[];
     action: 'update_block' | 'move_block' | 'resize_block';
   }>
 ): Promise<TripBlock> {
