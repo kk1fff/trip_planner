@@ -1,0 +1,55 @@
+name: test
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+concurrency:
+  group: test-${{ github.ref }}
+  # cancel superseded PR runs, but never a run on main (every commit keeps a recorded result)
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+permissions:
+  contents: read
+
+jobs:
+  unit:
+    name: typecheck + unit/integration tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+
+  e2e:
+    name: containerised e2e (Playwright)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: Playwright version pins agree (package.json, Dockerfile, lockfile)
+        run: ./e2e/check-versions.sh
+      - name: Typecheck the e2e suite inside the runner image
+        run: |
+          docker compose -f docker-compose.e2e.yml build e2e
+          docker compose -f docker-compose.e2e.yml run --rm --no-deps e2e npx tsc -p /work/tsconfig.json
+      # Visual baselines are produced in this same pinned image, so they match byte-for-byte on CI.
+      - name: Run e2e (main suite + restart/persistence phases)
+        run: ./e2e/run.sh
+      - name: Upload reports, traces and screenshot diffs
+        if: ${{ !cancelled() && failure() || cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-out
+          path: |
+            e2e/out/report*
+            e2e/out/results*
+          if-no-files-found: ignore
+          retention-days: 7

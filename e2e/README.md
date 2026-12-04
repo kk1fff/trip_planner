@@ -43,3 +43,7 @@ Reports and traces land in `e2e/out/` (`out/report/index.html`).
 - The client never calls `/api/osrm-route` (`fetchOsrmRouteApi` is unused), so the in-app route is a straight dashed line; the endpoint is covered by `server/api.test.ts` only.
 - `map-route › day selector focuses the map…` is `test.fixme`: under parallel load the day-2 pin sometimes isn't centred after switching days (suspected map/day-focus race, see the comment in the spec).
 - `--update` / `--update-missing` (like any extra args) skip the persistence phases.
+
+## Visual baselines: CI is canonical
+Baselines are generated in the pinned Playwright image, but Docker Desktop on Apple Silicon runs it as arm64 while CI runs amd64. Chromium text rendering can differ slightly between the two; `maxDiffPixelRatio: 0.002` absorbs the current differences (the baselines were created on arm64 and pass on CI).
+If a new or regenerated baseline passes locally but fails on CI, regenerate it on amd64 (`platform: linux/amd64` on the `e2e` service, or `docker compose ... run --platform linux/amd64`) and commit that; do not loosen the tolerance.
