@@ -65,7 +65,7 @@ export type Api = {
 };
 
 function api(request: APIRequestContext): Api {
-  const json = async (res: Awaited<ReturnType<APIRequestContext['get']>>) => {
+  const json = async (res: Awaited<ReturnType<APIRequestContext['get']>>): Promise<any> => {
     expect(res.ok(), `${res.url()} -> ${res.status()}`).toBeTruthy();
     return res.json();
   };

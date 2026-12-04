@@ -38,3 +38,13 @@ docker compose up --build
 
 - Web UI & MCP endpoint (single port): `http://localhost:3001` and `http://localhost:3001/mcp`
 - SQLite data persists in `./data/trip_planner.db`.
+
+## Testing
+
+```bash
+npm run typecheck     # client + server types
+npm test              # unit/integration: REST, MCP tools, SSE, auth, geo proxies, shared + client logic
+npm run test:e2e      # containerised Playwright suite (needs Docker) — see e2e/README.md
+```
+
+CI (`.github/workflows/test.yml`) runs all three on every PR and on `main`; failed e2e runs upload traces and screenshot diffs.

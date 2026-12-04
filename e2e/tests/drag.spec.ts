@@ -63,7 +63,7 @@ test('dragging the bottom handle resizes a block', async ({ page, api }) => {
   const resized = versions0.find((v: { action: string }) => v.action === 'resize_block');
   const stored = (await (await page.request.get(`/api/projects/${p.id}/versions/${resized.id}`)).json()).snapshot.blocks.find((b: { id: string }) => b.id === blk.id);
   expect(stored.startUtc).toBe(jst('2026-04-01', '10:00'));
-  expect(stored.endUtc).toBe(jst('2026-04-01', shownEnd), 'server end matches what the grid shows');
+  expect(stored.endUtc, 'server end matches what the grid shows').toBe(jst('2026-04-01', shownEnd));
   const versions = await api.get(`/api/projects/${p.id}/versions?blockId=${blk.id}`);
   expect(versions.some((v: { action: string }) => v.action === 'resize_block')).toBe(true);
 });
