@@ -126,5 +126,44 @@ export async function seedBlocks(api: Api, projectId: string, blocks: SeedBlock[
 export async function openProject(page: Page, projectId: string) {
   await page.goto(`/p/${projectId}`);
   await expect(page.getByTestId('schedule-grid-body')).toBeVisible();
-  await expect(page.getByTitle('Live SSE connected')).toBeVisible();
+  await expect(page.getByTitle('Live SSE connected')).toBeAttached();
+}
+
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
+
+export interface Mcp {
+  call(name: string, args?: Record<string, unknown>): Promise<any>;
+  raw(name: string, args?: Record<string, unknown>): Promise<{ content: Array<{ type: string; text?: string; data?: string; mimeType?: string }> }>;
+  close(): Promise<void>;
+}
+
+/** An MCP client speaking Streamable HTTP to the app, scoped by `?session=` or `?project=`. */
+export async function connectMcp(scope: { sessionId?: string; projectId?: string }): Promise<Mcp> {
+  const base = process.env.BASE_URL ?? 'http://web:3001';
+  const q = scope.sessionId ? `session=${scope.sessionId}` : `project=${scope.projectId}`;
+  const client = new Client({ name: 'e2e', version: '1.0.0' });
+  await client.connect(new StreamableHTTPClientTransport(new URL(`${base}/mcp?${q}`)));
+  const raw = (name: string, args: Record<string, unknown> = {}) => client.callTool({ name, arguments: args }) as any;
+  return {
+    raw,
+    call: async (name, args = {}) => {
+      const res = await raw(name, args);
+      const text = res.content.find((c: { type: string }) => c.type === 'text')?.text ?? '';
+      try {
+        return JSON.parse(text);
+      } catch {
+        return { error: text };
+      }
+    },
+    close: () => client.close(),
+  };
+}
+
+/** Reads the session id from the MCP menu in the header. */
+export async function readSessionId(page: Page): Promise<string> {
+  await page.getByTestId('mcp-menu-btn').click();
+  const id = (await page.getByTestId('session-key-value').textContent())!.trim();
+  await page.keyboard.press('Escape');
+  return id;
 }

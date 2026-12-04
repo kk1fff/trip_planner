@@ -22,3 +22,23 @@ Reports and traces land in `e2e/out/` (`out/report/index.html`).
 - Never name a compose host `app`/`dev`: Chromium HSTS-preloads those TLDs and forces https.
 - The `page` fixture fails a test if the browser calls any third-party host directly.
 - Use the `data-testid` hooks already in the client; add one rather than using brittle CSS selectors.
+
+## What is covered
+| spec | scenario |
+|---|---|
+| `smoke` | landing → new project → HttpOnly session cookie, grid + map, seeded visual baseline |
+| `blocks` / `drag` / `timezone` / `lanes` / `transitions-hotels` | schedule grid: CRUD, undo/redo, drag + resize, tz re-projection, overlap lanes + duration chips, transitions + hotel shading |
+| `map-route` | ordered multi-select numbering, route line, reverse/clear, Google Maps launcher URL, day focus |
+| `draw-map` | freehand strokes synced to the server; MCP agent receives strokes + a JPEG of the map |
+| `finder` | find-by-location through the mocked geocoder, day ranking, draft preview keep/revert |
+| `history` | agent vs human revisions, checkpoints, preview/restore, branch into an independent project |
+| `mcp-live` | MCP client (Streamable HTTP) edits appear live in the open browser; agent sees ordered selection; project vs session scope; cross-project guard |
+| `collab-isolation` | two browsers on one project (independent sessions/timezones, live sync); project cookie not replayable; delete ejects open browsers |
+| `persistence` | two phases (`E2E_PHASE=before/after`) with a `web` container restart in between: data, history, session cookie and MCP session survive |
+| `layout.mobile` | Pixel 7 layout (bottom bar, no overflow, tools toggle) with baselines |
+
+`run.sh` runs the whole suite and then the persistence phases; passing extra args (a spec name, `-g ...`) skips the persistence phases.
+
+## Known product observations
+- The client never calls `/api/osrm-route` (`fetchOsrmRouteApi` is unused), so the in-app route is a straight dashed line; the endpoint is covered by `server/api.test.ts` only.
+- `map-route › day selector focuses the map…` is `test.fixme`: under parallel load the day-2 pin sometimes isn't centred after switching days (suspected map/day-focus race, see the comment in the spec).
