@@ -1636,7 +1636,7 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
                               return;
                             onDoubleClickBlock?.(b);
                           }}
-                          style={{ top: top + topOffset, height, ...laneStyle(laneLayout.info.get(`${b.id}_${seg.part}_${seg.dateStr}`)) }}
+                          style={{ top: top + topOffset, height, ...laneStyle(laneLayout.info.get(`${b.id}_${seg.part}_${seg.dateStr}`), reserveFor(seg)) }}
                           className={`schedule-block-draggable lane-block absolute ${radiusClass} border px-2 py-px ${
                             readOnly ? '' : 'cursor-grab active:cursor-grabbing'
                           } overflow-hidden transition bg-indigo-100 text-indigo-950 ${
