@@ -285,6 +285,9 @@ export const MapPanel: React.FC<MapPanelProps> = ({
   const [drawMode, setDrawMode] = useState<DrawMode>('idle');
   const [drawColor, setDrawColor] = useState<string>(DRAW_COLORS[0].hex);
   const [drawings, setDrawings] = useState<MapDrawingStroke[]>([]);
+  const [snapshotSyncStatus, setSnapshotSyncStatus] = useState<
+    'idle' | 'syncing' | 'synced' | 'error'
+  >('idle');
   const drawingsRef = useRef<MapDrawingStroke[]>(drawings);
   drawingsRef.current = drawings;
   const drawModeRef = useRef<DrawMode>(drawMode);
@@ -548,7 +551,8 @@ export const MapPanel: React.FC<MapPanelProps> = ({
     const h = container.clientHeight;
     if (w < 40 || h < 40) return;
 
-    const scale = Math.min(1, 1024 / w, 1024 / h);
+    // Keep snapshot compact (< 650 KB) so reverse proxies (1 MB default body limit) never return 413
+    const scale = Math.min(1, 960 / w, 960 / h);
     const outW = Math.max(1, Math.round(w * scale));
     const outH = Math.max(1, Math.round(h * scale));
 
@@ -773,8 +777,27 @@ export const MapPanel: React.FC<MapPanelProps> = ({
     }
 
     let dataUrl = '';
+    let finalW = outW;
+    let finalH = outH;
     try {
-      dataUrl = canvas.toDataURL('image/png');
+      // Encode as compact JPEG (typically 100–250 KB vs 1.2–2 MB for PNG) so it stays well under 1 MB reverse-proxy limits
+      dataUrl = canvas.toDataURL('image/jpeg', 0.82);
+      if (dataUrl.length > 620_000) {
+        dataUrl = canvas.toDataURL('image/jpeg', 0.65);
+      }
+      if (dataUrl.length > 680_000) {
+        const downScale = Math.min(1, 640 / outW, 640 / outH);
+        const smallCanvas = document.createElement('canvas');
+        finalW = Math.max(1, Math.round(outW * downScale));
+        finalH = Math.max(1, Math.round(outH * downScale));
+        smallCanvas.width = finalW;
+        smallCanvas.height = finalH;
+        const sCtx = smallCanvas.getContext('2d');
+        if (sCtx) {
+          sCtx.drawImage(canvas, 0, 0, finalW, finalH);
+          dataUrl = smallCanvas.toDataURL('image/jpeg', 0.62);
+        }
+      }
     } catch {
       return;
     }
@@ -787,11 +810,15 @@ export const MapPanel: React.FC<MapPanelProps> = ({
     const neWrapped = bounds.getNorthEast().wrap();
     const spansFullWorld = Math.abs(bounds.getEast() - bounds.getWest()) >= 360;
 
-    void uploadMapSnapshotApi(sessionIdRef.current, {
-      projectId: projectIdRef.current,
+    setSnapshotSyncStatus('syncing');
+    const targetSessionId = sessionIdRef.current;
+    const targetProjectId = projectIdRef.current;
+
+    void uploadMapSnapshotApi(targetSessionId, {
+      projectId: targetProjectId,
       imageBase64: dataUrl,
-      width: outW,
-      height: outH,
+      width: finalW,
+      height: finalH,
       zoom,
       center: { lat: clampLat(wrappedCenter.lat), lng: clampLng(wrappedCenter.lng) },
       bounds: {
@@ -801,9 +828,18 @@ export const MapPanel: React.FC<MapPanelProps> = ({
         west: spansFullWorld ? -180 : clampLng(swWrapped.lng),
       },
       drawings: drawingsRef.current,
-    }).catch(() => {
-      // best-effort background snapshot sync for MCP
-    });
+    })
+      .then(() => {
+        if (sessionIdRef.current === targetSessionId && projectIdRef.current === targetProjectId) {
+          setSnapshotSyncStatus('synced');
+        }
+      })
+      .catch((err) => {
+        console.warn('TripCanvas map snapshot sync failed:', err);
+        if (sessionIdRef.current === targetSessionId && projectIdRef.current === targetProjectId) {
+          setSnapshotSyncStatus('error');
+        }
+      });
   }, []);
 
   const scheduleSnapshotSync = useCallback(
@@ -832,6 +868,7 @@ export const MapPanel: React.FC<MapPanelProps> = ({
     setDrawings([]);
     setDrawMode('idle');
     setLastClickedDate(null);
+    setSnapshotSyncStatus('idle');
 
     if (readOnly) {
       drawingsReadyRef.current = true;
@@ -1022,7 +1059,7 @@ export const MapPanel: React.FC<MapPanelProps> = ({
     }
 
     if (drawingsReadyRef.current) {
-      scheduleSnapshotSync(450);
+      scheduleSnapshotSync(250);
     }
   }, [drawings, scheduleSnapshotSync]);
 
@@ -1700,11 +1737,31 @@ export const MapPanel: React.FC<MapPanelProps> = ({
           </button>
         </div>
 
-        {/* Floating Bottom-Left Zoom Level Badge */}
-        <div className="absolute bottom-2.5 left-2.5 z-20 flex items-center gap-1.5 pointer-events-none">
-          <span className="px-2 py-0.5 rounded bg-white/95 border border-slate-200 text-[11px] font-mono text-slate-700 shadow-xs">
+        {/* Floating Bottom-Left Zoom Level & Snapshot Sync Status Badge */}
+        <div className="absolute bottom-2.5 left-2.5 z-20 flex items-center gap-1.5">
+          <span className="px-2 py-0.5 rounded bg-white/95 border border-slate-200 text-[11px] font-mono text-slate-700 shadow-xs pointer-events-none">
             Zoom {zoomLevel}
           </span>
+          {!readOnly && snapshotSyncStatus === 'error' && (
+            <button
+              type="button"
+              onClick={() => captureAndSyncSnapshot()}
+              title="Map snapshot failed to sync to MCP — click to retry"
+              className="px-2 py-0.5 rounded bg-rose-50 border border-rose-300 text-[11px] font-medium text-rose-700 hover:bg-rose-100 shadow-xs cursor-pointer"
+            >
+              MCP sync failed · Retry
+            </button>
+          )}
+          {!readOnly && drawings.length > 0 && snapshotSyncStatus === 'syncing' && (
+            <span className="px-2 py-0.5 rounded bg-blue-50/95 border border-blue-200 text-[11px] font-medium text-blue-700 shadow-xs pointer-events-none">
+              Syncing to MCP…
+            </span>
+          )}
+          {!readOnly && drawings.length > 0 && snapshotSyncStatus === 'synced' && (
+            <span className="px-2 py-0.5 rounded bg-emerald-50/95 border border-emerald-200 text-[11px] font-medium text-emerald-700 shadow-xs pointer-events-none">
+              Synced to MCP
+            </span>
+          )}
         </div>
 
         {/* Floating Bottom-Right Expandable Map Drawing Toolbox (No Pan button — Pan is default) */}

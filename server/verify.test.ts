@@ -466,10 +466,14 @@ test('Session map snapshots persist per-project drawings, enforce PNG/size valid
     assert.equal(saved.drawings[0].points.length, 2);
     assert.equal(saved.drawings[1].color, '#ef4444'); // sanitized fallback
 
-    // Per-project snapshot isolation within same session
-    dbMod.upsertSessionMapSnapshot(sessA.sessionId, {
+    // Per-project snapshot isolation within same session (also verifies JPEG snapshot support!)
+    const tinyJpegB64 = Buffer.from([
+      0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01, 0xff, 0xd9,
+    ]).toString('base64');
+
+    const savedA2 = dbMod.upsertSessionMapSnapshot(sessA.sessionId, {
       projectId: projA2,
-      imageBase64: tinyPngB64,
+      imageBase64: `data:image/jpeg;base64,${tinyJpegB64}`,
       width: 640,
       height: 480,
       zoom: 11,
@@ -486,10 +490,13 @@ test('Session map snapshots persist per-project drawings, enforce PNG/size valid
         },
       ],
     });
+    assert.equal(savedA2.mimeType, 'image/jpeg');
 
     const fetchedA1 = dbMod.getSessionMapSnapshot(sessA.sessionId, projA1);
     const fetchedA2 = dbMod.getSessionMapSnapshot(sessA.sessionId, projA2);
     assert.ok(fetchedA1 && fetchedA2);
+    assert.equal(fetchedA1.mimeType, 'image/png');
+    assert.equal(fetchedA2.mimeType, 'image/jpeg');
     assert.equal(fetchedA1.drawings.length, 2);
     assert.equal(fetchedA2.drawings.length, 1);
     assert.equal(fetchedA2.drawings[0].id, 'kyoto_stroke');
@@ -639,11 +646,14 @@ test('Session map snapshots persist per-project drawings, enforce PNG/size valid
         projectId: string;
         sessionId?: string;
         project: { id: string; sessionId?: string };
+        mapSnapshot?: { available: boolean; drawingCount: number };
       };
       assert.equal(planJson.mode, 'project-direct');
       assert.equal(planJson.projectId, projA2);
       assert.equal(planJson.sessionId, undefined);
       assert.equal(planJson.project.sessionId, undefined);
+      assert.equal(planJson.mapSnapshot?.available, true);
+      assert.equal(planJson.mapSnapshot?.drawingCount, 1);
 
       // Passing ANY sessionId (even the real owner!) in pure Project-Direct mode is uniformly rejected (no oracle)
       const oracleRes = await projClient.callTool({
@@ -742,9 +752,14 @@ test('Session map snapshots persist per-project drawings, enforce PNG/size valid
         name: 'get_map_snapshot',
         arguments: {},
       });
-      const directParts = directSnapRes.content as Array<{ type: string; text?: string }>;
+      const directParts = directSnapRes.content as Array<{
+        type: string;
+        mimeType?: string;
+        text?: string;
+      }>;
       assert.equal(directParts.length, 2);
       assert.equal(directParts[0].type, 'image');
+      assert.equal(directParts[0].mimeType, 'image/jpeg');
       assert.match(directParts[1].text ?? '', /kyoto_stroke/);
 
       // Cannot target projA1 from projA2-scoped server
@@ -876,7 +891,7 @@ test('Session map snapshots persist per-project drawings, enforce PNG/size valid
           bounds: { north: 35.75, south: 35.61, east: 139.85, west: 139.68 },
           drawings: [],
         }),
-      /Invalid or oversized PNG snapshot payload/
+      /Invalid or oversized PNG\/JPEG snapshot payload/
     );
 
     // Oversized base64 payload must throw
@@ -892,7 +907,7 @@ test('Session map snapshots persist per-project drawings, enforce PNG/size valid
           bounds: { north: 35.75, south: 35.61, east: 139.85, west: 139.68 },
           drawings: [],
         }),
-      /Invalid or oversized PNG snapshot payload/
+      /Invalid or oversized PNG\/JPEG snapshot payload/
     );
 
     // Non-number coordinate must throw instead of coercing null to 0

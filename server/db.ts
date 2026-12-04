@@ -1437,16 +1437,23 @@ const MAX_DRAWING_STROKES = 100;
 const MAX_POINTS_PER_STROKE = 2000;
 const SAFE_COLOR_RE = /^#[0-9a-fA-F]{3,8}$/;
 const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+const JPEG_MAGIC = Buffer.from([0xff, 0xd8, 0xff]);
 
-function isValidPngBase64(b64: string): boolean {
+function detectSnapshotMimeType(b64: string): 'image/png' | 'image/jpeg' | null {
   if (!b64 || b64.length > MAX_SNAPSHOT_BASE64_LEN || !/^[A-Za-z0-9+/=]+$/.test(b64)) {
-    return false;
+    return null;
   }
   try {
     const header = Buffer.from(b64.slice(0, 16), 'base64');
-    return header.length >= 8 && header.subarray(0, 8).equals(PNG_MAGIC);
+    if (header.length >= 8 && header.subarray(0, 8).equals(PNG_MAGIC)) {
+      return 'image/png';
+    }
+    if (header.length >= 3 && header.subarray(0, 3).equals(JPEG_MAGIC)) {
+      return 'image/jpeg';
+    }
+    return null;
   } catch {
-    return false;
+    return null;
   }
 }
 
@@ -1518,9 +1525,12 @@ export function upsertSessionMapSnapshot(
     throw new Error('Project not found in this session.');
   }
 
-  const rawB64 = String(input.imageBase64 ?? '').replace(/^data:image\/png;base64,/, '').trim();
-  if (!isValidPngBase64(rawB64)) {
-    throw new Error('Invalid or oversized PNG snapshot payload.');
+  const rawB64 = String(input.imageBase64 ?? '')
+    .replace(/^data:image\/(png|jpeg|jpg);base64,/, '')
+    .trim();
+  const mimeType = detectSnapshotMimeType(rawB64);
+  if (!mimeType) {
+    throw new Error('Invalid or oversized PNG/JPEG snapshot payload.');
   }
 
   const width = Math.max(1, Math.min(4096, Math.round(Number(input.width) || 0)));
@@ -1570,7 +1580,7 @@ export function upsertSessionMapSnapshot(
     sessionId: session.sessionId,
     projectId: proj.id,
     imageBase64: rawB64,
-    mimeType: 'image/png',
+    mimeType,
     width,
     height,
     zoom,
@@ -1617,11 +1627,14 @@ export function getSessionMapSnapshot(
     // ignore
   }
 
+  const imageBase64 = String(row.image_base64);
+  const mimeType = detectSnapshotMimeType(imageBase64) ?? 'image/png';
+
   return {
     sessionId: String(row.session_id),
     projectId: String(row.project_id),
-    imageBase64: String(row.image_base64),
-    mimeType: 'image/png',
+    imageBase64,
+    mimeType,
     width: Number(row.width),
     height: Number(row.height),
     zoom: Number(row.zoom),
