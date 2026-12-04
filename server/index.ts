@@ -247,7 +247,7 @@ app.patch('/api/blocks/:id', (req, res) => {
       ...req.body,
       updatedBy: req.body?.updatedBy ?? 'user',
     });
-    const allowedBlockActions = new Set(['update_block', 'move_block']);
+    const allowedBlockActions = new Set(['update_block', 'move_block', 'resize_block']);
     const action =
       typeof req.body?.action === 'string' && allowedBlockActions.has(req.body.action)
         ? req.body.action
@@ -395,8 +395,23 @@ app.post('/api/projects/:id/versions/:versionId/restore', (req, res) => {
     return res.status(404).json({ error: 'Project not found' });
   }
   try {
-    const result = restoreProjectVersion(proj.id, req.params.versionId, 'user');
-    broadcastSessionUpdate(proj.sessionId, 'ui:restore_version');
+    const rawAction = req.body?.action;
+    const actionOverride =
+      rawAction === 'undo' || rawAction === 'redo' ? rawAction : 'restore_version';
+    const result = restoreProjectVersion(
+      proj.id,
+      req.params.versionId,
+      'user',
+      actionOverride
+    );
+    broadcastSessionUpdate(
+      proj.sessionId,
+      actionOverride === 'undo'
+        ? 'ui:undo'
+        : actionOverride === 'redo'
+          ? 'ui:redo'
+          : 'ui:restore_version'
+    );
     res.json(result);
   } catch (err) {
     res.status(400).json({ error: (err as Error).message });
@@ -464,7 +479,7 @@ app.post('/api/osrm-route', async (req, res) => {
   res.json(result);
 });
 
-// --- MCP Streamable HTTP Endpoint (/mcp or /mcp?session=<key>) ---
+// --- MCP Streamable HTTP Endpoint (/mcp, /mcp?project=<id>, or /mcp?session=<key>) ---
 app.post('/mcp', async (req, res) => {
   const rawQuerySession =
     typeof req.query.session === 'string'
@@ -472,8 +487,17 @@ app.post('/mcp', async (req, res) => {
       : typeof req.headers['x-session-id'] === 'string'
         ? req.headers['x-session-id']
         : undefined;
+  const rawQueryProject =
+    typeof req.query.project === 'string'
+      ? req.query.project
+      : typeof req.headers['x-project-id'] === 'string'
+        ? req.headers['x-project-id']
+        : undefined;
 
-  const mcpServer = createTripPlannerMcpServer(rawQuerySession);
+  const mcpServer = createTripPlannerMcpServer({
+    sessionId: rawQuerySession,
+    projectId: rawQueryProject,
+  });
   const transport = new StreamableHTTPServerTransport({
     sessionIdGenerator: undefined,
   });

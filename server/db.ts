@@ -1203,7 +1203,8 @@ export function saveProjectCheckpoint(
 export function restoreProjectVersion(
   projectId: string,
   versionId: string,
-  actor: VersionActor = 'user'
+  actor: VersionActor = 'user',
+  actionOverride?: 'restore_version' | 'undo' | 'redo'
 ): { restoredVersion: ProjectVersionSummary; newVersion: ProjectVersionSummary } {
   const target = getProjectVersion(projectId, versionId);
   if (!target) {
@@ -1289,10 +1290,22 @@ export function restoreProjectVersion(
     }
 
     // Non-destructive restore: appends a brand-new version atomically inside the same transaction
+    const resolvedAction =
+      actor === 'agent'
+        ? 'mcp:restore_version'
+        : actionOverride === 'undo' || actionOverride === 'redo'
+          ? actionOverride
+          : 'restore_version';
+    const summaryPrefix =
+      resolvedAction === 'undo'
+        ? `Undid to v${target.versionNum}`
+        : resolvedAction === 'redo'
+          ? `Redid to v${target.versionNum}`
+          : `Restored from v${target.versionNum}`;
     newVersion = recordProjectVersion(projectId, {
       actor,
-      action: actor === 'agent' ? 'mcp:restore_version' : 'restore_version',
-      summary: `Restored from v${target.versionNum}${target.checkpointName ? ` (${target.checkpointName})` : ''}`,
+      action: resolvedAction,
+      summary: `${summaryPrefix}${target.checkpointName ? ` (${target.checkpointName})` : ''}`,
     });
 
     db.exec('COMMIT');

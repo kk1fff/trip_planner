@@ -13,13 +13,16 @@ import {
   Layers,
   Link2,
   Plus,
+  Redo2,
   RefreshCw,
   RotateCcw,
   Route,
   Settings,
+  Undo2,
   User,
   Wifi,
   WifiOff,
+  X,
 } from 'lucide-react';
 import type {
   AppSnapshot,
@@ -67,6 +70,7 @@ import { MapPanel, type ActiveTransitionHighlight } from './components/MapPanel'
 import { EditPanel } from './components/EditPanel';
 import { HistoryPanel, type HistoryFilter } from './components/HistoryPanel';
 import { McpConnectModal } from './components/McpConnectModal';
+import { ProjectSettingsModal } from './components/ProjectSettingsModal';
 import { TripCanvasIcon } from './components/TripCanvasIcon';
 
 export default function App() {
@@ -108,8 +112,33 @@ export default function App() {
   const hotelPolicyMenuRef = useRef<HTMLDivElement | null>(null);
 
   const [showMcpModal, setShowMcpModal] = useState(false);
+  const [showProjectSettings, setShowProjectSettings] = useState(false);
   const [copiedSession, setCopiedSession] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
+
+  // Per-project Undo/Redo cursor over immutable project_versions
+  const undoStateRef = useRef<{
+    projectId: string | null;
+    initialized: boolean;
+    historyStack: Array<{ id: string; versionNum: number; summary: string }>;
+    redoStack: Array<{ id: string; versionNum: number; summary: string }>;
+    expectedServerVersionNum: number | null;
+    lastObservedVersionNum: number | null;
+    busy: boolean;
+  }>({
+    projectId: null,
+    initialized: false,
+    historyStack: [],
+    redoStack: [],
+    expectedServerVersionNum: null,
+    lastObservedVersionNum: null,
+    busy: false,
+  });
+  const [undoUi, setUndoUi] = useState<{ canUndo: boolean; canRedo: boolean; busy: boolean }>({
+    canUndo: false,
+    canRedo: false,
+    busy: false,
+  });
 
   // Version History & Preview State
   const [showHistory, setShowHistory] = useState(false);
@@ -310,7 +339,175 @@ export default function App() {
     setPreviewVersion(null);
     setHistoryBlockFilter(null);
     setActiveTransitionId(null);
+    undoStateRef.current = {
+      projectId: activeProjectIdForHistory,
+      initialized: false,
+      historyStack: [],
+      redoStack: [],
+      expectedServerVersionNum: null,
+      lastObservedVersionNum: null,
+      busy: false,
+    };
+    setUndoUi({
+      canUndo: currentVersionNumForHistory > 1,
+      canRedo: false,
+      busy: false,
+    });
   }, [activeProjectIdForHistory, sessionId]);
+
+  // Synchronize Undo/Redo stack whenever server version advances (external edit resets redo stack)
+  useEffect(() => {
+    const st = undoStateRef.current;
+    if (!activeProjectIdForHistory || currentVersionNumForHistory <= 0) return;
+    if (st.projectId !== activeProjectIdForHistory) return;
+
+    if (
+      st.expectedServerVersionNum !== null &&
+      currentVersionNumForHistory === st.expectedServerVersionNum
+    ) {
+      st.lastObservedVersionNum = currentVersionNumForHistory;
+      return;
+    }
+
+    if (st.lastObservedVersionNum !== null && currentVersionNumForHistory !== st.lastObservedVersionNum) {
+      // A new user or MCP edit occurred — reset local undo cursor so next Cmd+Z starts from latest
+      st.initialized = false;
+      st.historyStack = [];
+      st.redoStack = [];
+      st.expectedServerVersionNum = null;
+    }
+    st.lastObservedVersionNum = currentVersionNumForHistory;
+    setUndoUi({
+      canUndo: st.initialized ? st.historyStack.length >= 2 : currentVersionNumForHistory > 1,
+      canRedo: st.redoStack.length > 0,
+      busy: st.busy,
+    });
+  }, [activeProjectIdForHistory, currentVersionNumForHistory]);
+
+  const handleUndo = useCallback(async () => {
+    const projectId = activeProjectIdForHistory;
+    if (!projectId || previewVersion) return;
+    const st = undoStateRef.current;
+    if (st.busy) return;
+
+    st.busy = true;
+    setUndoUi((u) => ({ ...u, busy: true }));
+    try {
+      if (!st.initialized || st.projectId !== projectId) {
+        const list = await listVersionsApi(sessionId, projectId);
+        // Abort if project switched mid-fetch
+        if (undoStateRef.current.projectId !== projectId) return;
+        st.historyStack = [...list]
+          .reverse()
+          .map((v) => ({ id: v.id, versionNum: v.versionNum, summary: v.summary }));
+        st.redoStack = [];
+        st.initialized = true;
+      }
+
+      if (st.historyStack.length < 2) {
+        showToast('Nothing earlier to undo');
+        return;
+      }
+
+      const undoneEntry = st.historyStack.pop()!;
+      const targetEntry = st.historyStack[st.historyStack.length - 1];
+      st.redoStack.push(undoneEntry);
+
+      try {
+        const res = await restoreVersionApi(sessionId, projectId, targetEntry.id, 'undo');
+        st.expectedServerVersionNum = res.newVersion.versionNum;
+        st.lastObservedVersionNum = res.newVersion.versionNum;
+        showToast(
+          `Undid: ${undoneEntry.summary || `v${undoneEntry.versionNum}`} → v${targetEntry.versionNum}`
+        );
+      } catch (err) {
+        // Roll back local cursor if restore failed
+        st.redoStack.pop();
+        st.historyStack.push(undoneEntry);
+        throw err;
+      }
+    } catch (err) {
+      showToast(`Undo failed: ${(err as Error).message}`);
+    } finally {
+      st.busy = false;
+      setUndoUi({
+        canUndo: st.initialized ? st.historyStack.length >= 2 : currentVersionNumForHistory > 1,
+        canRedo: st.redoStack.length > 0,
+        busy: false,
+      });
+    }
+  }, [activeProjectIdForHistory, currentVersionNumForHistory, previewVersion, sessionId, showToast]);
+
+  const handleRedo = useCallback(async () => {
+    const projectId = activeProjectIdForHistory;
+    if (!projectId || previewVersion) return;
+    const st = undoStateRef.current;
+    if (st.busy || st.redoStack.length === 0) return;
+
+    st.busy = true;
+    setUndoUi((u) => ({ ...u, busy: true }));
+    const nextEntry = st.redoStack.pop()!;
+    st.historyStack.push(nextEntry);
+    try {
+      const res = await restoreVersionApi(sessionId, projectId, nextEntry.id, 'redo');
+      st.expectedServerVersionNum = res.newVersion.versionNum;
+      st.lastObservedVersionNum = res.newVersion.versionNum;
+      showToast(`Redid: ${nextEntry.summary || `v${nextEntry.versionNum}`}`);
+    } catch (err) {
+      st.historyStack.pop();
+      st.redoStack.push(nextEntry);
+      showToast(`Redo failed: ${(err as Error).message}`);
+    } finally {
+      st.busy = false;
+      setUndoUi({
+        canUndo: st.initialized ? st.historyStack.length >= 2 : currentVersionNumForHistory > 1,
+        canRedo: st.redoStack.length > 0,
+        busy: false,
+      });
+    }
+  }, [activeProjectIdForHistory, currentVersionNumForHistory, previewVersion, sessionId, showToast]);
+
+  // Global Cmd/Ctrl+Z (Undo) & Cmd/Ctrl+Shift+Z / Ctrl+Y (Redo) + Escape to close History Overlay
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (showProjectSettings || showMcpModal) return;
+
+      const targetEl = e.target as HTMLElement | null;
+      const tag = targetEl?.tagName?.toLowerCase() ?? '';
+      const isEditable =
+        tag === 'input' ||
+        tag === 'textarea' ||
+        tag === 'select' ||
+        Boolean(targetEl?.isContentEditable);
+
+      if (e.key === 'Escape' && showHistory && !isEditable) {
+        setShowHistory(false);
+        previewReqIdRef.current += 1;
+        setPreviewVersion(null);
+        setHistoryBlockFilter(null);
+        return;
+      }
+
+      if (isEditable) return;
+
+      const mod = e.metaKey || e.ctrlKey;
+      if (!mod) return;
+      const key = e.key.toLowerCase();
+      if (key === 'z') {
+        e.preventDefault();
+        if (e.shiftKey) {
+          void handleRedo();
+        } else {
+          void handleUndo();
+        }
+      } else if (key === 'y' && e.ctrlKey && !e.metaKey) {
+        e.preventDefault();
+        void handleRedo();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [handleUndo, handleRedo, showHistory, showProjectSettings, showMcpModal]);
 
   const exitVersionPreview = useCallback(() => {
     previewReqIdRef.current += 1;
@@ -550,6 +747,26 @@ export default function App() {
     });
   };
 
+  const handleResizeBlock = (blockId: string, newStartUtc: number, newEndUtc: number) => {
+    const blk = blocks.find((b) => b.id === blockId);
+    if (!blk) return;
+    void runAction(async () => {
+      await updateBlockApi(sessionId, blockId, {
+        startUtc: newStartUtc,
+        endUtc: newEndUtc,
+        action: 'resize_block',
+      });
+      setEditorTarget({ type: 'block', id: blockId });
+      const s = utcMsToZonedParts(newStartUtc, session.displayTimezone);
+      const e = utcMsToZonedParts(newEndUtc, session.displayTimezone);
+      const rangeLabel =
+        s.dateStr === e.dateStr
+          ? `${formatMinutes(s.minutes)}–${formatMinutes(e.minutes)}`
+          : `${s.dateStr} ${formatMinutes(s.minutes)} → ${e.dateStr} ${formatMinutes(e.minutes)}`;
+      showToast(`Resized "${blk.topic}" to ${rangeLabel}`);
+    });
+  };
+
   const handleAddDay = () => {
     void runAction(async () => {
       const last = activeProject.dates[activeProject.dates.length - 1];
@@ -579,8 +796,8 @@ export default function App() {
         numDays: 3,
       });
       setShowHistory(false);
-      setEditorTarget({ type: 'project' });
-      setEditorDrawerOpen(true);
+      setEditorTarget(null);
+      setShowProjectSettings(true);
       showToast(`Created blank project "${created.name}"`);
     });
   };
@@ -588,16 +805,6 @@ export default function App() {
   const dispShort = getTimezoneShortName(session.displayTimezone, tripRefMs);
 
   const drawerMeta = (() => {
-    if (showHistory) {
-      return {
-        title: 'Version & Edit History',
-        summary: `v${snapshot.currentVersionNum} · ${
-          snapshot.latestVersionActor === 'agent' ? 'Latest by MCP Agent' : 'Latest by You'
-        }`,
-        dotClass: 'bg-violet-600',
-        isAgent: false,
-      };
-    }
     if (editorTarget?.type === 'block') {
       const blk = blocks.find((b) => b.id === editorTarget.id);
       if (blk) {
@@ -635,14 +842,6 @@ export default function App() {
         title: editorTarget.slot === 'end' ? 'Add End Hotel' : 'Add Start Hotel',
         summary: editorTarget.localDate,
         dotClass: 'bg-rose-500',
-        isAgent: false,
-      };
-    }
-    if (editorTarget?.type === 'project') {
-      return {
-        title: 'Project Settings',
-        summary: activeProject.name,
-        dotClass: 'bg-slate-700',
         isAgent: false,
       };
     }
@@ -697,13 +896,12 @@ export default function App() {
             </button>
             <button
               type="button"
+              data-testid="project-settings-btn"
               onClick={() => {
-                setShowHistory(false);
                 exitVersionPreview();
-                setEditorTarget({ type: 'project' });
-                setEditorDrawerOpen(true);
+                setShowProjectSettings(true);
               }}
-              title="Project settings"
+              title="Project settings overlay"
               className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-xs font-medium bg-white text-slate-700 border border-slate-300 hover:border-blue-500 shrink-0 cursor-pointer"
             >
               <Settings className="w-3.5 h-3.5" />
@@ -713,19 +911,17 @@ export default function App() {
               type="button"
               data-testid="history-toggle-btn"
               onClick={() => {
-                if (showHistory && editorDrawerOpen) {
+                if (showHistory) {
                   setShowHistory(false);
-                  setEditorDrawerOpen(false);
                   exitVersionPreview();
                   setHistoryBlockFilter(null);
                 } else {
                   setShowHistory(true);
-                  setEditorDrawerOpen(true);
                 }
               }}
-              title="View edit history (Human & MCP Agent revisions)"
+              title="View edit history overlay (Human & MCP Agent revisions)"
               className={`inline-flex items-center gap-1.5 px-2 py-1 rounded-md text-xs font-medium border shrink-0 cursor-pointer ${
-                showHistory && editorDrawerOpen
+                showHistory
                   ? 'bg-blue-600 text-white border-blue-600'
                   : 'bg-white text-slate-700 border-slate-300 hover:border-blue-500'
               }`}
@@ -734,14 +930,12 @@ export default function App() {
               <span className="hidden sm:inline">History</span>
               <span
                 className={`px-1 py-0.5 rounded text-[10px] font-mono font-bold leading-none ${
-                  showHistory && editorDrawerOpen
-                    ? 'bg-blue-500 text-white'
-                    : 'bg-slate-100 text-slate-700'
+                  showHistory ? 'bg-blue-500 text-white' : 'bg-slate-100 text-slate-700'
                 }`}
               >
                 v{snapshot.currentVersionNum}
               </span>
-              {snapshot.latestVersionActor === 'agent' && !(showHistory && editorDrawerOpen) && (
+              {snapshot.latestVersionActor === 'agent' && !showHistory && (
                 <span
                   title="Latest edit made by MCP Agent"
                   className="w-1.5 h-1.5 rounded-full bg-violet-500"
@@ -905,6 +1099,34 @@ export default function App() {
             <CalendarPlus className="w-3.5 h-3.5" />
             Add Day
           </button>
+
+          <span className="h-4 w-px bg-slate-300 mx-0.5" />
+
+          <div className="inline-flex items-center rounded-md border border-slate-300 bg-white overflow-hidden">
+            <button
+              type="button"
+              data-testid="undo-btn"
+              disabled={!undoUi.canUndo || undoUi.busy || Boolean(previewVersion)}
+              onClick={() => void handleUndo()}
+              title="Undo (Cmd/Ctrl+Z)"
+              aria-label="Undo"
+              className="inline-flex items-center gap-1 px-2 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100 hover:text-blue-700 disabled:opacity-35 disabled:cursor-not-allowed cursor-pointer border-r border-slate-200"
+            >
+              <Undo2 className="w-3.5 h-3.5" />
+              <span className="hidden lg:inline">Undo</span>
+            </button>
+            <button
+              type="button"
+              data-testid="redo-btn"
+              disabled={!undoUi.canRedo || undoUi.busy || Boolean(previewVersion)}
+              onClick={() => void handleRedo()}
+              title="Redo (Cmd/Ctrl+Shift+Z)"
+              aria-label="Redo"
+              className="inline-flex items-center px-1.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100 hover:text-blue-700 disabled:opacity-35 disabled:cursor-not-allowed cursor-pointer"
+            >
+              <Redo2 className="w-3.5 h-3.5" />
+            </button>
+          </div>
 
           <span className="h-4 w-px bg-slate-300 mx-0.5" />
 
@@ -1259,6 +1481,7 @@ export default function App() {
               setEditorDrawerOpen(true);
             }}
             onMoveBlock={handleMoveBlock}
+            onResizeBlock={handleResizeBlock}
             onDeleteBlock={(id) => {
               void runAction(async () => {
                 await deleteBlockApi(sessionId, id);
@@ -1274,51 +1497,132 @@ export default function App() {
             onDeleteDate={handleDeleteDate}
           />
 
-          {/* Folded Bottom Dock Bar (Always reserves bottom strip so schedule scrollbar isn't covered) */}
+          {/* Reserved 36px bottom strip so schedule scrollbars are never covered by the folded editor sheet */}
+          <div className="shrink-0 h-9" aria-hidden="true" />
+
+          {/* Dedicated Floating Slide-Over Version History Overlay (keeps live Schedule diff visible) */}
           <div
-            role="button"
-            tabIndex={editorDrawerOpen ? -1 : 0}
-            aria-hidden={editorDrawerOpen}
-            aria-expanded={editorDrawerOpen}
-            data-testid="editor-dock-bar"
-            onClick={() => setEditorDrawerOpen(true)}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter' || e.key === ' ') {
-                e.preventDefault();
-                setEditorDrawerOpen(true);
-              }
-            }}
-            title="Expand editor overlay"
-            className="shrink-0 border-t border-slate-300 bg-slate-50/95 hover:bg-slate-100/90 transition px-3 py-1.5 flex items-center justify-between gap-2 cursor-pointer select-none"
+            data-testid="history-overlay"
+            aria-hidden={!showHistory}
+            className={`history-overlay-sheet absolute top-11 right-2.5 bottom-11 w-[360px] max-w-[calc(100%-20px)] z-35 bg-white/98 backdrop-blur-xs border border-slate-300 rounded-xl shadow-2xl flex flex-col overflow-hidden ${
+              showHistory
+                ? 'translate-x-0 opacity-100 pointer-events-auto'
+                : 'translate-x-[calc(100%+24px)] opacity-0 pointer-events-none'
+            }`}
           >
-            <div className="flex items-center gap-2 min-w-0">
-              <span className={`w-2 h-2 rounded-full shrink-0 ${drawerMeta.dotClass}`} />
-              <span className="text-xs font-semibold text-slate-900 shrink-0">
-                {drawerMeta.title}
-              </span>
-              <span className="text-slate-300 shrink-0">·</span>
-              <span className="text-xs text-slate-600 truncate">{drawerMeta.summary}</span>
-              {drawerMeta.isAgent && (
-                <span className="hidden sm:inline-flex text-[10px] px-1.5 py-0.5 rounded bg-violet-100 text-violet-700 font-semibold shrink-0">
-                  MCP
+            <div className="shrink-0 px-3 py-2 border-b border-slate-200 bg-slate-50/95 flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 min-w-0">
+                <History className="w-3.5 h-3.5 text-violet-600 shrink-0" />
+                <span className="text-xs font-semibold text-slate-900 truncate">
+                  Version &amp; Edit History
                 </span>
-              )}
+                <span className="px-1.5 py-0.5 rounded bg-slate-200/80 text-slate-700 font-mono text-[10px] font-bold shrink-0">
+                  v{snapshot.currentVersionNum}
+                </span>
+              </div>
+              <button
+                type="button"
+                aria-label="Close history overlay"
+                onClick={() => {
+                  setShowHistory(false);
+                  exitVersionPreview();
+                  setHistoryBlockFilter(null);
+                }}
+                className="w-6 h-6 rounded-md text-slate-400 hover:text-slate-700 hover:bg-slate-200/70 flex items-center justify-center cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
             </div>
-            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-xs font-medium bg-white border border-slate-300 text-slate-700 shrink-0">
-              <span>Expand</span>
-              <ChevronUp className="w-3.5 h-3.5" />
-            </span>
+            <div className="flex-1 min-h-0 overflow-y-auto bg-white">
+              <HistoryPanel
+                embedded
+                versions={versions}
+                loading={loadingVersions}
+                filter={historyFilter}
+                blockFilter={historyBlockFilter}
+                previewVersion={previewVersion}
+                currentVersionNum={snapshot.currentVersionNum}
+                onChangeFilter={setHistoryFilter}
+                onClearBlockFilter={() => setHistoryBlockFilter(null)}
+                onSelectVersion={handleSelectVersionPreview}
+                onExitPreview={exitVersionPreview}
+                onSaveCheckpoint={async (checkpointName, versionId) => {
+                  await runAction(async () => {
+                    const saved = await saveCheckpointApi(sessionId, activeProject.id, {
+                      checkpointName,
+                      versionId,
+                    });
+                    await refreshVersions();
+                    if (previewVersion && previewVersion.id === saved.id) {
+                      setPreviewVersion({
+                        ...previewVersion,
+                        checkpointName: saved.checkpointName,
+                      });
+                    }
+                    showToast(
+                      saved.checkpointName
+                        ? `Saved checkpoint "${saved.checkpointName}" on v${saved.versionNum}`
+                        : `Cleared checkpoint on v${saved.versionNum}`
+                    );
+                  });
+                }}
+                onRestoreVersion={async (versionId) => {
+                  await runAction(async () => {
+                    const res = await restoreVersionApi(
+                      sessionId,
+                      activeProject.id,
+                      versionId
+                    );
+                    exitVersionPreview();
+                    setEditorTarget(null);
+                    await refreshVersions();
+                    showToast(
+                      `Restored v${res.restoredVersion.versionNum} as new v${res.newVersion.versionNum}`
+                    );
+                  });
+                }}
+                onBranchVersion={async (versionId) => {
+                  await runAction(async () => {
+                    const branched = await branchVersionApi(
+                      sessionId,
+                      activeProject.id,
+                      versionId
+                    );
+                    exitVersionPreview();
+                    setEditorTarget(null);
+                    setShowHistory(false);
+                    setEditorDrawerOpen(false);
+                    showToast(`Branched into "${branched.name}"`);
+                  });
+                }}
+                onClose={() => {
+                  setShowHistory(false);
+                  exitVersionPreview();
+                  setHistoryBlockFilter(null);
+                }}
+              />
+            </div>
           </div>
 
-          {/* Expanded Resizable, Scrollable, Width-Responsive Overlay Drawer */}
-          {editorDrawerOpen && (
-            <div
-              ref={editorOverlayRef}
-              data-testid="editor-overlay"
-              style={{ height: `${drawerHeight}px`, maxHeight: '85%' }}
-              className="editor-drawer-shell absolute inset-x-0 bottom-0 z-30 bg-white border-t border-slate-300 shadow-[0_-6px_24px_rgba(15,23,42,0.14)] flex flex-col"
-            >
-              {/* Top Vertical Resize Handle */}
+          {/* Animated GPU-Composited Bottom Editor Overlay Sheet */}
+          <div
+            ref={editorOverlayRef}
+            data-testid="editor-overlay"
+            style={{
+              height: `${drawerHeight}px`,
+              maxHeight: '85%',
+              transform: editorDrawerOpen ? 'translateY(0)' : 'translateY(calc(100% - 36px))',
+            }}
+            className={`editor-drawer-shell editor-sheet-animated ${
+              isDraggingDrawer ? 'editor-sheet-dragging' : ''
+            } absolute inset-x-0 bottom-0 z-30 bg-white border-t border-slate-300 flex flex-col ${
+              editorDrawerOpen
+                ? 'shadow-[0_-10px_30px_rgba(15,23,42,0.16)]'
+                : 'shadow-[0_-2px_8px_rgba(15,23,42,0.05)]'
+            }`}
+          >
+            {/* Top-Edge Vertical Resize Handle (active when expanded) */}
+            {editorDrawerOpen && (
               <div
                 role="separator"
                 tabIndex={0}
@@ -1328,10 +1632,11 @@ export default function App() {
                 aria-valuemax={getMaxDrawerHeight()}
                 aria-valuenow={Math.round(clampDrawerHeight(drawerHeight))}
                 data-testid="editor-overlay-resizer"
-                title="Drag vertically to resize editor overlay"
+                title="Drag vertically to resize editor height"
                 onPointerDown={(e) => {
                   if (e.button !== 0) return;
                   e.preventDefault();
+                  e.stopPropagation();
                   const renderedH =
                     editorOverlayRef.current?.getBoundingClientRect().height ??
                     clampDrawerHeight(drawerHeight);
@@ -1383,238 +1688,151 @@ export default function App() {
                     setAndPersistDrawerHeight(drawerHeight - 28);
                   }
                 }}
-                className={`drawer-resize-handle shrink-0 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 ${
-                  isDraggingDrawer ? 'dragging' : ''
-                }`}
-              >
-                <div className="drawer-resize-bar" />
-              </div>
+                className="absolute -top-1 inset-x-0 h-2.5 cursor-row-resize z-20 focus:outline-none"
+              />
+            )}
 
-              {/* Sticky Overlay Header Bar */}
-              <div className="shrink-0 px-3 py-1.5 border-b border-slate-200 bg-slate-50/95 flex items-center justify-between gap-2">
-                <div className="flex items-center gap-2 min-w-0">
-                  <span className={`w-2 h-2 rounded-full shrink-0 ${drawerMeta.dotClass}`} />
-                  <span className="text-xs font-semibold text-slate-900 shrink-0">
-                    {drawerMeta.title}
+            {/* Compact 36px Dock / Overlay Header Bar with Centered Visual Pill & Small Rotating Chevron */}
+            <div
+              role="button"
+              tabIndex={0}
+              aria-expanded={editorDrawerOpen}
+              data-testid="editor-dock-bar"
+              onClick={() => setEditorDrawerOpen((v) => !v)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' || e.key === ' ') {
+                  e.preventDefault();
+                  setEditorDrawerOpen((v) => !v);
+                }
+              }}
+              title={editorDrawerOpen ? 'Fold editor panel down' : 'Expand editor panel'}
+              className="group relative h-9 shrink-0 px-3 border-b border-slate-200 bg-slate-50/95 hover:bg-slate-100/90 transition-colors flex items-center justify-between gap-2 cursor-pointer select-none"
+            >
+              {/* Centered subtle pill visual hint */}
+              <div
+                aria-hidden="true"
+                className="pointer-events-none absolute top-1 left-1/2 -translate-x-1/2 w-7 group-hover:w-10 h-[3px] rounded-full bg-slate-300 group-hover:bg-blue-500 transition-all duration-200"
+              />
+
+              <div className="flex items-center gap-2 min-w-0">
+                <span className={`w-2 h-2 rounded-full shrink-0 ${drawerMeta.dotClass}`} />
+                <span className="text-xs font-semibold text-slate-900 shrink-0">
+                  {drawerMeta.title}
+                </span>
+                <span className="text-slate-300 shrink-0">·</span>
+                <span className="text-xs text-slate-600 truncate">{drawerMeta.summary}</span>
+                {drawerMeta.isAgent && (
+                  <span className="hidden sm:inline-flex text-[10px] px-1.5 py-0.5 rounded bg-violet-100 text-violet-700 font-semibold shrink-0">
+                    MCP
                   </span>
-                  <span className="text-slate-300 shrink-0">·</span>
-                  <span className="text-xs text-slate-600 truncate">{drawerMeta.summary}</span>
-                  {drawerMeta.isAgent && (
-                    <span className="hidden sm:inline-flex text-[10px] px-1.5 py-0.5 rounded bg-violet-100 text-violet-700 font-semibold shrink-0">
-                      MCP
-                    </span>
-                  )}
-                </div>
-
-                <div className="flex items-center gap-1.5 shrink-0">
-                  <div className="inline-flex items-center rounded-md border border-slate-200 bg-white p-0.5 text-[11px]">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        exitVersionPreview();
-                        setShowHistory(false);
-                      }}
-                      className={`px-2 py-0.5 rounded font-semibold cursor-pointer ${
-                        !showHistory
-                          ? 'bg-blue-600 text-white'
-                          : 'text-slate-600 hover:text-slate-900'
-                      }`}
-                    >
-                      Edit
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setShowHistory(true)}
-                      className={`px-2 py-0.5 rounded font-semibold cursor-pointer ${
-                        showHistory
-                          ? 'bg-blue-600 text-white'
-                          : 'text-slate-600 hover:text-slate-900'
-                      }`}
-                    >
-                      History v{snapshot.currentVersionNum}
-                    </button>
-                  </div>
-
-                  <button
-                    type="button"
-                    data-testid="editor-fold-btn"
-                    onClick={() => setEditorDrawerOpen(false)}
-                    title="Fold editor overlay down"
-                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-xs font-medium bg-white border border-slate-300 text-slate-700 hover:border-blue-500 hover:text-blue-700 cursor-pointer"
-                  >
-                    <span>Fold</span>
-                    <ChevronDown className="w-3.5 h-3.5" />
-                  </button>
-                </div>
-              </div>
-
-              {/* Scrollable Overlay Body */}
-              <div className="flex-1 min-h-0 overflow-y-auto bg-white">
-                {showHistory ? (
-                  <HistoryPanel
-                    embedded
-                    versions={versions}
-                    loading={loadingVersions}
-                    filter={historyFilter}
-                    blockFilter={historyBlockFilter}
-                    previewVersion={previewVersion}
-                    currentVersionNum={snapshot.currentVersionNum}
-                    onChangeFilter={setHistoryFilter}
-                    onClearBlockFilter={() => setHistoryBlockFilter(null)}
-                    onSelectVersion={handleSelectVersionPreview}
-                    onExitPreview={exitVersionPreview}
-                    onSaveCheckpoint={async (checkpointName, versionId) => {
-                      await runAction(async () => {
-                        const saved = await saveCheckpointApi(sessionId, activeProject.id, {
-                          checkpointName,
-                          versionId,
-                        });
-                        await refreshVersions();
-                        if (previewVersion && previewVersion.id === saved.id) {
-                          setPreviewVersion({
-                            ...previewVersion,
-                            checkpointName: saved.checkpointName,
-                          });
-                        }
-                        showToast(
-                          saved.checkpointName
-                            ? `Saved checkpoint "${saved.checkpointName}" on v${saved.versionNum}`
-                            : `Cleared checkpoint on v${saved.versionNum}`
-                        );
-                      });
-                    }}
-                    onRestoreVersion={async (versionId) => {
-                      await runAction(async () => {
-                        const res = await restoreVersionApi(
-                          sessionId,
-                          activeProject.id,
-                          versionId
-                        );
-                        exitVersionPreview();
-                        setEditorTarget(null);
-                        await refreshVersions();
-                        showToast(
-                          `Restored v${res.restoredVersion.versionNum} as new v${res.newVersion.versionNum}`
-                        );
-                      });
-                    }}
-                    onBranchVersion={async (versionId) => {
-                      await runAction(async () => {
-                        const branched = await branchVersionApi(
-                          sessionId,
-                          activeProject.id,
-                          versionId
-                        );
-                        exitVersionPreview();
-                        setEditorTarget(null);
-                        setShowHistory(false);
-                        setEditorDrawerOpen(false);
-                        showToast(`Branched into "${branched.name}"`);
-                      });
-                    }}
-                    onClose={() => {
-                      setShowHistory(false);
-                      setEditorDrawerOpen(false);
-                      exitVersionPreview();
-                      setHistoryBlockFilter(null);
-                    }}
-                  />
-                ) : (
-                  <EditPanel
-                    embedded
-                    project={activeProject}
-                    projectsCount={projects.length}
-                    blocks={blocks}
-                    hotels={hotels}
-                    displayTimezone={session.displayTimezone}
-                    tripRefMs={tripRefMs}
-                    selectedNodes={session.selectedNodes}
-                    target={editorTarget}
-                    onChangeTarget={setEditorTarget}
-                    onOpenBlockHistory={(blk) => {
-                      setHistoryFilter('all');
-                      setHistoryBlockFilter({ id: blk.id, topic: blk.topic });
-                      setShowHistory(true);
-                      setEditorDrawerOpen(true);
-                    }}
-                    onCreateBlock={async (input) => {
-                      await runAction(async () => {
-                        const created = await createBlockApi(sessionId, activeProject.id, input);
-                        setEditorTarget({ type: 'block', id: created.id });
-                        setActiveTransitionId(null);
-                        if (created.kind === 'activity') {
-                          await patchSessionState(sessionId, {
-                            selectedNodes: [...session.selectedNodes, `blk:${created.id}`],
-                            activeBlockId: created.id,
-                          });
-                        } else {
-                          await patchSessionState(sessionId, { activeBlockId: created.id });
-                        }
-                        showToast(
-                          created.kind === 'transition' ? 'Transition added' : 'Activity added'
-                        );
-                      });
-                    }}
-                    onUpdateBlock={async (blockId, patch) => {
-                      await runAction(async () => {
-                        await updateBlockApi(sessionId, blockId, patch);
-                        showToast('Saved changes');
-                      });
-                    }}
-                    onDeleteBlock={async (blockId) => {
-                      await runAction(async () => {
-                        await deleteBlockApi(sessionId, blockId);
-                        setEditorTarget(null);
-                        if (activeTransitionId === blockId) {
-                          setActiveTransitionId(null);
-                        }
-                        showToast('Block deleted');
-                      });
-                    }}
-                    onSaveHotel={async (input, applyToAllDays) => {
-                      await runAction(async () => {
-                        if (applyToAllDays) {
-                          for (const d of activeProject.dates) {
-                            await upsertHotelApi(sessionId, activeProject.id, {
-                              ...input,
-                              localDate: d,
-                            });
-                          }
-                          showToast(`Applied ${input.name} to all ${activeProject.dates.length} days`);
-                        } else {
-                          const saved = await upsertHotelApi(sessionId, activeProject.id, input);
-                          setEditorTarget({ type: 'hotel', id: saved.id });
-                          showToast(`Saved ${input.slot} hotel: ${saved.name}`);
-                        }
-                      });
-                    }}
-                    onDeleteHotel={async (hotelId) => {
-                      await runAction(async () => {
-                        await deleteHotelApi(sessionId, hotelId);
-                        setEditorTarget(null);
-                        showToast('Hotel removed');
-                      });
-                    }}
-                    onUpdateProject={async (patch) => {
-                      await runAction(async () => {
-                        await updateProjectApi(sessionId, activeProject.id, patch);
-                        showToast('Project settings updated');
-                      });
-                    }}
-                    onDeleteProject={async () => {
-                      await runAction(async () => {
-                        await deleteProjectApi(sessionId, activeProject.id);
-                        setEditorTarget(null);
-                        setEditorDrawerOpen(false);
-                        showToast('Project deleted');
-                      });
-                    }}
-                    onToggleMapNode={(nodeKey) => toggleNodeInOrder(nodeKey, true)}
-                  />
                 )}
               </div>
+
+              <button
+                type="button"
+                data-testid="editor-fold-btn"
+                aria-label={editorDrawerOpen ? 'Fold editor' : 'Expand editor'}
+                title={editorDrawerOpen ? 'Fold editor' : 'Expand editor'}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setEditorDrawerOpen((v) => !v);
+                }}
+                className="w-[22px] h-[22px] rounded-md bg-white border border-slate-200 text-slate-500 group-hover:border-blue-500 group-hover:text-blue-600 hover:bg-blue-50 flex items-center justify-center shrink-0 transition-colors cursor-pointer"
+              >
+                <ChevronUp
+                  className={`w-3.5 h-3.5 transition-transform duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] ${
+                    editorDrawerOpen ? 'rotate-180' : 'rotate-0'
+                  }`}
+                />
+              </button>
             </div>
-          )}
+
+            {/* Scrollable Overlay Body (Smooth fade + subtle lift on open) */}
+            <div
+              aria-hidden={!editorDrawerOpen}
+              className={`editor-sheet-body flex-1 min-h-0 overflow-y-auto bg-white ${
+                editorDrawerOpen
+                  ? 'opacity-100 translate-y-0 pointer-events-auto'
+                  : 'opacity-0 translate-y-2 pointer-events-none'
+              }`}
+            >
+              <EditPanel
+                embedded
+                project={activeProject}
+                blocks={blocks}
+                hotels={hotels}
+                displayTimezone={session.displayTimezone}
+                tripRefMs={tripRefMs}
+                selectedNodes={session.selectedNodes}
+                target={editorTarget}
+                onChangeTarget={setEditorTarget}
+                onOpenBlockHistory={(blk) => {
+                  setHistoryFilter('all');
+                  setHistoryBlockFilter({ id: blk.id, topic: blk.topic });
+                  setShowHistory(true);
+                }}
+                onCreateBlock={async (input) => {
+                  await runAction(async () => {
+                    const created = await createBlockApi(sessionId, activeProject.id, input);
+                    setEditorTarget({ type: 'block', id: created.id });
+                    setActiveTransitionId(null);
+                    if (created.kind === 'activity') {
+                      await patchSessionState(sessionId, {
+                        selectedNodes: [...session.selectedNodes, `blk:${created.id}`],
+                        activeBlockId: created.id,
+                      });
+                    } else {
+                      await patchSessionState(sessionId, { activeBlockId: created.id });
+                    }
+                    showToast(
+                      created.kind === 'transition' ? 'Transition added' : 'Activity added'
+                    );
+                  });
+                }}
+                onUpdateBlock={async (blockId, patch) => {
+                  await runAction(async () => {
+                    await updateBlockApi(sessionId, blockId, patch);
+                    showToast('Saved changes');
+                  });
+                }}
+                onDeleteBlock={async (blockId) => {
+                  await runAction(async () => {
+                    await deleteBlockApi(sessionId, blockId);
+                    setEditorTarget(null);
+                    if (activeTransitionId === blockId) {
+                      setActiveTransitionId(null);
+                    }
+                    showToast('Block deleted');
+                  });
+                }}
+                onSaveHotel={async (input, applyToAllDays) => {
+                  await runAction(async () => {
+                    if (applyToAllDays) {
+                      for (const d of activeProject.dates) {
+                        await upsertHotelApi(sessionId, activeProject.id, {
+                          ...input,
+                          localDate: d,
+                        });
+                      }
+                      showToast(`Applied ${input.name} to all ${activeProject.dates.length} days`);
+                    } else {
+                      const saved = await upsertHotelApi(sessionId, activeProject.id, input);
+                      setEditorTarget({ type: 'hotel', id: saved.id });
+                      showToast(`Saved ${input.slot} hotel: ${saved.name}`);
+                    }
+                  });
+                }}
+                onDeleteHotel={async (hotelId) => {
+                  await runAction(async () => {
+                    await deleteHotelApi(sessionId, hotelId);
+                    setEditorTarget(null);
+                    showToast('Hotel removed');
+                  });
+                }}
+                onToggleMapNode={(nodeKey) => toggleNodeInOrder(nodeKey, true)}
+              />
+            </div>
+          </div>
         </section>
 
         {/* 1PX DRAGGABLE HAIRLINE DIVIDER */}
@@ -1717,9 +1935,33 @@ export default function App() {
         </aside>
       </main>
 
+      {showProjectSettings && (
+        <ProjectSettingsModal
+          project={activeProject}
+          projectsCount={projects.length}
+          onUpdateProject={async (patch) => {
+            await runAction(async () => {
+              await updateProjectApi(sessionId, activeProject.id, patch);
+              showToast('Project settings updated');
+            });
+          }}
+          onDeleteProject={async () => {
+            await runAction(async () => {
+              await deleteProjectApi(sessionId, activeProject.id);
+              setEditorTarget(null);
+              setEditorDrawerOpen(false);
+              setShowProjectSettings(false);
+              showToast('Project deleted');
+            });
+          }}
+          onClose={() => setShowProjectSettings(false)}
+        />
+      )}
+
       {showMcpModal && (
         <McpConnectModal
           sessionId={sessionId}
+          activeProject={activeProject}
           onClose={() => setShowMcpModal(false)}
           onSwitchSession={handleSwitchSession}
         />

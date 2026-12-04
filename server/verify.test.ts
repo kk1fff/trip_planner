@@ -391,6 +391,14 @@ test('Version diff engine tracks added, modified, and removed blocks/hotels accu
   assert.equal(coordDiff.blocks[0].changes?.[0].field, 'coordinates');
   assert.equal(coordDiff.hotels[0].changes?.some((c) => c.field === 'address'), true);
   assert.equal(coordDiff.hotels[0].changes?.some((c) => c.field === 'coordinates'), true);
+  assert.match(
+    summarizeVersionDiff('resize_block', {
+      ...coordDiff,
+      hotels: [],
+      modifiedCount: 1,
+    }),
+    /^Resized "Senso-ji"/
+  );
 });
 
 test('Session map snapshots persist per-project drawings, enforce PNG/size validation, cascade on delete, and serve MCP get_map_snapshot', async () => {
@@ -527,6 +535,150 @@ test('Session map snapshots persist per-project drawings, enforce PNG/size valid
     assert.match(snapMeta.collaborationNote, /interactive/i);
 
     await Promise.all([mcpClient.close(), mcpServer.close()]);
+
+    // Verify Session-Scoped mode strictly limits agent to the active project (hides projA2)
+    {
+      const sessServer = mcpMod.createTripPlannerMcpServer({ sessionId: sessA.sessionId });
+      const sessClient = new Client({ name: 'verify-session-scope', version: '1.0.0' });
+      const [cT, sT] = InMemoryTransport.createLinkedPair();
+      await Promise.all([sessServer.connect(sT), sessClient.connect(cT)]);
+
+      const infoRes = await sessClient.callTool({ name: 'get_session_info', arguments: {} });
+      const infoJson = JSON.parse(
+        (infoRes.content as Array<{ type: string; text?: string }>)[0]?.text ?? '{}'
+      ) as { mode: string; scopedSessionId: string; scopedProjectId: string | null };
+      assert.equal(infoJson.mode, 'session-active-project');
+      assert.equal(infoJson.scopedSessionId, sessA.sessionId);
+      assert.equal(infoJson.scopedProjectId, null);
+
+      const listRes = await sessClient.callTool({ name: 'list_projects', arguments: {} });
+      const listJson = JSON.parse(
+        (listRes.content as Array<{ type: string; text?: string }>)[0]?.text ?? '{}'
+      ) as { projects: Array<{ id: string }> };
+      assert.equal(listJson.projects.length, 1);
+      assert.equal(listJson.projects[0].id, projA1);
+
+      // Attempting to read inactive projA2 while session is on projA1 must be rejected
+      const otherPlanRes = await sessClient.callTool({
+        name: 'get_project_plan',
+        arguments: { projectId: projA2 },
+      });
+      const otherPlanText =
+        (otherPlanRes.content as Array<{ type: string; text?: string }>)[0]?.text ?? '';
+      assert.match(otherPlanText, /limited to the project the user is currently working on/i);
+
+      // switch_project & create_project must be rejected
+      const switchRes = await sessClient.callTool({
+        name: 'switch_project',
+        arguments: { projectId: projA2 },
+      });
+      assert.match(
+        (switchRes.content as Array<{ type: string; text?: string }>)[0]?.text ?? '',
+        /Switching projects is disabled/i
+      );
+
+      await Promise.all([sessClient.close(), sessServer.close()]);
+    }
+
+    // Verify Project-Direct Mode works WITHOUT sessionId and never exposes sessionId
+    {
+      const projServer = mcpMod.createTripPlannerMcpServer({ projectId: projA2 });
+      const projClient = new Client({ name: 'verify-project-direct', version: '1.0.0' });
+      const [cT, sT] = InMemoryTransport.createLinkedPair();
+      await Promise.all([projServer.connect(sT), projClient.connect(cT)]);
+
+      const infoRes = await projClient.callTool({ name: 'get_session_info', arguments: {} });
+      const infoJson = JSON.parse(
+        (infoRes.content as Array<{ type: string; text?: string }>)[0]?.text ?? '{}'
+      ) as { mode: string; scopedProjectId: string; scopedSessionId: string | null };
+      assert.equal(infoJson.mode, 'project-direct');
+      assert.equal(infoJson.scopedProjectId, projA2);
+      assert.equal(infoJson.scopedSessionId, null);
+
+      const planRes = await projClient.callTool({ name: 'get_project_plan', arguments: {} });
+      const planText = (planRes.content as Array<{ type: string; text?: string }>)[0]?.text ?? '{}';
+      const planJson = JSON.parse(planText) as {
+        mode: string;
+        projectId: string;
+        sessionId?: string;
+        project: { id: string; sessionId?: string };
+      };
+      assert.equal(planJson.mode, 'project-direct');
+      assert.equal(planJson.projectId, projA2);
+      assert.equal(planJson.sessionId, undefined);
+      assert.equal(planJson.project.sessionId, undefined);
+
+      // Can create block & read map snapshot directly on projA2 without sessionId
+      const createdRes = await projClient.callTool({
+        name: 'create_block',
+        arguments: {
+          date: '2026-05-14',
+          startTime: '10:00',
+          endTime: '11:30',
+          topic: 'Kiyomizu-dera',
+          location: 'Kyoto',
+        },
+      });
+      const createdJson = JSON.parse(
+        (createdRes.content as Array<{ type: string; text?: string }>)[0]?.text ?? '{}'
+      ) as { created?: { id: string; topic: string }; sessionId?: string };
+      assert.equal(createdJson.created?.topic, 'Kiyomizu-dera');
+      assert.equal(createdJson.sessionId, undefined);
+
+      const directSnapRes = await projClient.callTool({
+        name: 'get_map_snapshot',
+        arguments: {},
+      });
+      const directParts = directSnapRes.content as Array<{ type: string; text?: string }>;
+      assert.equal(directParts.length, 2);
+      assert.equal(directParts[0].type, 'image');
+      assert.match(directParts[1].text ?? '', /kyoto_stroke/);
+
+      // Cannot target projA1 from projA2-scoped server
+      const deniedRes = await projClient.callTool({
+        name: 'get_project_plan',
+        arguments: { projectId: projA1 },
+      });
+      assert.match(
+        (deniedRes.content as Array<{ type: string; text?: string }>)[0]?.text ?? '',
+        /scoped to project/i
+      );
+
+      // Verify Undo & Redo version actions on projA2
+      const vers = dbMod.listProjectVersions(projA2);
+      assert.ok(vers.length >= 2);
+      const oldestVer = vers[vers.length - 1];
+      const latestBeforeUndo = vers[0];
+      const undoRes = dbMod.restoreProjectVersion(projA2, oldestVer.id, 'user', 'undo');
+      assert.equal(undoRes.newVersion.action, 'undo');
+      assert.match(undoRes.newVersion.summary, /^Undid to v/);
+      const redoRes = dbMod.restoreProjectVersion(projA2, latestBeforeUndo.id, 'user', 'redo');
+      assert.equal(redoRes.newVersion.action, 'redo');
+      assert.match(redoRes.newVersion.summary, /^Redid to v/);
+
+      await Promise.all([projClient.close(), projServer.close()]);
+    }
+
+    // Unscoped server also supports passing projectId directly without sessionId
+    {
+      const unscopedServer = mcpMod.createTripPlannerMcpServer();
+      const unscopedClient = new Client({ name: 'verify-unscoped', version: '1.0.0' });
+      const [cT, sT] = InMemoryTransport.createLinkedPair();
+      await Promise.all([unscopedServer.connect(sT), unscopedClient.connect(cT)]);
+
+      const directRes = await unscopedClient.callTool({
+        name: 'get_project_plan',
+        arguments: { projectId: projA2 },
+      });
+      const directJson = JSON.parse(
+        (directRes.content as Array<{ type: string; text?: string }>)[0]?.text ?? '{}'
+      ) as { mode: string; projectId: string; sessionId?: string };
+      assert.equal(directJson.mode, 'project-direct');
+      assert.equal(directJson.projectId, projA2);
+      assert.equal(directJson.sessionId, undefined);
+
+      await Promise.all([unscopedClient.close(), unscopedServer.close()]);
+    }
 
     // Updating snapshot to clear drawings to []
     const cleared = dbMod.upsertSessionMapSnapshot(sessA.sessionId, {

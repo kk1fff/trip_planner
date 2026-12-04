@@ -686,6 +686,8 @@ export const MapPanel: React.FC<MapPanelProps> = ({
       coordGroups.set(bucketKey, arr);
     });
 
+    const isSinglePointerSnap = !isTrans && orderedSelectedRef.current.length === 1;
+
     coordGroups.forEach((entries) => {
       const first = entries[0].node;
       const p = map.latLngToContainerPoint([first.lat!, first.lng!]);
@@ -695,6 +697,32 @@ export const MapPanel: React.FC<MapPanelProps> = ({
 
       const isHotel = entries.some((e) => e.node.type !== 'block');
       const bg = isTrans ? '#4f46e5' : isHotel ? '#e11d48' : '#059669';
+
+      if (isSinglePointerSnap) {
+        // Single-selection teardrop map pointer (no "1" label)
+        ctx.save();
+        ctx.translate(px, py);
+        ctx.scale(scale, scale);
+        ctx.beginPath();
+        ctx.moveTo(0, 0);
+        ctx.bezierCurveTo(-9, -10, -12, -16, -12, -21);
+        ctx.arc(0, -21, 12, Math.PI, 0, false);
+        ctx.bezierCurveTo(12, -16, 9, -10, 0, 0);
+        ctx.closePath();
+        ctx.fillStyle = bg;
+        ctx.fill();
+        ctx.strokeStyle = '#ffffff';
+        ctx.lineWidth = 2.4;
+        ctx.stroke();
+
+        ctx.beginPath();
+        ctx.arc(0, -21, 4.2, 0, Math.PI * 2);
+        ctx.fillStyle = '#ffffff';
+        ctx.fill();
+        ctx.restore();
+        return;
+      }
+
       const label = isTrans
         ? entries.map((e) => getTransitionPinRoleRef.current(e.order, e.node.key)).join('·')
         : entries.map((e) => e.order).join('·');
@@ -1077,32 +1105,49 @@ export const MapPanel: React.FC<MapPanelProps> = ({
       coordGroups.set(bucketKey, arr);
     });
 
+    const isSinglePointer = !isTransitionHighlight && orderedSelected.length === 1;
+
     coordGroups.forEach((entries) => {
       const first = entries[0].node;
       const isHotel = entries.some((e) => e.node.type !== 'block');
       const bg = isTransitionHighlight ? '#4f46e5' : isHotel ? '#e11d48' : '#059669';
-      const label = isTransitionHighlight
-        ? entries.map((e) => getTransitionPinRole(e.order, e.node.key)).join('·')
-        : entries.map((e) => e.order).join('·');
-      const width = entries.length > 1 ? Math.max(32, 16 + label.length * 7) : 26;
-      const icon = L.divIcon({
-        className: 'trip-pin-icon',
-        html: `<div style="min-width:${width}px;height:26px;padding:0 6px;border-radius:9999px;background:${bg};color:#ffffff;font-weight:700;font-size:12px;display:flex;align-items:center;justify-content:center;border:2.5px solid #ffffff;box-shadow:0 2px 8px rgba(0,0,0,0.35);white-space:nowrap;">${label}</div>`,
-        iconSize: [width, 26],
-        iconAnchor: [width / 2, 13],
-      });
+
+      let icon: L.DivIcon;
+      if (isSinglePointer) {
+        icon = L.divIcon({
+          className: 'trip-pin-icon',
+          html: `<div style="width:28px;height:36px;filter:drop-shadow(0 3px 6px rgba(15,23,42,0.35));"><svg width="28" height="36" viewBox="0 0 28 36"><path d="M14 2C7.4 2 2 7.4 2 14c0 8.5 12 20 12 20s12-11.5 12-20C26 7.4 20.6 2 14 2z" fill="${bg}" stroke="#ffffff" stroke-width="2.4"/><circle cx="14" cy="13.5" r="4.2" fill="#ffffff"/></svg></div>`,
+          iconSize: [28, 36],
+          iconAnchor: [14, 34],
+          tooltipAnchor: [0, -32],
+        });
+      } else {
+        const label = isTransitionHighlight
+          ? entries.map((e) => getTransitionPinRole(e.order, e.node.key)).join('·')
+          : entries.map((e) => e.order).join('·');
+        const width = entries.length > 1 ? Math.max(32, 16 + label.length * 7) : 26;
+        icon = L.divIcon({
+          className: 'trip-pin-icon',
+          html: `<div style="min-width:${width}px;height:26px;padding:0 6px;border-radius:9999px;background:${bg};color:#ffffff;font-weight:700;font-size:12px;display:flex;align-items:center;justify-content:center;border:2.5px solid #ffffff;box-shadow:0 2px 8px rgba(0,0,0,0.35);white-space:nowrap;">${label}</div>`,
+          iconSize: [width, 26],
+          iconAnchor: [width / 2, 13],
+        });
+      }
+
       const marker = L.marker([first.lat!, first.lng!], {
         icon,
         zIndexOffset: 500 + entries[entries.length - 1].order,
       }).addTo(group);
-      const tooltipText = isTransitionHighlight
-        ? entries
-            .map(
-              (e) =>
-                `${getTransitionPinRole(e.order, e.node.key) === 'S' ? 'Start' : 'End'}: ${e.node.title}`
-            )
-            .join(' / ')
-        : entries.map((e) => `#${e.order}: ${e.node.title}`).join(' / ');
+      const tooltipText = isSinglePointer
+        ? first.title
+        : isTransitionHighlight
+          ? entries
+              .map(
+                (e) =>
+                  `${getTransitionPinRole(e.order, e.node.key) === 'S' ? 'Start' : 'End'}: ${e.node.title}`
+              )
+              .join(' / ')
+          : entries.map((e) => `#${e.order}: ${e.node.title}`).join(' / ');
       marker.bindTooltip(safeTooltipEl(tooltipText), { direction: 'top' });
       marker.on('click', () => {
         if (drawModeRef.current !== 'idle') return;
@@ -1358,16 +1403,24 @@ export const MapPanel: React.FC<MapPanelProps> = ({
   };
 
   const activeModeLabel = TRAVEL_MODES.find((m) => m.id === travelMode)?.label ?? 'Transit';
+  const singleSelectedNode =
+    !isTransitionHighlight && orderedSelected.length === 1 ? orderedSelected[0] : null;
 
   return (
     <div
       className="h-full min-h-[420px] md:min-h-0 bg-white flex flex-col overflow-hidden"
       data-testid="map-panel"
     >
-      {/* Compact Map Header: Title + Selected Count + S/M/L + Folded Mode & Google Maps Split Button */}
+      {/* Compact Map Header: Dynamic Title (Selected Stop or Ordered Visit Map) + S/M/L + Folded Mode & Google Maps Split Button */}
       <div className="shrink-0 px-3 py-1.5 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 bg-white relative z-30">
         <div className="flex items-center gap-1.5 min-w-0">
-          <h3 className="text-sm font-semibold text-slate-900 truncate">Ordered Visit Map</h3>
+          <h3
+            data-testid="map-header-title"
+            title={singleSelectedNode ? singleSelectedNode.title : 'Ordered Visit Map'}
+            className="text-sm font-semibold text-slate-900 truncate"
+          >
+            {singleSelectedNode ? singleSelectedNode.title : 'Ordered Visit Map'}
+          </h3>
           {isTransitionHighlight && activeTransition ? (
             <span
               data-testid="map-transition-badge"
@@ -1380,6 +1433,16 @@ export const MapPanel: React.FC<MapPanelProps> = ({
                   ? 'Transition · Start'
                   : 'Transition · End'}
             </span>
+          ) : singleSelectedNode ? (
+            singleSelectedNode.location &&
+            singleSelectedNode.location !== singleSelectedNode.title && (
+              <span
+                title={singleSelectedNode.location}
+                className="hidden sm:inline-block text-xs px-2 py-0.5 rounded-full bg-slate-100 text-slate-600 border border-slate-200 font-medium truncate max-w-[160px]"
+              >
+                {singleSelectedNode.location}
+              </span>
+            )
           ) : (
             <span className="text-xs px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200 font-medium tabular-nums shrink-0">
               {orderedSelected.length} selected
@@ -1787,19 +1850,27 @@ export const MapPanel: React.FC<MapPanelProps> = ({
               {orderedSelected.map((node, idx) => (
                 <React.Fragment key={`${node.key}_${idx}`}>
                   <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full bg-slate-50 border border-slate-200 text-slate-800">
-                    <span
-                      className={`w-4 h-4 rounded-full text-[11px] font-bold text-white inline-flex items-center justify-center ${
-                        isTransitionHighlight
-                          ? 'bg-indigo-600'
-                          : node.type === 'block'
-                            ? 'bg-emerald-600'
-                            : 'bg-rose-600'
-                      }`}
-                    >
-                      {isTransitionHighlight
-                        ? getTransitionPinRole(idx + 1, node.key)
-                        : idx + 1}
-                    </span>
+                    {singleSelectedNode ? (
+                      <span
+                        className={`w-2.5 h-2.5 rounded-full shrink-0 ml-0.5 ${
+                          node.type === 'block' ? 'bg-emerald-600' : 'bg-rose-600'
+                        }`}
+                      />
+                    ) : (
+                      <span
+                        className={`w-4 h-4 rounded-full text-[11px] font-bold text-white inline-flex items-center justify-center ${
+                          isTransitionHighlight
+                            ? 'bg-indigo-600'
+                            : node.type === 'block'
+                              ? 'bg-emerald-600'
+                              : 'bg-rose-600'
+                        }`}
+                      >
+                        {isTransitionHighlight
+                          ? getTransitionPinRole(idx + 1, node.key)
+                          : idx + 1}
+                      </span>
+                    )}
                     <span className="max-w-[120px] truncate">{node.title}</span>
                     {node.lat === null && (
                       <span
