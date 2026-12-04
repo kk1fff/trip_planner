@@ -54,6 +54,10 @@ interface ScheduleGridProps {
   multiSelectMode: boolean;
   zoomPct?: number;
   readOnly?: boolean;
+  /** Draft mode: selection still works, but moving/resizing/deleting/adding is disabled. */
+  locked?: boolean;
+  /** Id of an unsaved draft block, rendered with a striped dashed style. */
+  draftBlockId?: string | null;
   previewDiff?: VersionDiff | null;
   onChangeZoomPct?: (nextPct: number) => void;
   onSelectBlock: (block: TripBlock, additive: boolean) => void;
@@ -180,6 +184,8 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
   multiSelectMode,
   zoomPct = 90,
   readOnly = false,
+  locked = false,
+  draftBlockId = null,
   previewDiff = null,
   onChangeZoomPct,
   onSelectBlock,
@@ -697,6 +703,9 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [pendingEmptySlot]);
 
+  const lockedRef = useRef(locked);
+  lockedRef.current = locked;
+
   // Global pointer, blur & Escape listeners for pointer-based block dragging
   useEffect(() => {
     const onPointerMove = (e: PointerEvent) => {
@@ -708,6 +717,7 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
       if (!session.activated) {
         const dist = Math.hypot(e.clientX - session.downX, e.clientY - session.downY);
         if (dist < DRAG_THRESHOLD_PX) return;
+        if (lockedRef.current) return;
         session.activated = true;
         document.body.style.cursor = session.mode === 'move' ? 'grabbing' : 'ns-resize';
         setActiveDrag({
@@ -1037,7 +1047,7 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
                       {dateStr} · {stopCount} stops{trCount > 0 ? ` · ${trCount} tr` : ''}
                     </div>
                   </div>
-                  {!readOnly && isBaseDate && project.dates.length > 1 && (
+                  {!readOnly && !locked && isBaseDate && project.dates.length > 1 && (
                     <button
                       onClick={() => onDeleteDate(dateStr)}
                       title={`Remove ${dateStr}`}
@@ -1223,7 +1233,7 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
                       key={h}
                       style={{ height: rowHeight }}
                       onClick={() => {
-                        if (!readOnly && !isDragging) {
+                        if (!readOnly && !locked && !isDragging) {
                           setPendingEmptySlot({ dateStr, hour: h });
                         }
                       }}
@@ -1358,8 +1368,8 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
                         ? '↳ cont.'
                         : null;
 
-                    const canResizeStart = !readOnly && (seg.part === 'single' || isStartPart);
-                    const canResizeEnd = !readOnly && (seg.part === 'single' || isEndPart);
+                    const canResizeStart = !readOnly && !locked && (seg.part === 'single' || isStartPart);
+                    const canResizeEnd = !readOnly && !locked && (seg.part === 'single' || isEndPart);
 
                     if (b.kind === 'transition') {
                       const { from, to } = resolveTransitionEndpoints(project, blocks, hotels, b);
@@ -1374,7 +1384,7 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
                           aria-label={`${b.topic}, ${formatMinutes(seg.startMin)}–${formatMinutes(seg.endMin)}`}
                           onDoubleClick={(e) => {
                             if (
-                              readOnly ||
+                              readOnly || locked ||
                               (e.target as HTMLElement).closest('button, [data-resize-handle]')
                             )
                               return;
@@ -1436,7 +1446,7 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
                                   className="w-1.5 h-1.5 rounded-full bg-violet-500"
                                 />
                               )}
-                              {!readOnly && (
+                              {!readOnly && !locked && (
                                 <button
                                   type="button"
                                   onClick={(e) => {
@@ -1485,19 +1495,30 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
                           aria-label={`${b.topic}, ${formatMinutes(seg.startMin)}–${formatMinutes(seg.endMin)}`}
                         onDoubleClick={(e) => {
                           if (
-                            readOnly ||
+                            readOnly || locked ||
                             (e.target as HTMLElement).closest('button, [data-resize-handle]')
                           )
                             return;
                           onDoubleClickBlock?.(b);
                         }}
-                        style={{ top: top + topOffset, height }}
+                        style={{
+                          top: top + topOffset,
+                          height,
+                          ...(b.id === draftBlockId
+                            ? {
+                                background:
+                                  'repeating-linear-gradient(135deg, rgba(139,92,246,0.14) 0 8px, rgba(255,255,255,0.9) 8px 16px)',
+                              }
+                            : {}),
+                        }}
                         className={`schedule-block-draggable absolute left-1.5 right-1.5 ${radiusClass} bg-white border border-l-4 ${borderAccent} px-2 py-px ${
                           readOnly ? '' : 'cursor-grab active:cursor-grabbing'
                         } overflow-hidden shadow-xs transition ${
                           isBeingDragged
                             ? 'opacity-30 grayscale-[45%]'
-                            : diffBadge === 'added'
+                            : b.id === draftBlockId
+                              ? 'border-violet-500 border-dashed ring-2 ring-violet-400/40 z-10 draft-block-pulse'
+                              : diffBadge === 'added'
                               ? 'border-emerald-500 ring-2 ring-emerald-500/40 bg-emerald-50/40 z-10'
                               : diffBadge === 'modified'
                                 ? 'border-amber-500 ring-2 ring-amber-500/40 bg-amber-50/40 z-10'
@@ -1522,6 +1543,14 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
                             {b.topic}
                           </span>
                           <div className="flex items-center gap-1 shrink-0">
+                            {b.id === draftBlockId && (
+                              <span
+                                data-testid="draft-badge"
+                                className="text-[10px] px-1 rounded bg-violet-600 text-white font-bold tracking-wide"
+                              >
+                                DRAFT
+                              </span>
+                            )}
                             {contBadge && (
                               <span className="text-[10px] px-1 rounded bg-blue-50 text-blue-700 font-semibold">
                                 {contBadge}
@@ -1551,7 +1580,7 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
                                 {orderIdx + 1}
                               </span>
                             )}
-                            {!readOnly && (
+                            {!readOnly && !locked && (
                               <button
                                 type="button"
                                 onClick={(e) => {

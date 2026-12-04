@@ -3,6 +3,7 @@ import L from 'leaflet';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { useHoveredPlace } from '../placesStore';
 import { PLACE_ICONS } from './BlockPlaces';
+import type { MapCandidate } from '../candidate';
 import { setWorkerUrl } from 'maplibre-gl';
 import maplibreWorkerUrl from 'maplibre-gl/dist/maplibre-gl-worker.mjs?url';
 import { maplibreGL } from '@maplibre/maplibre-gl-leaflet';
@@ -153,6 +154,12 @@ interface MapPanelProps {
   hotels: DayHotel[];
   selectedNodes: string[];
   activeTransition?: ActiveTransitionHighlight | null;
+  /** Pending (unsaved) location drawn as a violet pin. */
+  candidate?: MapCandidate | null;
+  /** Stops the candidate would sit between; drawn as dashed violet links. */
+  candidateLinks?: Array<{ lat: number; lng: number }>;
+  /** The pin is an unsaved draft block (shown with a DRAFT tooltip). */
+  candidateIsDraft?: boolean;
   readOnly?: boolean;
   travelMode: TravelMode;
   mapWidthPct?: number;
@@ -251,6 +258,9 @@ export const MapPanel: React.FC<MapPanelProps> = ({
   hotels,
   selectedNodes,
   activeTransition = null,
+  candidate = null,
+  candidateLinks = [],
+  candidateIsDraft = false,
   readOnly = false,
   travelMode,
   mapWidthPct,
@@ -1073,6 +1083,67 @@ export const MapPanel: React.FC<MapPanelProps> = ({
       scheduleSnapshotSync(250);
     }
   }, [drawings, scheduleSnapshotSync]);
+
+  // Pending-location pin (Locate / Find-a-day). Distinct violet "star" pin + dashed links.
+  const candidateGroupRef = useRef<L.LayerGroup | null>(null);
+  const candidateLinksKey = candidateLinks.map((p) => `${p.lat},${p.lng}`).join(';');
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map) return;
+    if (!candidateGroupRef.current || !map.hasLayer(candidateGroupRef.current)) {
+      candidateGroupRef.current = L.layerGroup().addTo(map);
+    }
+    const g = candidateGroupRef.current;
+    g.clearLayers();
+    if (!candidate) return;
+    const c: [number, number] = [candidate.lat, candidate.lng];
+    for (const p of candidateLinks) {
+      L.polyline([c, [p.lat, p.lng]], {
+        color: '#7c3aed',
+        weight: 2.4,
+        opacity: 0.85,
+        dashArray: '2 6',
+        lineCap: 'round',
+        interactive: false,
+      }).addTo(g);
+    }
+    const icon = L.divIcon({
+      className: 'trip-pin-icon',
+      html: `<div data-testid="candidate-pin" style="position:relative;width:34px;height:34px;display:flex;align-items:center;justify-content:center;"><span style="position:absolute;inset:0;border-radius:9999px;background:rgba(124,58,237,0.22);animation:candidate-pulse 1.8s ease-out infinite;"></span><div style="position:relative;width:24px;height:24px;border-radius:9999px;background:#7c3aed;border:2.5px solid #fff;box-shadow:0 2px 8px rgba(0,0,0,0.4);display:flex;align-items:center;justify-content:center;"><svg width="12" height="12" viewBox="0 0 24 24" fill="#fff"><path d="M12 2l2.9 6.6 7.1.6-5.4 4.7 1.6 7-6.2-3.7-6.2 3.7 1.6-7L2 9.2l7.1-.6z"/></svg></div></div>`,
+      iconSize: [34, 34],
+      iconAnchor: [17, 17],
+    });
+    L.marker(c, { icon, zIndexOffset: 900 })
+      .bindTooltip(
+        safeTooltipEl(
+          candidateIsDraft
+            ? `DRAFT: ${candidate.label} (not saved)`
+            : `${candidate.label}${candidate.source === 'locate' ? ' (located — not saved yet)' : ' (candidate)'}`
+        ),
+        { direction: 'top', offset: [0, -12] }
+      )
+      .addTo(g);
+  }, [candidate, candidateLinks, candidateLinksKey, candidateIsDraft]);
+
+  // Bring the candidate into view (after the selection effects have settled).
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || !candidate) return;
+    const t = window.setTimeout(() => {
+      const pts: Array<[number, number]> = [[candidate.lat, candidate.lng]];
+      candidateLinks.forEach((p) => pts.push([p.lat, p.lng]));
+      if (candidate.source === 'finder') {
+        selectedWithCoordsRef.current.forEach((n) => pts.push([n.lat!, n.lng!]));
+      }
+      if (pts.length > 1) {
+        map.fitBounds(L.latLngBounds(pts), { padding: [70, 70], maxZoom: 15, animate: true });
+      } else {
+        map.setView(pts[0], Math.max(map.getZoom(), 15), { animate: true });
+      }
+    }, 450);
+    return () => window.clearTimeout(t);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [candidate?.lat, candidate?.lng, candidateLinksKey]);
 
   // Places only show when exactly one block is selected (never in multi-select / route view).
   const focusedBlock = useMemo(() => {
