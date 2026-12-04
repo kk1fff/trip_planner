@@ -14,3 +14,11 @@ rm -rf e2e/out && mkdir -p e2e/out
 export E2E_UID="$(id -u)" E2E_GID="$(id -g)"
 docker compose -f "$F" build
 docker compose -f "$F" run --rm e2e npx playwright test ${ARGS[@]+"${ARGS[@]}"}
+
+# Persistence needs a restart of the app between two phases (same data volume).
+# Skipped when the caller selected specific tests.
+if [[ $# -eq 0 ]]; then
+  docker compose -f "$F" run --rm -e E2E_PHASE=before e2e npx playwright test persistence
+  docker compose -f "$F" restart web
+  docker compose -f "$F" run --rm -e E2E_PHASE=after e2e npx playwright test persistence
+fi

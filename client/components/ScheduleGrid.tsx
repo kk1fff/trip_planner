@@ -1243,7 +1243,7 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
                             )}
                           </div>
                           {showOrderBadges && orderIdx >= 0 && (
-                            <span className="w-5 h-5 rounded-full bg-emerald-600 text-white text-xs font-bold flex items-center justify-center shrink-0">
+                            <span data-testid="order-badge" className="w-5 h-5 rounded-full bg-emerald-600 text-white text-xs font-bold flex items-center justify-center shrink-0">
                               {orderIdx + 1}
                             </span>
                           )}
@@ -1795,7 +1795,7 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
                               />
                             )}
                             {showOrderBadges && orderIdx >= 0 && (
-                              <span className="w-5 h-5 rounded-full bg-emerald-600 text-white text-xs font-bold flex items-center justify-center">
+                              <span data-testid="order-badge" className="w-5 h-5 rounded-full bg-emerald-600 text-white text-xs font-bold flex items-center justify-center">
                                 {orderIdx + 1}
                               </span>
                             )}
@@ -2089,7 +2089,7 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
                             )}
                           </div>
                           {showOrderBadges && orderIdx >= 0 && (
-                            <span className="w-5 h-5 rounded-full bg-emerald-600 text-white text-xs font-bold flex items-center justify-center shrink-0">
+                            <span data-testid="order-badge" className="w-5 h-5 rounded-full bg-emerald-600 text-white text-xs font-bold flex items-center justify-center shrink-0">
                               {orderIdx + 1}
                             </span>
                           )}
