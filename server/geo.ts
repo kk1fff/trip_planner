@@ -22,7 +22,7 @@ export async function geocodeLocation(query: string): Promise<GeocodeResult[]> {
   const cached = geocodeCache.get(key);
   if (cached) return cached;
 
-  const url = new URL('https://nominatim.openstreetmap.org/search');
+  const url = new URL(process.env.NOMINATIM_URL || 'https://nominatim.openstreetmap.org/search');
   url.searchParams.set('q', query.trim());
   url.searchParams.set('format', 'json');
   url.searchParams.set('limit', '5');
@@ -72,7 +72,8 @@ export async function fetchOsrmMultiRoute(params: {
   };
   const profile = profileMap[params.mode] || 'driving';
   const coords = params.points.map((p) => `${p.lng},${p.lat}`).join(';');
-  const url = `https://router.project-osrm.org/route/v1/${profile}/${coords}?overview=full&geometries=geojson`;
+  const osrmBase = (process.env.OSRM_URL || 'https://router.project-osrm.org').replace(/\/+$/, '');
+  const url = `${osrmBase}/route/v1/${profile}/${coords}?overview=full&geometries=geojson`;
 
   try {
     const res = await fetch(url, {
