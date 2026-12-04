@@ -78,7 +78,8 @@ const BLOCK_INSET_PX = 6;
 const LANE_GAP_PX = 3;
 const CHIP_H = 15;
 const CHIP_RESERVE_PX = 64;
-const SHORT_ACTIVITY_PX = 18;
+/** Blocks shorter than this can't fit their text; they collapse to a strip + duration chip. */
+const COMPACT_BLOCK_PX = 24;
 
 const CHIP_TONE: Record<string, { strip: string; bar: string; chip: string }> = {
   transition: { strip: 'bg-indigo-500/15 border-indigo-400', bar: 'bg-indigo-600', chip: 'bg-indigo-100 border-indigo-300 text-indigo-900' },
@@ -1367,8 +1368,7 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
               const shadeSegs = shadeByDate.get(dateStr) ?? [];
               const isChipSeg = (sg: { block: { id: string; kind: string }; startMin: number; endMin: number }) =>
                 sg.block.id !== draftBlockId &&
-                (sg.block.kind === 'transition' ||
-                  ((sg.endMin - sg.startMin) / 60) * rowHeight < SHORT_ACTIVITY_PX);
+                ((sg.endMin - sg.startMin) / 60) * rowHeight < COMPACT_BLOCK_PX;
               const laneLayout = computeLanes(segs.filter((sg) => !isChipSeg(sg)));
               const chipSegs = segs.filter(isChipSeg).sort((a, b) => a.startMin - b.startMin);
               const chipOrder = new Map(chipSegs.map((sg, i) => [`${sg.block.id}_${sg.part}_${sg.dateStr}`, i]));
@@ -1604,6 +1604,132 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
                               </button>
                             )}
                           </div>
+                          {canResizeEnd && (
+                            <div
+                              data-resize-handle="end"
+                              data-testid={`block-resize-end-${b.id}`}
+                              title="Drag bottom edge to resize end time"
+                              onPointerDown={(e) => handleResizePointerDown(e, seg, 'end')}
+                              className="block-resize-handle block-resize-handle-bottom"
+                            />
+                          )}
+                        </div>
+                      );
+                    }
+
+                    if (b.kind === 'transition') {
+                      const { from, to } = resolveTransitionEndpoints(project, blocks, hotels, b);
+                      const durationMins = Math.max(1, Math.round((b.endUtc - b.startUtc) / 60000));
+                      return (
+                        <div
+                          key={`${b.id}_${seg.part}_${seg.dateStr}`}
+                          data-testid={`block-seg-${b.id}-${seg.dateStr}`}
+                          data-block-id={b.id}
+                          onPointerDown={(e) => handleSegmentPointerDown(e, seg)}
+                          {...hoverHandlers(b.id)}
+                          aria-label={`${b.topic}, ${formatMinutes(seg.startMin)}–${formatMinutes(seg.endMin)}`}
+                          onDoubleClick={(e) => {
+                            if (
+                              readOnly || locked ||
+                              (e.target as HTMLElement).closest('button, [data-resize-handle]')
+                            )
+                              return;
+                            onDoubleClickBlock?.(b);
+                          }}
+                          style={{ top: top + topOffset, height, ...laneStyle(laneLayout.info.get(`${b.id}_${seg.part}_${seg.dateStr}`)) }}
+                          className={`schedule-block-draggable lane-block absolute ${radiusClass} border px-2 py-px ${
+                            readOnly ? '' : 'cursor-grab active:cursor-grabbing'
+                          } overflow-hidden transition bg-indigo-100 text-indigo-950 ${
+                            armedBlockId === b.id ? 'ring-2 ring-blue-500 shadow-lg scale-[1.02] z-20' : ''
+                          } ${
+                            isBeingDragged
+                              ? 'opacity-30 grayscale-[45%]'
+                              : diffBadge === 'added'
+                                ? 'border-emerald-500 ring-2 ring-emerald-500/40 bg-emerald-50/75 z-10'
+                                : diffBadge === 'modified'
+                                  ? 'border-amber-500 ring-2 ring-amber-500/40 bg-amber-50/75 z-10'
+                                  : isEditing
+                                    ? 'border-blue-600 ring-2 ring-blue-500/35 z-10'
+                                    : 'border-indigo-300 hover:border-indigo-500'
+                          }`}
+                        >
+                          {canResizeStart && (
+                            <div
+                              data-resize-handle="start"
+                              data-testid={`block-resize-start-${b.id}`}
+                              title="Drag top edge to resize start time"
+                              onPointerDown={(e) => handleResizePointerDown(e, seg, 'start')}
+                              className="block-resize-handle block-resize-handle-top"
+                            />
+                          )}
+                          <div className="flex items-center justify-between gap-1">
+                            <div className="flex items-center gap-1 min-w-0">
+                              <ModeIcon mode={b.travelMode} />
+                              <span className="text-[11px] font-semibold text-indigo-950 shrink-0">
+                                {b.durationText || `${durationMins}m`}
+                              </span>
+                              {(laneLayout.info.get(`${b.id}_${seg.part}_${seg.dateStr}`)?.lanes ?? 1) === 1 && (from.label || to.label) && (
+                                <span className="text-[11px] text-indigo-700/80 truncate">
+                                  {from.location || from.label} → {to.location || to.label}
+                                </span>
+                              )}
+                            </div>
+                            <div className="flex items-center gap-1 shrink-0">
+{(laneLayout.info.get(`${b.id}_${seg.part}_${seg.dateStr}`)?.overlaps ?? 0) > 0 && (
+                                <span
+                                  data-testid="overlap-badge"
+                                  title={`Overlaps ${laneLayout.info.get(`${b.id}_${seg.part}_${seg.dateStr}`)?.overlaps} other block(s)`}
+                                  className="inline-flex items-center gap-0.5 text-[10px] px-1 rounded bg-amber-100 text-amber-800 font-semibold"
+                                >
+                                  <AlertTriangle className="w-2.5 h-2.5" />
+                                  {laneLayout.info.get(`${b.id}_${seg.part}_${seg.dateStr}`)?.overlaps}
+                                </span>
+                              )}
+                              {contBadge && (
+                                <span className="text-[10px] px-1 rounded bg-indigo-100 text-indigo-700 font-semibold">
+                                  {contBadge}
+                                </span>
+                              )}
+                              {diffBadge && (
+                                <span
+                                  className={`text-[10px] px-1 rounded font-semibold ${
+                                    diffBadge === 'added'
+                                      ? 'bg-emerald-100 text-emerald-800'
+                                      : 'bg-amber-100 text-amber-800'
+                                  }`}
+                                >
+                                  {diffBadge === 'added' ? '+Added' : '~Edited'}
+                                </span>
+                              )}
+                              {b.updatedBy === 'agent' && (
+                                <span
+                                  title="Edited by MCP"
+                                  role="img"
+                                  aria-label="Edited by MCP"
+                                  className="w-1.5 h-1.5 rounded-full bg-violet-500"
+                                />
+                              )}
+                              {!readOnly && !locked && (
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    setPendingEmptySlot(null);
+                                    onDeleteBlock(b.id);
+                                  }}
+                                  title="Delete transition"
+                                  className="p-0.5 text-indigo-400 hover:text-rose-600 cursor-pointer"
+                                >
+                                  <X className="w-3 h-3" />
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                          {height >= 40 && (
+                            <div className="text-[11px] font-mono text-indigo-700/80 truncate">
+                              {formatMinutes(seg.startMin)}–{formatMinutes(seg.endMin)}
+                            </div>
+                          )}
                           {canResizeEnd && (
                             <div
                               data-resize-handle="end"
