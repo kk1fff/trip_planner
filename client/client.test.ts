@@ -69,7 +69,8 @@ test('computeDayFits: prefers the nearby day and slots between neighbours', () =
 test('computeDayFits: penalises tight gaps and counts hotels as route anchors', () => {
   const cand = { lat: 35.0, lng: 139.0 };
   const tight = computeDayFits(cand, [blk('a', '2026-04-01', '08:00', '21:50', 35.0, 139.0)], [], ['2026-04-01'], TZ)[0];
-  assert.ok(tight.gapMin < 45 || tight.score >= 3, 'only crammed insertion points are available');
+  assert.equal(tight.gapMin, 0, 'ties go to the first slot: zero minutes free before an 08:00 block');
+  assert.ok(tight.score >= 3, 'tight gap is penalised');
 
   const withHotels = computeDayFits(cand, [], [hotel('h1', 'start', '2026-04-01', 35.1, 139.1), hotel('h2', 'end', '2026-04-01', 35.2, 139.2)], ['2026-04-01'], TZ)[0];
   assert.equal(withHotels.empty, false);
@@ -83,7 +84,6 @@ test('computeDayFits: penalises tight gaps and counts hotels as route anchors', 
 });
 
 test('computeDayFits: a block belongs to the day it starts on in the display timezone', () => {
-  // 23:30 JST on Apr 1 is 14:30Z; seen from New York it is Apr 1 10:30
   const b = blk('late', '2026-04-01', '23:30', '23:45', 35.7, 139.7);
   assert.equal(computeDayFits({ lat: 35.7, lng: 139.7 }, [b], [], ['2026-04-01'], TZ)[0].stopCount, 1);
   assert.equal(computeDayFits({ lat: 35.7, lng: 139.7 }, [b], [], ['2026-04-02'], TZ)[0].stopCount, 0);

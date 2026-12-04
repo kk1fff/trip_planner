@@ -270,10 +270,7 @@ test('Auth: a session past its expiry is rejected even with a valid signature', 
 
     const { DatabaseSync } = await import('node:sqlite');
     const db = new DatabaseSync(`${srv.dir}/trip_planner.db`);
-    const cols = (db.prepare("PRAGMA table_info(sessions)").all() as Array<{ name: string }>).map((c) => c.name);
-    const expCol = cols.find((c) => /expire/i.test(c));
-    assert.ok(expCol, `sessions table has an expiry column (${cols.join(',')})`);
-    db.prepare(`UPDATE sessions SET ${expCol} = ?`).run(Date.now() - 60_000);
+    db.prepare('UPDATE sessions SET expires_at = ?').run(Date.now() - 60_000);
     db.close();
 
     assert.equal((await api.get(`/api/projects/${pid}/snapshot`, pair)).status, 401);
@@ -365,7 +362,10 @@ test('SSE: init snapshot, per-project broadcast on REST and MCP writes, project_
     // delete tells everyone on the project
     await api.del(`/api/projects/${A.pid}`);
     await sa.waitFor((e) => e.type === 'project_deleted');
-    await new Promise((r) => setTimeout(r, 100));
+    for (let i = 0; i < 40; i++) {
+      if (((await (await fetch(`${srv.base}/api/health`)).json()) as J).sse.totalClients === 1) break;
+      await new Promise((r) => setTimeout(r, 50));
+    }
     assert.equal(((await (await fetch(`${srv.base}/api/health`)).json()) as J).sse.totalClients, 1);
 
     // client disconnect is cleaned up
@@ -437,6 +437,7 @@ test('Geocode & OSRM proxies: success, caching, validation, upstream failure (st
     assert.match(stub.hits[fallbackHits], /^\/route\/v1\/driving\//);
 
     mode = 'fail';
+    // pins current behaviour: an upstream failure is reported as "no route" (404), unlike geocode's 502
     assert.equal((await api.post('/api/osrm-route', { points: pts, mode: 'walking' })).status, 404);
   } finally {
     await srv.stop();

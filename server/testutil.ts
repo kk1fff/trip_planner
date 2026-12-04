@@ -40,6 +40,7 @@ export async function startServer(extraEnv: Record<string, string> = {}): Promis
     }
     if (i > 150) {
       child.kill();
+      fs.rmSync(dir, { recursive: true, force: true });
       throw new Error('server did not start');
     }
     await new Promise((r) => setTimeout(r, 100));
@@ -48,8 +49,13 @@ export async function startServer(extraEnv: Record<string, string> = {}): Promis
     base,
     dir,
     stop: async () => {
-      child.kill();
-      await new Promise((r) => setTimeout(r, 100));
+      if (child.exitCode === null) {
+        const exited = new Promise((r) => child.once('exit', r));
+        child.kill();
+        const timer = setTimeout(() => child.kill('SIGKILL'), 3000);
+        await exited;
+        clearTimeout(timer);
+      }
       fs.rmSync(dir, { recursive: true, force: true });
     },
   };
