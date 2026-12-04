@@ -245,6 +245,9 @@ body {
 
 .block-resize-handle-top {
   top: 0;
+  /* Keep clear of the close / MCP buttons at the top-right, but stay symmetric so the
+     visible bar is centred exactly like the bottom handle. */
+  left: 26px;
   right: 26px;
 }
 
