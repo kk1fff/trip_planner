@@ -85,14 +85,6 @@ function ProjectView({
   projectId: string;
   onNavigate: (path: string, replace?: boolean) => void;
 }) {
-  const browserTz = useMemo(() => {
-    try {
-      return Intl.DateTimeFormat().resolvedOptions().timeZone || 'Asia/Tokyo';
-    } catch {
-      return 'Asia/Tokyo';
-    }
-  }, []);
-
   const [loadError, setLoadError] = useState<{ message: string; notFound: boolean } | null>(null);
   const [bootNonce, setBootNonce] = useState(0);
   const [snapshot, setSnapshot] = useState<AppSnapshot | null>(null);
@@ -293,7 +285,7 @@ function ProjectView({
 
     (async () => {
       try {
-        await bootstrapSession(projectId, browserTz);
+        await bootstrapSession(projectId);
         const snap = await fetchSnapshot(projectId);
         if (cancelled) return;
         rememberProject({ id: snap.project.id, name: snap.project.name }, true);
@@ -329,7 +321,7 @@ function ProjectView({
       cancelled = true;
       unsub?.();
     };
-  }, [projectId, bootNonce, browserTz, showToast]);
+  }, [projectId, bootNonce, showToast]);
 
   const activeProjectIdForHistory = snapshot?.project.id ?? null;
   const currentVersionNumForHistory = snapshot?.currentVersionNum ?? 0;
@@ -759,9 +751,14 @@ function ProjectView({
   const { session, project: activeProject, blocks, hotels } = snapshot;
   const recentProjects = getRecentProjects();
 
-  const tzOptions = COMMON_TIMEZONES.some((t) => t.id === session.displayTimezone)
-    ? COMMON_TIMEZONES
-    : [{ id: session.displayTimezone, label: session.displayTimezone }, ...COMMON_TIMEZONES];
+  // Always offer the project's own zone (picking it means "follow the project") and the current view
+  const tzOptions = (() => {
+    const extra = [session.displayTimezone, activeProject.homeTimezone]
+      .filter((id, i, arr) => arr.indexOf(id) === i)
+      .filter((id) => !COMMON_TIMEZONES.some((t) => t.id === id))
+      .map((id) => ({ id, label: id }));
+    return [...extra, ...COMMON_TIMEZONES];
+  })();
 
   const tripRefMs = blocks[0]
     ? blocks[0].startUtc
@@ -888,7 +885,7 @@ function ProjectView({
       const created = await createProjectApi({
         name: `Untitled Trip #${recentProjects.length + 1}`,
         description: 'Blank trip plan — add blocks or let your MCP agent design it.',
-        homeTimezone: session.displayTimezone,
+        homeTimezone: activeProject.homeTimezone,
         numDays: 3,
       });
       rememberProject({ id: created.id, name: created.name }, true);
@@ -2067,8 +2064,7 @@ export default function App() {
     let cancelled = false;
     (async () => {
       try {
-        const tz = Intl.DateTimeFormat().resolvedOptions().timeZone || undefined;
-        const res = await claimLegacySession(legacyKey, tz);
+        const res = await claimLegacySession(legacyKey);
         for (const p of res.projects) rememberProject(p, false);
         if (!cancelled) navigate(projectPath(res.projectId), true);
       } catch {
