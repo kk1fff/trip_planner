@@ -26,6 +26,7 @@ import {
   formatMinutes,
   formatNiceDate,
   getTimezoneShortName,
+  getTimezoneOffsetMinutes,
   projectBlockSegments,
   projectHotel,
   resolveTransitionEndpoints,
@@ -211,6 +212,15 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
     hour: number;
   } | null>(null);
 
+  const [hover, setHover] = useState<{ blockId: string; rect: DOMRect } | null>(null);
+  const hoverHandlers = (blockId: string) => ({
+    onPointerEnter: (e: React.PointerEvent<HTMLElement>) => {
+      if (e.pointerType !== 'mouse' || e.buttons !== 0) return;
+      setHover({ blockId, rect: e.currentTarget.getBoundingClientRect() });
+    },
+    onPointerLeave: () => setHover((h) => (h?.blockId === blockId ? null : h)),
+  });
+
   const dragSessionRef = useRef<DragSession | null>(null);
   const autoScrollRafRef = useRef<number | null>(null);
   const prevRowHeightRef = useRef<number>(rowHeight);
@@ -231,6 +241,21 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
   onChangeZoomPctRef.current = onChangeZoomPct;
   const zoomPctRef = useRef(zoomPct);
   zoomPctRef.current = zoomPct;
+
+  useEffect(() => {
+    if (activeDrag) setHover(null);
+  }, [activeDrag]);
+  useEffect(() => {
+    if (!hover) return;
+    const clear = () => setHover(null);
+    const el = gridBodyRef.current;
+    el?.addEventListener('scroll', clear, { passive: true });
+    window.addEventListener('scroll', clear, true);
+    return () => {
+      el?.removeEventListener('scroll', clear);
+      window.removeEventListener('scroll', clear, true);
+    };
+  }, [hover]);
 
   const dispShort = useMemo(() => {
     const refMs = blocks[0]?.startUtc ?? Date.now();
@@ -1216,7 +1241,7 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
                     const bottomTrim = isStartPart || isMidPart ? 0 : 2;
                     const topOffset = isEndPart || isMidPart ? 0 : 1;
                     const rawHeight = ((seg.endMin - seg.startMin) / 60) * rowHeight - bottomTrim;
-                    const height = Math.max(22, rawHeight);
+                    const height = Math.max(20, rawHeight);
 
                     const isBeingDragged = activeDrag?.blockId === b.id;
                     const isEditing =
@@ -1249,6 +1274,7 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
                           data-testid={`block-seg-${b.id}-${seg.dateStr}`}
                           data-block-id={b.id}
                           onPointerDown={(e) => handleSegmentPointerDown(e, seg)}
+                          {...hoverHandlers(b.id)}
                           onDoubleClick={(e) => {
                             if (
                               readOnly ||
@@ -1258,7 +1284,7 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
                             onDoubleClickBlock?.(b);
                           }}
                           style={{ top: top + topOffset, height }}
-                          className={`schedule-block-draggable absolute left-2 right-2 ${radiusClass} border border-dashed px-2 py-0.5 ${
+                          className={`schedule-block-draggable absolute left-2 right-2 ${radiusClass} border border-dashed px-2 py-px ${
                             readOnly ? '' : 'cursor-grab active:cursor-grabbing'
                           } overflow-hidden transition bg-indigo-50/85 ${
                             isBeingDragged
@@ -1286,18 +1312,17 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
                               <ModeIcon mode={b.travelMode} />
                               <span className="text-[11px] font-semibold text-indigo-950 truncate">
                                 {b.durationText || `${durationMins}m`}
-                                {b.costEstimate ? ` · ${b.costEstimate}` : ''}
                               </span>
                             </div>
                             <div className="flex items-center gap-1 shrink-0">
                               {contBadge && (
-                                <span className="text-[10px] px-1 py-0.5 rounded bg-indigo-100 text-indigo-700 font-semibold">
+                                <span className="text-[10px] px-1 rounded bg-indigo-100 text-indigo-700 font-semibold">
                                   {contBadge}
                                 </span>
                               )}
                               {diffBadge && (
                                 <span
-                                  className={`text-[10px] px-1 py-0.5 rounded font-semibold ${
+                                  className={`text-[10px] px-1 rounded font-semibold ${
                                     diffBadge === 'added'
                                       ? 'bg-emerald-100 text-emerald-800'
                                       : 'bg-amber-100 text-amber-800'
@@ -1306,9 +1331,12 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
                                   {diffBadge === 'added' ? '+Added' : '~Edited'}
                                 </span>
                               )}
-                              <span className="text-[10px] font-mono text-indigo-700/80">
-                                {formatMinutes(seg.startMin)}–{formatMinutes(seg.endMin)}
-                              </span>
+                              {b.updatedBy === 'agent' && (
+                                <span
+                                  title="Edited by MCP"
+                                  className="w-1.5 h-1.5 rounded-full bg-violet-500"
+                                />
+                              )}
                               {!readOnly && (
                                 <button
                                   type="button"
@@ -1325,18 +1353,6 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
                               )}
                             </div>
                           </div>
-                          {height >= 34 && (
-                            <div className="text-[11px] text-indigo-800/90 truncate flex items-center gap-1">
-                              <span className="truncate">{from.label}</span>
-                              <ArrowRight className="w-3 h-3 shrink-0" />
-                              <span className="truncate">{to.label}</span>
-                            </div>
-                          )}
-                          {height > 66 && b.notes && (
-                            <div className="text-[11px] text-indigo-900/75 truncate mt-0.5">
-                              {b.notes}
-                            </div>
-                          )}
                           {canResizeEnd && (
                             <div
                               data-resize-handle="end"
@@ -1354,15 +1370,14 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
                     const nodeKey = `blk:${b.id}`;
                     const orderIdx = selectedNodes.indexOf(nodeKey);
                     const borderAccent = CATEGORY_BORDER[b.category] ?? 'border-l-blue-500';
-                    const startHome = utcMsToZonedParts(b.startUtc, project.homeTimezone);
-                    const showHomeHint = displayTimezone !== project.homeTimezone;
-
+                
                     return (
                       <div
                         key={`${b.id}_${seg.part}_${seg.dateStr}`}
                         data-testid={`block-seg-${b.id}-${seg.dateStr}`}
                         data-block-id={b.id}
                         onPointerDown={(e) => handleSegmentPointerDown(e, seg)}
+                        {...hoverHandlers(b.id)}
                         onDoubleClick={(e) => {
                           if (
                             readOnly ||
@@ -1372,7 +1387,7 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
                           onDoubleClickBlock?.(b);
                         }}
                         style={{ top: top + topOffset, height }}
-                        className={`schedule-block-draggable absolute left-1.5 right-1.5 ${radiusClass} bg-white border border-l-4 ${borderAccent} px-2 py-1 ${
+                        className={`schedule-block-draggable absolute left-1.5 right-1.5 ${radiusClass} bg-white border border-l-4 ${borderAccent} px-2 py-px ${
                           readOnly ? '' : 'cursor-grab active:cursor-grabbing'
                         } overflow-hidden shadow-xs transition ${
                           isBeingDragged
@@ -1398,18 +1413,18 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
                           />
                         )}
                         <div className="flex items-center justify-between gap-1">
-                          <span className="text-[11px] font-mono text-slate-500 truncate">
-                            {formatMinutes(seg.startMin)}–{formatMinutes(seg.endMin)} {dispShort}
+                          <span className="text-xs font-semibold text-slate-900 truncate">
+                            {b.topic}
                           </span>
                           <div className="flex items-center gap-1 shrink-0">
                             {contBadge && (
-                              <span className="text-[10px] px-1 py-0.5 rounded bg-blue-50 text-blue-700 font-semibold">
+                              <span className="text-[10px] px-1 rounded bg-blue-50 text-blue-700 font-semibold">
                                 {contBadge}
                               </span>
                             )}
                             {diffBadge && (
                               <span
-                                className={`text-[10px] px-1 py-0.5 rounded font-semibold ${
+                                className={`text-[10px] px-1 rounded font-semibold ${
                                   diffBadge === 'added'
                                     ? 'bg-emerald-100 text-emerald-800'
                                     : 'bg-amber-100 text-amber-800'
@@ -1419,9 +1434,10 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
                               </span>
                             )}
                             {b.updatedBy === 'agent' && (
-                              <span className="text-[10px] px-1 py-0.5 rounded bg-violet-100 text-violet-700 font-semibold">
-                                MCP
-                              </span>
+                              <span
+                                title="Edited by MCP"
+                                className="w-1.5 h-1.5 rounded-full bg-violet-500"
+                              />
                             )}
                             {showOrderBadges && orderIdx >= 0 && (
                               <span className="w-5 h-5 rounded-full bg-emerald-600 text-white text-xs font-bold flex items-center justify-center">
@@ -1444,22 +1460,6 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
                             )}
                           </div>
                         </div>
-                        {height >= 32 && (
-                          <div className="text-xs font-semibold text-slate-900 truncate mt-0.5">
-                            {b.topic}
-                          </div>
-                        )}
-                        {height > 54 && !isEndPart && (
-                          <div className="text-[11px] text-slate-500 truncate flex items-center gap-1 mt-0.5">
-                            <MapPin className="w-3 h-3 shrink-0 text-slate-400" />
-                            <span className="truncate">{b.location || 'No location set'}</span>
-                          </div>
-                        )}
-                        {height > 74 && showHomeHint && !isEndPart && (
-                          <div className="text-[10px] text-blue-600/90 truncate mt-0.5">
-                            Home TZ: {startHome.dateStr} {formatMinutes(startHome.minutes)}
-                          </div>
-                        )}
                         {canResizeEnd && (
                           <div
                             data-resize-handle="end"
@@ -1731,6 +1731,75 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
           </div>
         </div>
       </div>
+
+      {/* Hover detail panel */}
+      {hover && !activeDrag && (() => {
+        const hb = blocks.find((x) => x.id === hover.blockId);
+        if (!hb) return null;
+        const W = 280;
+        const r = hover.rect;
+        const placeRight = r.right + 12 + W <= window.innerWidth;
+        const left = placeRight ? r.right + 12 : Math.max(8, r.left - 12 - W);
+        const top = Math.min(Math.max(8, r.top), Math.max(8, window.innerHeight - 260));
+        const sp = utcMsToZonedParts(hb.startUtc, displayTimezone);
+        const ep = utcMsToZonedParts(hb.endUtc, displayTimezone);
+        const mins = Math.max(1, Math.round((hb.endUtc - hb.startUtc) / 60000));
+        const off = getTimezoneOffsetMinutes(displayTimezone, hb.startUtc);
+        const offLabel = `GMT${off >= 0 ? '+' : '-'}${Math.floor(Math.abs(off) / 60)}${
+          Math.abs(off) % 60 ? ':' + String(Math.abs(off) % 60).padStart(2, '0') : ''
+        }`;
+        const isT = hb.kind === 'transition';
+        const ends = isT ? resolveTransitionEndpoints(project, blocks, hotels, hb) : null;
+        const range = `${formatMinutes(sp.minutes)}–${formatMinutes(ep.minutes)}${
+          ep.dateStr !== sp.dateStr ? ` (${formatShortMonthDay(ep.dateStr)})` : ''
+        }`;
+        return (
+          <div
+            data-testid="block-hover-panel"
+            style={{ position: 'fixed', left, top, width: W }}
+            className="z-50 pointer-events-none rounded-lg border border-slate-200 bg-white shadow-lg p-3 text-xs"
+          >
+            <div className="font-semibold text-sm text-slate-900 break-words">
+              {isT ? `${hb.durationText || formatDurationShort(mins)} · ${hb.travelMode}` : hb.topic}
+            </div>
+            <div className="mt-1 font-mono text-[11px] text-slate-500">
+              {range} · {formatDurationShort(mins)} · {/GMT|UTC/.test(dispShort) ? dispShort : `${dispShort} ${offLabel}`}
+            </div>
+            {isT && ends && (
+              <div className="mt-2 flex items-center gap-1 text-slate-700">
+                <span className="truncate">{ends.from.label}</span>
+                <ArrowRight className="w-3 h-3 shrink-0" />
+                <span className="truncate">{ends.to.label}</span>
+              </div>
+            )}
+            {!isT && hb.location && (
+              <div className="mt-2 flex items-start gap-1 text-slate-700">
+                <MapPin className="w-3 h-3 mt-0.5 shrink-0 text-slate-400" />
+                <span>
+                  {hb.location}
+                  {hb.address && <span className="block text-slate-500">{hb.address}</span>}
+                </span>
+              </div>
+            )}
+            {isT && hb.costEstimate && <div className="mt-1 text-slate-600">{hb.costEstimate}</div>}
+            {hb.notes && (
+              <div className="mt-2 text-slate-600 whitespace-pre-wrap line-clamp-6">{hb.notes}</div>
+            )}
+            <div className="mt-2 flex gap-1.5">
+              {!isT && (
+                <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 capitalize">
+                  {hb.category}
+                </span>
+              )}
+              {hb.updatedBy === 'agent' && (
+                <span className="px-1.5 py-0.5 rounded bg-violet-100 text-violet-700">
+                  Edited by MCP
+                </span>
+              )}
+            </div>
+          </div>
+        );
+      })()}
 
       {/* Floating Drag Ghost (move mode only; resize uses shaded preview directly) */}
       {activeDrag && activeDrag.mode === 'move' && (
