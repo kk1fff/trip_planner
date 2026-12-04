@@ -699,7 +699,7 @@ export const EditPanel: React.FC<EditPanelProps> = ({
             <div className="flex items-center justify-between">
               <span className="font-semibold text-slate-700 text-xs">Start ({dispShort})</span>
             </div>
-            <div className="grid grid-cols-2 gap-1.5">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
               <div>
                 <label className="block text-slate-500 mb-1">Start Date</label>
                 <input
@@ -723,7 +723,7 @@ export const EditPanel: React.FC<EditPanelProps> = ({
                     }
                     setStartDate(nextStart);
                   }}
-                  className="w-full px-1.5 py-1 rounded-lg border border-slate-300 bg-white text-xs"
+                  className="w-full min-w-0 px-1.5 py-1 rounded-lg border border-slate-300 bg-white text-xs"
                 />
               </div>
               <div>
@@ -734,7 +734,7 @@ export const EditPanel: React.FC<EditPanelProps> = ({
                   data-testid="edit-start-time"
                   value={startTime}
                   onChange={(e) => setStartTime(e.target.value)}
-                  className="w-full px-1.5 py-1 rounded-lg border border-slate-300 bg-white text-xs"
+                  className="w-full min-w-0 px-1.5 py-1 rounded-lg border border-slate-300 bg-white text-xs"
                 />
               </div>
             </div>
@@ -762,7 +762,7 @@ export const EditPanel: React.FC<EditPanelProps> = ({
                 }
               })()}
             </div>
-            <div className="grid grid-cols-2 gap-1.5">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
               <div>
                 <label className="block text-slate-500 mb-1">End Date</label>
                 <input
@@ -771,7 +771,7 @@ export const EditPanel: React.FC<EditPanelProps> = ({
                   data-testid="edit-end-date"
                   value={endDate}
                   onChange={(e) => setEndDate(e.target.value)}
-                  className="w-full px-1.5 py-1 rounded-lg border border-slate-300 bg-white text-xs"
+                  className="w-full min-w-0 px-1.5 py-1 rounded-lg border border-slate-300 bg-white text-xs"
                 />
               </div>
               <div>
@@ -782,7 +782,7 @@ export const EditPanel: React.FC<EditPanelProps> = ({
                   data-testid="edit-end-time"
                   value={endTime}
                   onChange={(e) => setEndTime(e.target.value)}
-                  className="w-full px-1.5 py-1 rounded-lg border border-slate-300 bg-white text-xs"
+                  className="w-full min-w-0 px-1.5 py-1 rounded-lg border border-slate-300 bg-white text-xs"
                 />
               </div>
             </div>

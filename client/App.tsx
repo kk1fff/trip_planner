@@ -7,6 +7,7 @@ import {
   ChevronUp,
   Copy,
   Eye,
+  FolderOpen,
   GitBranch,
   Globe,
   History,
@@ -148,6 +149,9 @@ function ProjectView({
   const editorOverlayRef = useRef<HTMLDivElement | null>(null);
 
   const [showMcpMenu, setShowMcpMenu] = useState(false);
+  // Mobile only: header, toolbar and schedule title row stay folded until asked for.
+  const [mobileToolsOpen, setMobileToolsOpen] = useState(false);
+  const [showProjectMenu, setShowProjectMenu] = useState(false);
   const [showAddMenu, setShowAddMenu] = useState(false);
   const [addMenuPos, setAddMenuPos] = useState<{ top: number; left: number } | null>(null);
   const addMenuRef = useRef<HTMLDivElement | null>(null);
@@ -1017,16 +1021,109 @@ function ProjectView({
 
   return (
     <div className="min-h-screen md:h-screen md:overflow-hidden bg-white text-slate-900 flex flex-col">
+      {/* Mobile-only slim bar: project name + unfold toggle for the tools below */}
+      <div
+        data-testid="mobile-bar"
+        className="md:hidden h-11 shrink-0 bg-white border-b border-slate-200 px-3 flex items-center gap-2 z-50"
+      >
+        <TripCanvasIcon className="w-6 h-6 shrink-0" />
+        <span className="flex-1 min-w-0 truncate text-sm font-semibold text-slate-900">
+          {previewVersion ? previewVersion.snapshot.project.name : activeProject.name}
+        </span>
+        <button
+          type="button"
+          data-testid="mobile-tools-toggle"
+          aria-expanded={mobileToolsOpen}
+          aria-label={mobileToolsOpen ? 'Hide tools' : 'Show tools'}
+          onClick={() => setMobileToolsOpen((v) => !v)}
+          className="w-8 h-8 inline-flex items-center justify-center rounded-md border border-slate-300 bg-white text-slate-700 cursor-pointer"
+        >
+          {mobileToolsOpen ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
+        </button>
+      </div>
+
       {/* Compact Laptop-Friendly Top Title Bar */}
-      <header className="h-11 shrink-0 bg-white border-b border-slate-200 px-3 flex items-center justify-between gap-2 z-50">
+      <header
+        className={`h-11 shrink-0 bg-white border-b border-slate-200 px-3 flex items-center justify-between gap-2 z-50 ${
+          mobileToolsOpen ? '' : 'max-md:hidden'
+        }`}
+      >
         <div className="flex items-center gap-2 min-w-0">
-          <div className="flex items-center gap-2 pr-2.5 border-r border-slate-200 shrink-0">
+          <div className="max-md:hidden flex items-center gap-2 pr-2.5 border-r border-slate-200 shrink-0">
             <TripCanvasIcon className="w-6 h-6 shrink-0" />
             <span className="font-semibold text-sm tracking-tight text-slate-900">TripCanvas</span>
           </div>
 
           {/* Project Switcher & Compact Controls */}
           <div className="flex items-center gap-1.5 min-w-0">
+            {/* Mobile: selector + New collapse into one project manager button */}
+            <div className="relative md:hidden shrink-0">
+              <button
+                type="button"
+                data-testid="project-manager-btn"
+                aria-label="Projects"
+                aria-haspopup="menu"
+                aria-expanded={showProjectMenu}
+                onClick={() => setShowProjectMenu((v) => !v)}
+                className="inline-flex items-center justify-center w-8 h-8 rounded-md bg-slate-50 text-slate-800 border border-slate-300 cursor-pointer"
+              >
+                <FolderOpen className="w-4 h-4" />
+              </button>
+              {showProjectMenu && (
+                <>
+                  <div className="fixed inset-0 z-40" onClick={() => setShowProjectMenu(false)} />
+                  <div
+                    role="menu"
+                    data-testid="project-manager-menu"
+                    className="absolute left-0 top-full mt-1.5 w-64 max-w-[calc(100vw-24px)] bg-white border border-slate-200 rounded-xl shadow-xl py-1 z-50 text-xs"
+                  >
+                    <div className="px-3 py-1.5 font-semibold text-slate-900 truncate">
+                      {activeProject.name}
+                    </div>
+                    {recentProjects
+                      .filter((p) => p.id !== activeProject.id)
+                      .map((p) => (
+                        <button
+                          key={p.id}
+                          type="button"
+                          role="menuitem"
+                          onClick={() => {
+                            setShowProjectMenu(false);
+                            onNavigate(projectPath(p.id));
+                          }}
+                          className="w-full text-left px-3 py-2 truncate text-slate-700 hover:bg-slate-50 cursor-pointer bg-transparent border-0"
+                        >
+                          {p.name}
+                        </button>
+                      ))}
+                    <div className="border-t border-slate-200 my-1" />
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setShowProjectMenu(false);
+                        handleCreateNewProject();
+                      }}
+                      className="w-full flex items-center gap-2 text-left px-3 py-2 text-slate-900 font-medium hover:bg-slate-50 cursor-pointer bg-transparent border-0"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                      New project
+                    </button>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setShowProjectMenu(false);
+                        onNavigate('/');
+                      }}
+                      className="w-full text-left px-3 py-2 text-slate-700 hover:bg-slate-50 cursor-pointer bg-transparent border-0"
+                    >
+                      All projects…
+                    </button>
+                  </div>
+                </>
+              )}
+            </div>
             <select
               aria-label="Project"
               value={activeProject.id}
@@ -1038,7 +1135,7 @@ function ProjectView({
                   onNavigate(projectPath(nextProjId));
                 }
               }}
-              className="bg-slate-50 border border-slate-300 rounded-md px-2 py-1 text-xs font-medium text-slate-900 min-w-0 max-w-[120px] sm:max-w-[180px] truncate cursor-pointer"
+              className="max-md:hidden bg-slate-50 border border-slate-300 rounded-md px-2 py-1 text-xs font-medium text-slate-900 min-w-0 max-w-[120px] sm:max-w-[180px] truncate cursor-pointer"
             >
               {[
                 { id: activeProject.id, name: activeProject.name },
@@ -1054,7 +1151,7 @@ function ProjectView({
               type="button"
               onClick={handleCreateNewProject}
               title="Create a new trip project"
-              className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-xs font-medium bg-slate-100 text-slate-800 border border-slate-300 hover:bg-slate-200 shrink-0 cursor-pointer"
+              className="max-md:hidden inline-flex items-center gap-1 px-2 py-1 rounded-md text-xs font-medium bg-slate-100 text-slate-800 border border-slate-300 hover:bg-slate-200 shrink-0 cursor-pointer"
             >
               <Plus className="w-3.5 h-3.5" />
               <span className="hidden sm:inline">New</span>
@@ -1131,13 +1228,13 @@ function ProjectView({
               title={sseConnected ? 'Live SSE connected' : 'Reconnecting...'}
             />
             <Link2 className="w-3.5 h-3.5 text-slate-200 shrink-0" />
-            <span>MCP</span>
+            <span className="max-md:hidden">MCP</span>
             <span className="hidden lg:inline text-slate-400 font-mono text-[11px]">·</span>
             <code className="hidden lg:inline font-mono text-[11px] text-slate-300 max-w-[92px] truncate">
               {sessionKey}
             </code>
             <ChevronDown
-              className={`w-3.5 h-3.5 text-slate-400 transition-transform ${
+              className={`max-md:hidden w-3.5 h-3.5 text-slate-400 transition-transform ${
                 showMcpMenu ? 'rotate-180' : ''
               }`}
             />
@@ -1206,7 +1303,11 @@ function ProjectView({
       </header>
 
       {/* Action Toolbar */}
-      <div className="shrink-0 px-3 py-1.5 bg-slate-50/70 border-b border-slate-200 flex items-center justify-between gap-2 overflow-x-auto">
+      <div
+        className={`shrink-0 px-3 py-1.5 bg-slate-50/70 border-b border-slate-200 flex items-center justify-between gap-2 overflow-x-auto ${
+          mobileToolsOpen ? '' : 'max-md:hidden'
+        }`}
+      >
         <div className="flex items-center gap-1.5 shrink-0">
           {/* Split "add" button: Activity Block is the default; the menu holds the other ways to add. */}
           <div className="inline-flex items-stretch rounded-md overflow-hidden shadow-xs" data-testid="add-block-group">
@@ -1387,12 +1488,16 @@ function ProjectView({
         {/* LEFT PANE: Edge-to-edge Schedule Grid + Foldable Bottom Overlay Editor */}
         <section
           ref={schedulePaneRef}
-          className={`w-full md:w-[var(--left-pane-pct)] lg:max-w-[calc(100%-261px)] md:shrink-0 min-w-0 bg-white flex flex-col h-[68vh] min-h-[480px] md:min-h-0 md:h-full overflow-hidden relative ${
+          className={`w-full md:w-[var(--left-pane-pct)] lg:max-w-[calc(100%-261px)] md:shrink-0 min-w-0 bg-white flex flex-col h-[68dvh] min-h-[480px] md:min-h-0 md:h-full overflow-hidden relative ${
             isDraggingSplit ? 'pointer-events-none' : ''
           }`}
         >
           {/* Schedule Title Bar (Hosts Timezone Dropdown, Hotel Policy Gear Icon, Compact +/- Zoom) */}
-          <div className="shrink-0 px-3 py-1.5 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 bg-white z-40">
+          <div
+            className={`shrink-0 px-3 py-1.5 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 bg-white z-40 ${
+              mobileToolsOpen ? '' : 'max-md:hidden'
+            }`}
+          >
             <div className="min-w-0 flex items-center gap-2">
               <h2 className="text-sm font-semibold text-slate-900 truncate">
                 {previewVersion ? previewVersion.snapshot.project.name : activeProject.name}

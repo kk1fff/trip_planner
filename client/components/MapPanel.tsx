@@ -1753,7 +1753,10 @@ export const MapPanel: React.FC<MapPanelProps> = ({
 
       {/* Full-Height Expanded Leaflet Map Area (Scroll to zoom enabled) */}
       <div className="relative flex-1 min-h-0 w-full overflow-hidden bg-slate-100">
-        <div ref={mapContainerRef} className="w-full h-full" data-testid="leaflet-map" />
+        {/* Absolute fill: percentage height collapses to 0 when the pane has auto height (mobile stack). */}
+        <div className="absolute inset-0">
+          <div ref={mapContainerRef} className="w-full h-full" data-testid="leaflet-map" />
+        </div>
 
         {/* Interactive Drawing / Erasing Pointer Capture Overlay (only mounted when Draw or Erase is active) */}
         {drawMode !== 'idle' && !readOnly && (
