@@ -1,0 +1,56 @@
+# Containerised end-to-end tests: the production image + a deterministic upstream mock + Playwright.
+#   ./e2e/run.sh            run the suite
+#   ./e2e/run.sh --update   regenerate visual baselines (inside the pinned container)
+name: tripcanvas-e2e
+services:
+  mock-upstream:
+    image: node:24-slim
+    working_dir: /srv
+    volumes:
+      - ./e2e/mock-upstream/server.mjs:/srv/server.mjs:ro
+    command: ["node", "server.mjs"]
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:4000/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+
+  web:
+    build: .
+    environment:
+      PORT: "3001"
+      DATA_DIR: /app/data
+      SESSION_SECRET: e2e-only-secret-not-for-production
+      NOMINATIM_URL: http://mock-upstream:4000/search
+      OSRM_URL: http://mock-upstream:4000
+    volumes:
+      - e2e-data:/app/data
+    depends_on:
+      mock-upstream:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3001/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  e2e:
+    build: ./e2e
+    environment:
+      BASE_URL: http://web:3001
+      MOCK_URL: http://mock-upstream:4000
+    depends_on:
+      web:
+        condition: service_healthy
+    volumes:
+      - ./e2e/tests:/work/tests
+      - ./e2e/playwright.config.ts:/work/playwright.config.ts:ro
+      - ./e2e/out:/work/out
+    # args are appended by run.sh via `docker compose run`
+    ipc: host
+    init: true
+    # write baselines/reports as the invoking user so Linux hosts/CI don't end up with root-owned files
+    user: "${E2E_UID:-0}:${E2E_GID:-0}"
+
+volumes:
+  e2e-data:
