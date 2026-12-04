@@ -10,6 +10,7 @@ import {
   TrainFront,
   Bike,
   X,
+  AlertTriangle,
 } from 'lucide-react';
 import type {
   BlockCategory,
@@ -70,6 +71,81 @@ interface ScheduleGridProps {
   onResizeBlock?: (blockId: string, newStartUtc: number, newEndUtc: number) => void;
   onDeleteBlock: (blockId: string) => void;
   onDeleteDate: (dateStr: string) => void;
+}
+
+
+const BLOCK_INSET_PX = 6;
+const LANE_GAP_PX = 3;
+const MIN_BLOCK_PX = 20;
+
+interface LaneInfo {
+  lane: number;
+  lanes: number;
+  overlaps: number;
+}
+
+/** Side-by-side lane layout for time-overlapping segments of one day column. */
+function computeLanes(
+  segs: Array<{ block: { id: string }; part: string; dateStr: string; startMin: number; endMin: number }>,
+  rowHeight: number
+): { info: Map<string, LaneInfo>; bands: Array<{ top: number; bottom: number }> } {
+  const minMin = (MIN_BLOCK_PX / rowHeight) * 60;
+  const items = segs.map((s) => ({
+    key: `${s.block.id}_${s.part}_${s.dateStr}`,
+    start: s.startMin,
+    end: s.endMin,
+    visEnd: Math.max(s.endMin, s.startMin + minMin),
+  }));
+  items.sort((a, b) => a.start - b.start || b.visEnd - a.visEnd);
+  const info = new Map<string, LaneInfo>();
+  const bands: Array<{ top: number; bottom: number }> = [];
+  let cluster: typeof items = [];
+  let clusterEnd = -Infinity;
+  const flush = () => {
+    if (cluster.length === 0) return;
+    const laneEnds: number[] = [];
+    const laneOf = new Map<string, number>();
+    for (const it of cluster) {
+      let l = laneEnds.findIndex((e) => e <= it.start);
+      if (l === -1) {
+        l = laneEnds.length;
+        laneEnds.push(it.visEnd);
+      } else laneEnds[l] = it.visEnd;
+      laneOf.set(it.key, l);
+    }
+    for (const it of cluster) {
+      let overlaps = 0;
+      for (const o of cluster) {
+        if (o === it) continue;
+        const lo = Math.max(it.start, o.start);
+        const hi = Math.min(it.end, o.end);
+        if (hi > lo) {
+          overlaps++;
+          if (it.start <= o.start && !(it.start === o.start && it.key > o.key)) bands.push({ top: lo, bottom: hi });
+        }
+      }
+      info.set(it.key, { lane: laneOf.get(it.key)!, lanes: laneEnds.length, overlaps });
+    }
+    cluster = [];
+    clusterEnd = -Infinity;
+  };
+  for (const it of items) {
+    if (cluster.length && it.start >= clusterEnd) flush();
+    cluster.push(it);
+    clusterEnd = Math.max(clusterEnd, it.visEnd);
+  }
+  flush();
+  return { info, bands };
+}
+
+function laneStyle(li: LaneInfo | undefined): React.CSSProperties {
+  const lanes = li?.lanes ?? 1;
+  const lane = li?.lane ?? 0;
+  const inset = BLOCK_INSET_PX;
+  const gap = LANE_GAP_PX;
+  const width = `calc((100% - ${inset * 2}px - ${(lanes - 1) * gap}px) / ${lanes})`;
+  const left = `calc(${inset}px + ${lane} * ((100% - ${inset * 2}px - ${(lanes - 1) * gap}px) / ${lanes} + ${gap}px))`;
+  return { ['--lane-left' as string]: left, ['--lane-width' as string]: width } as React.CSSProperties;
 }
 
 const START_HOUR = 0;
@@ -1272,6 +1348,7 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
               const segs = segmentsByDate.get(dateStr) ?? [];
               const remSegs = removedSegmentsByDate.get(dateStr) ?? [];
               const shadeSegs = shadeByDate.get(dateStr) ?? [];
+              const laneLayout = computeLanes(segs, rowHeight);
 
               return (
                 <div
@@ -1442,10 +1519,10 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
                               return;
                             onDoubleClickBlock?.(b);
                           }}
-                          style={{ top: top + topOffset, height }}
-                          className={`schedule-block-draggable absolute left-2 right-2 ${radiusClass} border border-dashed px-2 py-px ${
+                          style={{ top: top + topOffset, height, ...laneStyle(laneLayout.info.get(`${b.id}_${seg.part}_${seg.dateStr}`)) }}
+                          className={`schedule-block-draggable lane-block absolute ${radiusClass} border px-2 py-px ${
                             readOnly ? '' : 'cursor-grab active:cursor-grabbing'
-                          } overflow-hidden transition bg-indigo-50/85 ${
+                          } overflow-hidden transition bg-indigo-100 text-indigo-950 ${
                             armedBlockId === b.id ? 'ring-2 ring-blue-500 shadow-lg scale-[1.02] z-20' : ''
                           } ${
                             isBeingDragged
@@ -1456,7 +1533,7 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
                                   ? 'border-amber-500 ring-2 ring-amber-500/40 bg-amber-50/75 z-10'
                                   : isEditing
                                     ? 'border-blue-600 ring-2 ring-blue-500/35 z-10'
-                                    : 'border-indigo-400 hover:border-indigo-600'
+                                    : 'border-indigo-300 hover:border-indigo-500'
                           }`}
                         >
                           {canResizeStart && (
@@ -1471,11 +1548,26 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
                           <div className="flex items-center justify-between gap-1">
                             <div className="flex items-center gap-1 min-w-0">
                               <ModeIcon mode={b.travelMode} />
-                              <span className="text-[11px] font-semibold text-indigo-950 truncate">
+                              <span className="text-[11px] font-semibold text-indigo-950 shrink-0">
                                 {b.durationText || `${durationMins}m`}
                               </span>
+                              {(laneLayout.info.get(`${b.id}_${seg.part}_${seg.dateStr}`)?.lanes ?? 1) === 1 && (from.label || to.label) && (
+                                <span className="text-[11px] text-indigo-700/80 truncate">
+                                  {from.location || from.label} → {to.location || to.label}
+                                </span>
+                              )}
                             </div>
                             <div className="flex items-center gap-1 shrink-0">
+{(laneLayout.info.get(`${b.id}_${seg.part}_${seg.dateStr}`)?.overlaps ?? 0) > 0 && (
+                                <span
+                                  data-testid="overlap-badge"
+                                  title={`Overlaps ${laneLayout.info.get(`${b.id}_${seg.part}_${seg.dateStr}`)?.overlaps} other block(s)`}
+                                  className="inline-flex items-center gap-0.5 text-[10px] px-1 rounded bg-amber-100 text-amber-800 font-semibold"
+                                >
+                                  <AlertTriangle className="w-2.5 h-2.5" />
+                                  {laneLayout.info.get(`${b.id}_${seg.part}_${seg.dateStr}`)?.overlaps}
+                                </span>
+                              )}
                               {contBadge && (
                                 <span className="text-[10px] px-1 rounded bg-indigo-100 text-indigo-700 font-semibold">
                                   {contBadge}
@@ -1558,6 +1650,7 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
                         style={{
                           top: top + topOffset,
                           height,
+                          ...laneStyle(laneLayout.info.get(`${b.id}_${seg.part}_${seg.dateStr}`)),
                           ...(b.id === draftBlockId
                             ? {
                                 background:
@@ -1565,7 +1658,7 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
                               }
                             : {}),
                         }}
-                        className={`schedule-block-draggable absolute left-1.5 right-1.5 ${radiusClass} bg-white border border-l-4 ${borderAccent} px-2 py-px ${
+                        className={`schedule-block-draggable lane-block absolute ${radiusClass} bg-white border border-l-4 ${borderAccent} px-2 py-px ${
                           readOnly ? '' : 'cursor-grab active:cursor-grabbing'
                         } overflow-hidden shadow-xs transition ${
                           armedBlockId === b.id ? 'ring-2 ring-blue-500 shadow-lg scale-[1.02] z-20' : ''
@@ -1607,6 +1700,16 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
                                 DRAFT
                               </span>
                             )}
+{(laneLayout.info.get(`${b.id}_${seg.part}_${seg.dateStr}`)?.overlaps ?? 0) > 0 && (
+                                <span
+                                  data-testid="overlap-badge"
+                                  title={`Overlaps ${laneLayout.info.get(`${b.id}_${seg.part}_${seg.dateStr}`)?.overlaps} other block(s)`}
+                                  className="inline-flex items-center gap-0.5 text-[10px] px-1 rounded bg-amber-100 text-amber-800 font-semibold"
+                                >
+                                  <AlertTriangle className="w-2.5 h-2.5" />
+                                  {laneLayout.info.get(`${b.id}_${seg.part}_${seg.dateStr}`)?.overlaps}
+                                </span>
+                              )}
                             {contBadge && (
                               <span className="text-[10px] px-1 rounded bg-blue-50 text-blue-700 font-semibold">
                                 {contBadge}
@@ -1669,6 +1772,18 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
                       </div>
                     );
                   })}
+
+                  {laneLayout.bands.map((bd, i) => (
+                    <div
+                      key={`conflict_${i}`}
+                      data-testid="overlap-band"
+                      style={{
+                        top: ((bd.top - START_HOUR * 60) / 60) * rowHeight,
+                        height: ((bd.bottom - bd.top) / 60) * rowHeight,
+                      }}
+                      className="overlap-band absolute left-px pointer-events-none"
+                    />
+                  ))}
 
                   {/* Shaded Drop Target Preview (15-min snapped, splits cleanly across midnight) */}
                   {activeDrag &&
