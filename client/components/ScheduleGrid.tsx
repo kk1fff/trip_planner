@@ -213,13 +213,34 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
   } | null>(null);
 
   const [hover, setHover] = useState<{ blockId: string; rect: DOMRect } | null>(null);
+  const hoverPanelRef = useRef<HTMLDivElement | null>(null);
+  const hoverCloseTimerRef = useRef<number | null>(null);
+  const cancelHoverClose = () => {
+    if (hoverCloseTimerRef.current !== null) {
+      window.clearTimeout(hoverCloseTimerRef.current);
+      hoverCloseTimerRef.current = null;
+    }
+  };
+  // Grace period so the pointer can travel from the block onto the card without closing it.
+  const scheduleHoverClose = (blockId?: string) => {
+    cancelHoverClose();
+    hoverCloseTimerRef.current = window.setTimeout(() => {
+      hoverCloseTimerRef.current = null;
+      setHover((h) => (!blockId || h?.blockId === blockId ? null : h));
+    }, 180);
+  };
+  useEffect(() => cancelHoverClose, []);
   const hoverHandlers = (blockId: string) => ({
     onPointerEnter: (e: React.PointerEvent<HTMLElement>) => {
       if (e.pointerType !== 'mouse' || e.buttons !== 0) return;
+      cancelHoverClose();
       setHover({ blockId, rect: e.currentTarget.getBoundingClientRect() });
     },
-    onPointerLeave: () => setHover((h) => (h?.blockId === blockId ? null : h)),
-    onPointerDownCapture: () => setHover(null),
+    onPointerLeave: () => scheduleHoverClose(blockId),
+    onPointerDownCapture: () => {
+      cancelHoverClose();
+      setHover(null);
+    },
     onFocus: (e: React.FocusEvent<HTMLElement>) => {
       if (e.target !== e.currentTarget) return;
       setHover({ blockId, rect: e.currentTarget.getBoundingClientRect() });
@@ -255,14 +276,19 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
   useEffect(() => {
     if (!hover) return;
     const clear = () => setHover(null);
+    // Scrolling inside the card itself must not dismiss it.
+    const clearOutside = (e: Event) => {
+      if (hoverPanelRef.current && e.target instanceof Node && hoverPanelRef.current.contains(e.target)) return;
+      setHover(null);
+    };
     const el = gridBodyRef.current;
     el?.addEventListener('scroll', clear, { passive: true });
-    window.addEventListener('scroll', clear, true);
+    window.addEventListener('scroll', clearOutside, true);
     window.addEventListener('resize', clear);
     return () => {
       window.removeEventListener('resize', clear);
       el?.removeEventListener('scroll', clear);
-      window.removeEventListener('scroll', clear, true);
+      window.removeEventListener('scroll', clearOutside, true);
     };
   }, [hover]);
 
@@ -1753,9 +1779,9 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
         if (!hb) return null;
         const W = 280;
         const r = hover.rect;
-        const placeRight = r.right + 12 + W <= window.innerWidth;
-        const left = placeRight ? r.right + 12 : Math.max(8, r.left - 12 - W);
-        const top = Math.min(Math.max(8, r.top), Math.max(8, window.innerHeight - 260));
+        const placeRight = r.right + 6 + W <= window.innerWidth;
+        const left = placeRight ? r.right + 6 : Math.max(8, r.left - 6 - W);
+        const top = Math.min(Math.max(8, r.top), Math.max(8, window.innerHeight - 336));
         const sp = utcMsToZonedParts(hb.startUtc, displayTimezone);
         const ep = utcMsToZonedParts(hb.endUtc, displayTimezone);
         const mins = Math.max(1, Math.round((hb.endUtc - hb.startUtc) / 60000));
@@ -1770,10 +1796,13 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
         }`;
         return (
           <div
+            ref={hoverPanelRef}
             data-testid="block-hover-panel"
             role="tooltip"
+            onPointerEnter={cancelHoverClose}
+            onPointerLeave={() => scheduleHoverClose()}
             style={{ position: 'fixed', left, top, width: W }}
-            className="z-50 pointer-events-none rounded-lg border border-slate-200 bg-white shadow-lg p-3 text-xs break-words"
+            className="z-50 max-h-[320px] overflow-y-auto overscroll-contain rounded-lg border border-slate-200 bg-white shadow-lg p-3 text-xs break-words"
           >
             <div className="font-semibold text-sm text-slate-900 break-words">
               {isT ? `${hb.durationText || formatDurationShort(mins)} · ${hb.travelMode}` : hb.topic}
@@ -1799,7 +1828,7 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
             )}
             {isT && hb.costEstimate && <div className="mt-1 text-slate-600">{hb.costEstimate}</div>}
             {hb.notes && (
-              <div className="mt-2 text-slate-600 whitespace-pre-wrap line-clamp-6">{hb.notes}</div>
+              <div className="mt-2 text-slate-600 whitespace-pre-wrap">{hb.notes}</div>
             )}
             <div className="mt-2 flex gap-1.5">
               {!isT && (
