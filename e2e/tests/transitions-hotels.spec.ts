@@ -2,8 +2,8 @@ import { test, expect, openProject, seedBlocks } from './fixtures';
 
 test('transition blocks resolve endpoints from neighbours; day hotels shade the grid outside their hours', async ({ page, api }) => {
   const p = await api.createProject({ name: 'Transit' });
-  await page.request.put(`/api/projects/${p.id}/hotels`, { data: { slot: 'start', localDate: '2026-04-01', localTimezone: 'Asia/Tokyo', localTime: '08:00', name: 'Hotel Gracery', lat: 35.695, lng: 139.701 } });
-  await page.request.put(`/api/projects/${p.id}/hotels`, { data: { slot: 'end', localDate: '2026-04-01', localTimezone: 'Asia/Tokyo', localTime: '21:00', name: 'Hotel Gracery', lat: 35.695, lng: 139.701 } });
+  await api.put(`/api/projects/${p.id}/hotels`, { slot: 'start', localDate: '2026-04-01', localTimezone: 'Asia/Tokyo', localTime: '08:00', name: 'Hotel Gracery', lat: 35.695, lng: 139.701 });
+  await api.put(`/api/projects/${p.id}/hotels`, { slot: 'end', localDate: '2026-04-01', localTimezone: 'Asia/Tokyo', localTime: '21:00', name: 'Hotel Gracery', lat: 35.695, lng: 139.701 });
   await seedBlocks(api, p.id, [
     { topic: 'Senso-ji', date: '2026-04-01', start: '09:30', end: '11:00', lat: 35.714765, lng: 139.796655 },
     { topic: 'Metro to Shibuya', date: '2026-04-01', start: '11:00', end: '12:00', kind: 'transition', travelMode: 'transit', durationText: '35 min', costEstimate: '¥210', notes: 'Ginza line' },

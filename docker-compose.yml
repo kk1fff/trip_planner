@@ -1,3 +1,4 @@
+# Local/self-hosted stack: the app and its own Postgres. Configuration lives in .env (see .env.example).
 services:
   trip-planner:
     build: .
@@ -5,9 +6,34 @@ services:
     ports:
       - "3001:3001"
     environment:
-      - PORT=3001
-      - DATA_DIR=/app/data
+      PORT: "3001"
+      # Moving to a managed Postgres later changes only these two values.
+      DATABASE_URL: postgres://trip:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@db:5432/trip
+      SESSION_SECRET: ${SESSION_SECRET:?set SESSION_SECRET in .env}
+      # One-time import of an existing SQLite database (ignored once an import decision is recorded).
+      SQLITE_IMPORT_DIR: /legacy
     volumes:
-      # Persist SQLite database cleanly inside this single folder
-      - ./data:/app/data
+      # Read-only: the importer works on a copy and never modifies this folder.
+      - ./data:/legacy:ro
+    depends_on:
+      db:
+        condition: service_healthy
     restart: unless-stopped
+
+  db:
+    image: postgres:17
+    environment:
+      POSTGRES_USER: trip
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: trip
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U trip -d trip"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+
+volumes:
+  pgdata:

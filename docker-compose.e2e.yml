@@ -15,18 +15,34 @@ services:
       timeout: 3s
       retries: 20
 
+  # Same major version as production. Its data lives in a volume so the persistence phase can
+  # restart `web` and find everything again; `run.sh` removes it (down -v) afterwards.
+  db:
+    image: postgres:17
+    environment:
+      POSTGRES_USER: trip
+      POSTGRES_PASSWORD: e2e-only-password
+      POSTGRES_DB: trip
+    volumes:
+      - e2e-pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U trip -d trip"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
   web:
     build: .
     environment:
       PORT: "3001"
-      DATA_DIR: /app/data
+      DATABASE_URL: postgres://trip:e2e-only-password@db:5432/trip
       SESSION_SECRET: e2e-only-secret-not-for-production
       NOMINATIM_URL: http://mock-upstream:4000/search
       OSRM_URL: http://mock-upstream:4000
-    volumes:
-      - e2e-data:/app/data
     depends_on:
       mock-upstream:
+        condition: service_healthy
+      db:
         condition: service_healthy
     healthcheck:
       test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3001/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
@@ -53,4 +69,4 @@ services:
     user: "${E2E_UID:-0}:${E2E_GID:-0}"
 
 volumes:
-  e2e-data:
+  e2e-pgdata:

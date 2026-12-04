@@ -18,6 +18,21 @@ jobs:
     name: typecheck + unit/integration tests
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: trip
+          POSTGRES_PASSWORD: trip
+          POSTGRES_DB: postgres
+        ports:
+          - 54329:5432
+        options: >-
+          --health-cmd "pg_isready -U trip -d postgres"
+          --health-interval 2s --health-timeout 3s --health-retries 30
+    env:
+      # Each test file creates (and drops) its own throwaway database on this server.
+      TEST_DATABASE_URL: postgres://trip:trip@127.0.0.1:54329/postgres
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -27,6 +42,20 @@ jobs:
       - run: npm ci
       - run: npm run typecheck
       - run: npm test
+
+  portability:
+    name: database portability (TLS verify-full, transaction-mode pooler)
+    # R-DB-1: the same suites, only environment variables differ between runs.
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: ./scripts/portability.sh
 
   e2e:
     name: containerised e2e (Playwright)

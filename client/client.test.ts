@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { computeDayFits, haversineKm } from './candidate.js';
 import { computeLanes } from './lanes.js';
+import { projectIdForVersionedWrite, SerialQueue, tokenNumber, VersionTracker } from './versionSync.js';
 import { zonedLocalToUtcMs } from '../shared/timezone.js';
 import type { DayHotel, TripBlock } from '../shared/types.js';
 
@@ -139,4 +140,56 @@ test('computeLanes: segments of one block on different days/parts do not collide
   const { info } = computeLanes([seg('n', 1380, 1440, 'start', '2026-04-01'), seg('n', 0, 60, 'end', '2026-04-02')]);
   assert.equal(info.size, 2);
   assert.equal(info.get(key('n', 'start', '2026-04-01'))!.lanes, 1);
+});
+
+test('VersionTracker keeps only the newest token and ignores junk', () => {
+  const v = new VersionTracker();
+  assert.equal(v.get('p'), undefined);
+  assert.equal(v.note('p', '3.abc'), true);
+  assert.equal(v.note('p', '2.old'), false, 'older tokens never replace newer ones');
+  assert.equal(v.note('p', '3.dup'), false);
+  assert.equal(v.get('p'), '3.abc');
+  assert.equal(v.note('p', '10.xyz'), true, 'compared as numbers, not strings');
+  for (const junk of [null, undefined, '', 'nope', '5', '.sig']) assert.equal(v.note('p', junk), false);
+  assert.equal(v.get('p'), '10.xyz');
+  assert.equal(v.get('other'), undefined, 'per project');
+  v.forget('p');
+  assert.equal(v.get('p'), undefined);
+  assert.equal(tokenNumber('7.sig'), 7);
+  assert.equal(tokenNumber('x'), null);
+});
+
+test('SerialQueue runs jobs of one key strictly one after another, even after failures', async () => {
+  const q = new SerialQueue();
+  const log: string[] = [];
+  const job = (name: string, ms: number, fail = false) => async () => {
+    log.push(`start ${name}`);
+    await new Promise((r) => setTimeout(r, ms));
+    log.push(`end ${name}`);
+    if (fail) throw new Error(name);
+    return name;
+  };
+  const a = q.run('p', job('a', 30));
+  const b = q.run('p', job('b', 1, true));
+  const c = q.run('p', job('c', 1));
+  const other = q.run('q', job('x', 1));
+  assert.equal(await a, 'a');
+  await assert.rejects(b, /b/);
+  assert.equal(await c, 'c');
+  await other;
+  assert.deepEqual(log.filter((l) => /\s[abc]$/.test(l)), ['start a', 'end a', 'start b', 'end b', 'start c', 'end c']);
+  assert.ok(log.indexOf('start x') < log.indexOf('end a'), 'other projects are not blocked');
+});
+
+test('Only content writes carry a version precondition', () => {
+  const id = 'f81d4fae-7dec-11d0-a765-00a0c91e6bf6';
+  const w = (m: string, tail = '') => projectIdForVersionedWrite(m, `/api/projects/${id}${tail}`);
+  for (const [m, tail] of [['PATCH', ''], ['DELETE', ''], ['POST', '/blocks'], ['PATCH', '/blocks/b1'], ['DELETE', '/blocks/b1'], ['PUT', '/hotels'], ['DELETE', '/hotels/h1'], ['POST', '/plan'], ['POST', '/versions/v1/restore']]) {
+    assert.equal(w(m, tail), id, `${m} ${tail}`);
+  }
+  for (const [m, tail] of [['GET', ''], ['GET', '/snapshot'], ['POST', '/session'], ['PATCH', '/session/state'], ['POST', '/session/map-snapshot'], ['POST', '/checkpoints'], ['POST', '/versions/v1/branch']]) {
+    assert.equal(w(m, tail), null, `${m} ${tail}`);
+  }
+  assert.equal(projectIdForVersionedWrite('POST', '/api/projects'), null, 'creating a project has nothing to be based on');
+  assert.equal(projectIdForVersionedWrite('POST', '/api/osrm-route'), null);
 });

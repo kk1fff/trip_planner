@@ -1,8 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import fs from 'node:fs';
-import os from 'node:os';
-import path from 'node:path';
+import { openTestDb } from './testutil.js';
+import { createTripPlannerMcpServer } from './mcp.js';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import {
   diffDaysIso,
   formatMinutes,
@@ -409,41 +410,43 @@ type ToolText = { content: Array<{ type: string; text?: string }> };
 const firstText = (r: unknown): string => (r as ToolText).content[0]?.text ?? '';
 
 test('Project-first model: sessions are bound to one project; MCP works with or without a session; MCP never extends session life', async () => {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tripcanvas-project-first-test-'));
-  const prevDataDir = process.env.DATA_DIR;
-  process.env.DATA_DIR = tmpDir;
-
-  const dbMod = await import('./db.js');
-  const mcpMod = await import('./mcp.js');
-  const { DatabaseSync } = await import('node:sqlite');
-  const { Client } = await import('@modelcontextprotocol/sdk/client/index.js');
-  const { InMemoryTransport } = await import('@modelcontextprotocol/sdk/inMemory.js');
-  const raw = new DatabaseSync(path.join(tmpDir, 'trip_planner.db'));
+  const dbMod = await openTestDb();
+  const WRITE_TOOLS = new Set(['create_block', 'augment_block', 'delete_block', 'set_day_hotel', 'remove_day_hotel', 'build_full_plan', 'restore_project_version']);
 
   const connect = async (scope?: { sessionId?: string; projectId?: string }) => {
-    const server = mcpMod.createTripPlannerMcpServer(scope);
+    const server = createTripPlannerMcpServer(scope ?? {}, { store: dbMod.store, hub: dbMod.hub });
     const client = new Client({ name: 'verify-test', version: '1.0.0' });
     const [cT, sT] = InMemoryTransport.createLinkedPair();
     await Promise.all([server.connect(sT), client.connect(cT)]);
+    // Behave like a well-behaved agent: send the project's current version token with writes.
+    const rawCall = client.callTool.bind(client);
+    (client as { callTool: unknown }).callTool = async (req: { name: string; arguments?: Record<string, unknown> }) => {
+      const args = req.arguments ?? {};
+      if (WRITE_TOOLS.has(req.name) && args.baseVersion === undefined) {
+        const pid = scope?.projectId ?? (scope?.sessionId ? (await dbMod.getSession(scope.sessionId))?.projectId : undefined);
+        if (pid) return rawCall({ ...req, arguments: { ...args, baseVersion: await dbMod.tokenFor(pid) } });
+      }
+      return rawCall(req);
+    };
     return { client, close: () => Promise.all([client.close(), server.close()]) };
   };
 
   try {
-    const projA1 = dbMod.createProject({ name: 'Tokyo' }).id;
-    const projA2 = dbMod.createProject({ name: 'Kyoto Extension' }).id;
+    const projA1 = (await dbMod.createProject({ name: 'Tokyo' })).id;
+    const projA2 = (await dbMod.createProject({ name: 'Kyoto Extension' })).id;
     assert.match(projA1, /^[0-9a-f-]{36}$/); // real UUIDs
 
-    const sessA = dbMod.createSession(projA1);
-    const sessB = dbMod.createSession(projA2);
+    const sessA = (await dbMod.createSession(projA1));
+    const sessB = (await dbMod.createSession(projA2));
     assert.equal(sessA.projectId, projA1);
-    assert.equal(dbMod.getSession(sessA.sessionId)?.projectId, projA1);
-    assert.equal(dbMod.getSession('sess_does_not_exist'), null);
-    assert.equal(dbMod.getSessionMapSnapshot(sessA.sessionId), null);
+    assert.equal((await dbMod.getSession(sessA.sessionId))?.projectId, projA1);
+    assert.equal((await dbMod.getSession('sess_does_not_exist')), null);
+    assert.equal((await dbMod.getSessionMapSnapshot(sessA.sessionId)), null);
 
     // Several sessions can share one project
-    const sessA2 = dbMod.createSession(projA1);
+    const sessA2 = (await dbMod.createSession(projA1));
     assert.notEqual(sessA2.sessionId, sessA.sessionId);
-    assert.equal(dbMod.listProjectSessions(projA1).length, 2);
+    assert.equal((await dbMod.listProjectSessions(projA1)).length, 2);
 
     // ---- map snapshots (per session) ----
     const tinyPngB64 =
@@ -456,7 +459,7 @@ test('Project-first model: sessions are bound to one project; MCP works with or 
       bounds: { north: 35.75, south: 35.61, east: 139.85, west: 139.68 },
     };
 
-    const saved = dbMod.upsertSessionMapSnapshot(sessA.sessionId, {
+    const saved = (await dbMod.upsertSessionMapSnapshot(sessA.sessionId, {
       ...baseSnap,
       imageBase64: `data:image/png;base64,${tinyPngB64}`,
       drawings: [
@@ -464,7 +467,7 @@ test('Project-first model: sessions are bound to one project; MCP works with or 
         { id: 'stroke_bad_color', color: 'javascript:alert(1)', points: [[35.68, 139.76], [35.69, 139.77]] },
         { id: 'stroke_single_pt_dropped', color: '#ef4444', points: [[35.68, 139.76]] },
       ],
-    });
+    }));
     assert.equal(saved.projectId, projA1);
     assert.equal(saved.imageBase64, tinyPngB64);
     assert.equal(saved.drawings.length, 2);
@@ -474,67 +477,67 @@ test('Project-first model: sessions are bound to one project; MCP works with or 
     const tinyJpegB64 = Buffer.from([
       0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01, 0xff, 0xd9,
     ]).toString('base64');
-    const savedB = dbMod.upsertSessionMapSnapshot(sessB.sessionId, {
+    const savedB = (await dbMod.upsertSessionMapSnapshot(sessB.sessionId, {
       ...baseSnap,
       imageBase64: `data:image/jpeg;base64,${tinyJpegB64}`,
       drawings: [{ id: 'kyoto_stroke', color: '#d97706', points: [[35.01, 135.76], [35.02, 135.77]] }],
-    });
+    }));
     assert.equal(savedB.mimeType, 'image/jpeg');
-    assert.equal(dbMod.getSessionMapSnapshot(sessA.sessionId)?.drawings.length, 2);
-    assert.equal(dbMod.getSessionMapSnapshot(sessB.sessionId)?.drawings[0].id, 'kyoto_stroke');
+    assert.equal((await dbMod.getSessionMapSnapshot(sessA.sessionId))?.drawings.length, 2);
+    assert.equal((await dbMod.getSessionMapSnapshot(sessB.sessionId))?.drawings[0].id, 'kyoto_stroke');
     // A second session on the same project has its own (empty) drawings
-    assert.equal(dbMod.getSessionMapSnapshot(sessA2.sessionId), null);
+    assert.equal((await dbMod.getSessionMapSnapshot(sessA2.sessionId)), null);
 
-    assert.throws(
+    await assert.rejects(
       () => dbMod.upsertSessionMapSnapshot(sessA.sessionId, { ...baseSnap, imageBase64: Buffer.from('not-a-png-file').toString('base64'), drawings: [] }),
       /Invalid or oversized PNG\/JPEG snapshot payload/
     );
-    assert.throws(
+    await assert.rejects(
       () => dbMod.upsertSessionMapSnapshot(sessA.sessionId, { ...baseSnap, imageBase64: `${tinyPngB64}${'A'.repeat(4_000_000)}`, drawings: [] }),
       /Invalid or oversized PNG\/JPEG snapshot payload/
     );
-    assert.throws(
+    await assert.rejects(
       () => dbMod.upsertSessionMapSnapshot(sessA.sessionId, { ...baseSnap, imageBase64: tinyPngB64, center: { lat: null as unknown as number, lng: 139.76 }, drawings: [] }),
       /Invalid center\.lat/
     );
-    assert.throws(
+    await assert.rejects(
       () => dbMod.upsertSessionMapSnapshot('sess_nope', { ...baseSnap, imageBase64: tinyPngB64, drawings: [] }),
       /Session not found or expired/
     );
 
     // ---- selection is validated against the session's own project and pruned on delete ----
-    const blkA = dbMod.createBlock({
+    const blkA = (await dbMod.createBlock({
       projectId: projA1,
       kind: 'activity',
       startUtc: zonedLocalToUtcMs('2026-05-14', 540, 'Asia/Tokyo'),
       endUtc: zonedLocalToUtcMs('2026-05-14', 660, 'Asia/Tokyo'),
       topic: 'Tokyo Seed Stop',
-    });
-    const blkOther = dbMod.createBlock({
+    }));
+    const blkOther = (await dbMod.createBlock({
       projectId: projA2,
       kind: 'activity',
       startUtc: zonedLocalToUtcMs('2026-05-14', 540, 'Asia/Tokyo'),
       endUtc: zonedLocalToUtcMs('2026-05-14', 660, 'Asia/Tokyo'),
       topic: 'Kyoto Seed Stop',
-    });
-    const hotelA = dbMod.upsertDayHotel({
+    }));
+    const hotelA = (await dbMod.upsertDayHotel({
       projectId: projA1,
       slot: 'start',
       localDate: '2026-05-14',
       localTimezone: 'Asia/Tokyo',
       localTime: '08:30',
       name: 'Tokyo Seed Hotel',
-    });
-    const upd = dbMod.updateSessionState(sessA.sessionId, {
+    }));
+    const upd = (await dbMod.updateSessionState(sessA.sessionId, {
       selectedNodes: [`blk:${blkA.id}`, `blk:${blkOther.id}`, `hotel:${hotelA.id}`],
       activeBlockId: blkA.id,
-    });
+    }));
     assert.deepEqual(upd.selectedNodes, [`blk:${blkA.id}`, `hotel:${hotelA.id}`]);
-    assert.throws(
+    await assert.rejects(
       () => dbMod.updateSessionState(sessA.sessionId, { activeBlockId: blkOther.id }),
       /does not belong to this project/
     );
-    dbMod.updateSessionState(sessA2.sessionId, { selectedNodes: [`blk:${blkA.id}`] });
+    (await dbMod.updateSessionState(sessA2.sessionId, { selectedNodes: [`blk:${blkA.id}`] }));
 
     // ---- MCP in SESSION mode: project implied, user context visible ----
     {
@@ -643,7 +646,7 @@ test('Project-first model: sessions are bound to one project; MCP works with or 
       ) as { created?: { id: string; topic: string }; sessionId?: string };
       assert.equal(created.created?.topic, 'Lunch');
       assert.equal(created.sessionId, undefined);
-      assert.equal(dbMod.listBlocks(projA1).length, 2);
+      assert.equal((await dbMod.listBlocks(projA1)).length, 2);
 
       // cannot reach another project, or another project's rows
       assert.match(
@@ -678,11 +681,11 @@ test('Project-first model: sessions are bound to one project; MCP works with or 
 
     // ---- session lifetime: only browser activity renews; MCP never does ----
     {
-      const expiresOf = (id: string) =>
-        Number((raw.prepare('SELECT expires_at FROM sessions WHERE session_id = ?').get(id) as { expires_at: number }).expires_at);
+      const expiresOf = async (id: string) =>
+        Number((await dbMod.sql('SELECT expires_at FROM sessions WHERE session_id = $1', [id])).rows[0].expires_at);
       // age the session so a renewal is observable
       const aged = Date.now() + 60_000;
-      raw.prepare('UPDATE sessions SET expires_at = ? WHERE session_id = ?').run(aged, sessB.sessionId);
+      await dbMod.sql('UPDATE sessions SET expires_at = $1 WHERE session_id = $2', [aged, sessB.sessionId]);
 
       const c = await connect({ sessionId: sessB.sessionId });
       await c.client.callTool({ name: 'get_project_plan', arguments: {} });
@@ -690,55 +693,48 @@ test('Project-first model: sessions are bound to one project; MCP works with or 
         name: 'create_block',
         arguments: { date: '2026-05-14', startTime: '15:00', endTime: '16:00', topic: 'MCP write' },
       });
-      assert.equal(expiresOf(sessB.sessionId), aged, 'MCP calls must not extend the session');
+      assert.equal(await expiresOf(sessB.sessionId), aged, 'MCP calls must not extend the session');
 
-      assert.equal(dbMod.touchSession(sessB.sessionId), true);
-      assert.ok(expiresOf(sessB.sessionId) > aged + 24 * 3600 * 1000, 'browser activity extends the session');
+      assert.equal((await dbMod.touchSession(sessB.sessionId)), true);
+      assert.ok((await expiresOf(sessB.sessionId)) > aged + 24 * 3600 * 1000, 'browser activity extends the session');
 
       // expired session: MCP gets a clear error, touch refuses to resurrect it
-      raw.prepare('UPDATE sessions SET expires_at = ? WHERE session_id = ?').run(Date.now() - 1000, sessB.sessionId);
-      assert.equal(dbMod.getSession(sessB.sessionId), null);
-      assert.equal(dbMod.touchSession(sessB.sessionId), false);
+      await dbMod.sql('UPDATE sessions SET expires_at = $1 WHERE session_id = $2', [Date.now() - 1000, sessB.sessionId]);
+      assert.equal((await dbMod.getSession(sessB.sessionId)), null);
+      assert.equal((await dbMod.touchSession(sessB.sessionId)), false);
       assert.match(firstText(await c.client.callTool({ name: 'get_project_plan', arguments: {} })), /Session not found or expired/i);
       await c.close();
 
       // purge removes expired sessions (and their snapshots) but never projects
-      assert.ok(dbMod.purgeExpiredSessions() >= 1);
-      assert.equal(dbMod.getSessionMapSnapshot(sessB.sessionId), null);
-      assert.ok(dbMod.getProject(projA2));
+      assert.ok((await dbMod.purgeExpiredSessions()) >= 1);
+      assert.equal((await dbMod.getSessionMapSnapshot(sessB.sessionId)), null);
+      assert.ok((await dbMod.getProject(projA2)));
     }
 
     // ---- deleting a block prunes it from EVERY session of the project ----
-    dbMod.deleteBlock(blkA.id);
-    assert.deepEqual(dbMod.getSession(sessA.sessionId)?.selectedNodes, [`hotel:${hotelA.id}`]);
-    assert.equal(dbMod.getSession(sessA.sessionId)?.activeBlockId, null);
-    assert.deepEqual(dbMod.getSession(sessA2.sessionId)?.selectedNodes, []);
+    (await dbMod.deleteBlock(blkA.id));
+    assert.deepEqual((await dbMod.getSession(sessA.sessionId))?.selectedNodes, [`hotel:${hotelA.id}`]);
+    assert.equal((await dbMod.getSession(sessA.sessionId))?.activeBlockId, null);
+    assert.deepEqual((await dbMod.getSession(sessA2.sessionId))?.selectedNodes, []);
 
     // ---- snapshot payload is per session ----
-    const snap = dbMod.getSnapshot(sessA.sessionId);
+    const snap = (await dbMod.getSnapshot(sessA.sessionId));
     assert.equal(snap.project.id, projA1);
     assert.equal(snap.session.sessionId, sessA.sessionId);
 
     // ---- undo / redo still works ----
-    const vers = dbMod.listProjectVersions(projA1);
+    const vers = (await dbMod.listProjectVersions(projA1));
     assert.ok(vers.length >= 2);
-    const undoRes = dbMod.restoreProjectVersion(projA1, vers[vers.length - 1].id, 'user', 'undo');
+    const undoRes = (await dbMod.restoreProjectVersion(projA1, vers[vers.length - 1].id, 'user', 'undo'));
     assert.equal(undoRes.newVersion.action, 'undo');
-    assert.deepEqual(dbMod.getSession(sessA.sessionId)?.selectedNodes, []); // plan reset clears selections
+    assert.deepEqual((await dbMod.getSession(sessA.sessionId))?.selectedNodes, []); // plan reset clears selections
 
     // ---- deleting a project cascades to its sessions and snapshots ----
-    assert.equal(dbMod.deleteProject(projA1), true);
-    assert.equal(dbMod.getSession(sessA.sessionId), null);
-    assert.equal(dbMod.getSessionMapSnapshot(sessA.sessionId), null);
-    assert.equal(dbMod.deleteProject(projA1), false);
+    assert.equal((await dbMod.deleteProject(projA1)), true);
+    assert.equal((await dbMod.getSession(sessA.sessionId)), null);
+    assert.equal((await dbMod.getSessionMapSnapshot(sessA.sessionId)), null);
+    assert.equal((await dbMod.deleteProject(projA1)), false);
   } finally {
-    raw.close();
-    dbMod.closeDatabase();
-    if (prevDataDir === undefined) {
-      delete process.env.DATA_DIR;
-    } else {
-      process.env.DATA_DIR = prevDataDir;
-    }
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    await dbMod.close();
   }
 });

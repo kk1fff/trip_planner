@@ -180,6 +180,11 @@ export interface AppSnapshot {
   currentVersionNum: number;
   latestVersionActor: VersionActor | null;
   latestVersionAt: string | null;
+  /**
+   * Opaque, signed token for the project's current version. Send it back as the base of the
+   * next write (`If-Match`); the server rejects stale or forged ones.
+   */
+  versionToken: string;
 }
 
 export interface ResolvedEndpoint {

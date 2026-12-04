@@ -1,25 +1,8 @@
 import { McpServer, ResourceTemplate } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
-import {
-  createBlock,
-  deleteBlock,
-  deleteDayHotel,
-  ensureBaselineVersion,
-  getSession,
-  getBlock,
-  getHotel,
-  getProject,
-  getSessionMapSnapshot,
-  listBlocks,
-  listHotels,
-  listProjectVersions,
-  recordProjectVersion,
-  replaceProjectPlan,
-  restoreProjectVersion,
-  updateBlock,
-  upsertDayHotel,
-} from './db.js';
-import { broadcastProjectUpdate } from './events.js';
+import { mintVersionToken, verifyVersionToken } from './auth.js';
+import { ConflictError, type Precondition, type Store } from './store/index.js';
+import type { EventHub } from './events.js';
 import {
   ISO_DATE_RE,
   addDaysIso,
@@ -195,7 +178,25 @@ function parseBlockTimingToUtc(args: {
   return { startUtc, endUtc };
 }
 
-export function createTripPlannerMcpServer(scope?: string | McpServerScope): McpServer {
+export interface McpDeps {
+  store: Store;
+  hub: EventHub;
+}
+
+const BASE_VERSION_SCHEMA = z
+  .string()
+  .describe(
+    'REQUIRED. The `projectVersion` token returned by get_project_plan / get_active_context (or by your previous write). Writes based on an outdated or invented token are rejected with code "conflict"; re-read and retry.'
+  );
+
+export function createTripPlannerMcpServer(
+  scope: string | McpServerScope | undefined,
+  deps: McpDeps
+): McpServer {
+  const { store, hub } = deps;
+  const broadcastProjectUpdate = (projectId: string, reason: string) => {
+    void hub.broadcastProjectUpdate(projectId, reason);
+  };
   const normalizedScope: McpServerScope =
     typeof scope === 'string' ? { sessionId: scope } : (scope ?? {});
 
@@ -222,10 +223,10 @@ export function createTripPlannerMcpServer(scope?: string | McpServerScope): Mcp
    * 2. Project mode (`/mcp?project=<id>` or `projectId` param): full access to the project but no
    *    user context.
    */
-  function resolveTargetContext(args: {
+  async function resolveTargetContext(args: {
     sessionId?: string;
     projectId?: string;
-  }): ResolvedMcpContext | { error: string } {
+  }): Promise<ResolvedMcpContext | { error: string }> {
     if (invalidScopeError) {
       return { error: invalidScopeError };
     }
@@ -257,20 +258,20 @@ export function createTripPlannerMcpServer(scope?: string | McpServerScope): Mcp
     const projectKey = scopedProjectId ?? explicitProject;
 
     if (sessionKey) {
-      const session = getSession(sessionKey);
+      const session = await store.getSession(sessionKey);
       if (!session) return { error: SESSION_GONE_ERROR };
       if (projectKey && projectKey !== session.projectId) {
         return {
           error: `Session "${sessionKey}" belongs to a different project than "${projectKey}".`,
         };
       }
-      const project = getProject(session.projectId);
+      const project = await store.getProject(session.projectId);
       if (!project) return { error: 'The project for this session no longer exists.' };
       return { mode: 'session', project, session };
     }
 
     if (projectKey) {
-      const project = getProject(projectKey);
+      const project = await store.getProject(projectKey);
       if (!project) return { error: `Project "${projectKey}" not found.` };
       return { mode: 'project', project, session: null };
     }
@@ -285,6 +286,50 @@ export function createTripPlannerMcpServer(scope?: string | McpServerScope): Mcp
     return ctx.session
       ? { mode: ctx.mode, sessionId: ctx.session.sessionId, projectId: ctx.project.id }
       : { mode: ctx.mode, projectId: ctx.project.id, userContext: null };
+  }
+
+  async function versionToken(projectId: string): Promise<string> {
+    return mintVersionToken(projectId, (await store.getCurrentVersion(projectId)) ?? 0);
+  }
+
+  /** Turns the caller's `baseVersion` token into a precondition, or an error result to return. */
+  async function requireBase(
+    ctx: ResolvedMcpContext,
+    baseVersion: unknown
+  ): Promise<{ pre: Precondition } | { fail: ReturnType<typeof jsonText> }> {
+    if (typeof baseVersion !== 'string' || !baseVersion.trim()) {
+      return {
+        fail: jsonText({
+          error:
+            'baseVersion is required: call get_project_plan (or get_active_context) first and pass its projectVersion as baseVersion.',
+          code: 'version_required',
+          projectVersion: await versionToken(ctx.project.id),
+        }),
+      };
+    }
+    const n = verifyVersionToken(ctx.project.id, baseVersion);
+    if (n === null) {
+      return {
+        fail: jsonText({
+          error:
+            'baseVersion is invalid or outdated. Re-read the project (get_project_plan) and retry with the projectVersion it returns.',
+          code: 'conflict',
+          projectVersion: await versionToken(ctx.project.id),
+        }),
+      };
+    }
+    return { pre: { baseVersion: n } };
+  }
+
+  function failure(err: unknown, projectId: string) {
+    if (err instanceof ConflictError) {
+      return jsonText({
+        error: err.message,
+        code: 'conflict',
+        projectVersion: mintVersionToken(projectId, err.currentVersion),
+      });
+    }
+    return jsonText({ error: (err as Error).message });
   }
 
   const server = new McpServer(
@@ -324,7 +369,7 @@ export function createTripPlannerMcpServer(scope?: string | McpServerScope): Mcp
         return jsonText({ error: invalidScopeError });
       }
       const scopeMode = scopedSessionId ? 'session' : scopedProjectId ? 'project' : 'unscoped';
-      const ctx = resolveTargetContext({ sessionId, projectId });
+      const ctx = await resolveTargetContext({ sessionId, projectId });
       return jsonText({
         connectionScope: scopeMode,
         scopedProjectId: scopedProjectId ?? null,
@@ -355,12 +400,12 @@ export function createTripPlannerMcpServer(scope?: string | McpServerScope): Mcp
         .describe('Optional Project ID (project mode: no user context)'),
     },
     async ({ sessionId, projectId }) => {
-      const ctx = resolveTargetContext({ sessionId, projectId });
+      const ctx = await resolveTargetContext({ sessionId, projectId });
       if ('error' in ctx) return jsonText({ error: ctx.error });
 
       const { session: sess, project } = ctx;
-      const blocks = listBlocks(project.id);
-      const hotels = listHotels(project.id);
+      const blocks = await store.listBlocks(project.id);
+      const hotels = await store.listHotels(project.id);
       const displayTz = sess ? sess.displayTimezone : project.homeTimezone;
 
       const activeBlock =
@@ -425,7 +470,7 @@ export function createTripPlannerMcpServer(scope?: string | McpServerScope): Mcp
             ? buildGoogleMapsPlaceUrl(locationsForGoogleMaps[0])
             : null;
 
-      const mapSnap = sess ? getSessionMapSnapshot(sess.sessionId) : null;
+      const mapSnap = sess ? await store.getMapSnapshot(sess.sessionId) : null;
 
       return jsonText({
         ...contextMeta(ctx),
@@ -434,6 +479,7 @@ export function createTripPlannerMcpServer(scope?: string | McpServerScope): Mcp
           : {
               note: 'Project mode: no user session attached, so selection, focused block and map drawings are unavailable. Use get_project_plan for the full plan, or connect with a sessionId to see what the user is doing.',
             }),
+        projectVersion: await versionToken(project.id),
         displayTimezone: displayTz,
         hotelTzPolicy: sess ? sess.hotelTzPolicy : null,
         activeProject: project,
@@ -481,7 +527,7 @@ export function createTripPlannerMcpServer(scope?: string | McpServerScope): Mcp
         .describe('Optional Project ID (project mode: no user context)'),
     },
     async ({ sessionId, projectId }) => {
-      const ctx = resolveTargetContext({ sessionId, projectId });
+      const ctx = await resolveTargetContext({ sessionId, projectId });
       if ('error' in ctx) return jsonText({ error: ctx.error });
 
       const { project } = ctx;
@@ -492,7 +538,7 @@ export function createTripPlannerMcpServer(scope?: string | McpServerScope): Mcp
           ...contextMeta(ctx),
         });
       }
-      const snap = getSessionMapSnapshot(ctx.session.sessionId);
+      const snap = await store.getMapSnapshot(ctx.session.sessionId);
       if (!snap) {
         return jsonText({
           error:
@@ -510,8 +556,8 @@ export function createTripPlannerMcpServer(scope?: string | McpServerScope): Mcp
         return latOk && lngOk;
       };
 
-      const blocks = listBlocks(project.id);
-      const hotels = listHotels(project.id);
+      const blocks = await store.listBlocks(project.id);
+      const hotels = await store.listHotels(project.id);
 
       const visibleStopsInViewport = [
         ...blocks
@@ -659,16 +705,17 @@ export function createTripPlannerMcpServer(scope?: string | McpServerScope): Mcp
         .describe('Optional Project ID (project mode: no user context)'),
     },
     async ({ sessionId, projectId }) => {
-      const ctx = resolveTargetContext({ sessionId, projectId });
+      const ctx = await resolveTargetContext({ sessionId, projectId });
       if ('error' in ctx) return jsonText({ error: ctx.error });
 
       const { session: sess, project } = ctx;
       const displayTz = sess ? sess.displayTimezone : project.homeTimezone;
-      const blocks = listBlocks(project.id);
-      const hotels = listHotels(project.id);
-      const mapSnap = sess ? getSessionMapSnapshot(sess.sessionId) : null;
+      const blocks = await store.listBlocks(project.id);
+      const hotels = await store.listHotels(project.id);
+      const mapSnap = sess ? await store.getMapSnapshot(sess.sessionId) : null;
       return jsonText({
         ...contextMeta(ctx),
+        projectVersion: await versionToken(project.id),
         displayTimezone: displayTz,
         project,
         hotels,
@@ -704,6 +751,7 @@ export function createTripPlannerMcpServer(scope?: string | McpServerScope): Mcp
         .string()
         .optional()
         .describe('Optional Project ID (project mode: no user context)'),
+      baseVersion: BASE_VERSION_SCHEMA,
       kind: BLOCK_KIND_ENUM.optional().describe('"activity" (default) or "transition"'),
       date: ISO_DATE_SCHEMA.describe('Date in YYYY-MM-DD'),
       endDate: ISO_DATE_SCHEMA.optional().describe('Optional end date YYYY-MM-DD if crossing midnight'),
@@ -735,11 +783,13 @@ export function createTripPlannerMcpServer(scope?: string | McpServerScope): Mcp
       places: z.array(PLACE_SCHEMA).optional().describe(PLACES_DESC),
     },
     async (args) => {
-      const ctx = resolveTargetContext({ sessionId: args.sessionId, projectId: args.projectId });
+      const ctx = await resolveTargetContext({ sessionId: args.sessionId, projectId: args.projectId });
       if ('error' in ctx) return jsonText({ error: ctx.error });
 
       const { session: sess, project } = ctx;
       const displayTz = sess ? sess.displayTimezone : project.homeTimezone;
+      const base = await requireBase(ctx, args.baseVersion);
+      if ('fail' in base) return base.fail;
 
       try {
         const tz = normalizeTimezone(args.timezone, project.homeTimezone);
@@ -751,9 +801,7 @@ export function createTripPlannerMcpServer(scope?: string | McpServerScope): Mcp
           timezone: tz,
         });
 
-        ensureBaselineVersion(project.id);
-        const created = createBlock({
-          projectId: project.id,
+        const createdRes = await store.createBlock(base.pre, project.id, {
           kind: (args.kind ?? 'activity') as BlockKind,
           startUtc,
           endUtc,
@@ -769,20 +817,18 @@ export function createTripPlannerMcpServer(scope?: string | McpServerScope): Mcp
           notes: args.notes ?? '',
           places: args.places as BlockPlace[] | undefined,
           updatedBy: 'agent',
-        });
-        recordProjectVersion(project.id, {
-          actor: 'agent',
-          action: 'mcp:create_block',
-        });
+        }, { actor: 'agent', action: 'mcp:create_block' });
+        const created = createdRes.block;
         broadcastProjectUpdate(ctx.project.id, 'mcp:create_block');
-        const blocks = listBlocks(project.id);
-        const hotels = listHotels(project.id);
+        const blocks = await store.listBlocks(project.id);
+        const hotels = await store.listHotels(project.id);
         return jsonText({
           ...contextMeta(ctx),
+          projectVersion: mintVersionToken(project.id, createdRes.newVersion),
           created: formatBlockForAgent(project, blocks, hotels, created, displayTz),
         });
       } catch (err) {
-        return jsonText({ error: (err as Error).message });
+        return failure(err, project.id);
       }
     }
   );
@@ -796,6 +842,7 @@ export function createTripPlannerMcpServer(scope?: string | McpServerScope): Mcp
         .string()
         .optional()
         .describe('Optional Project ID (project mode: no user context)'),
+      baseVersion: BASE_VERSION_SCHEMA,
       blockId: z
         .string()
         .optional()
@@ -832,11 +879,13 @@ export function createTripPlannerMcpServer(scope?: string | McpServerScope): Mcp
         .describe('APPEND places to the end of the existing list without touching current ones'),
     },
     async (args) => {
-      const ctx = resolveTargetContext({ sessionId: args.sessionId, projectId: args.projectId });
+      const ctx = await resolveTargetContext({ sessionId: args.sessionId, projectId: args.projectId });
       if ('error' in ctx) return jsonText({ error: ctx.error });
 
       const { session: sess, project } = ctx;
       const displayTz = sess ? sess.displayTimezone : project.homeTimezone;
+      const base = await requireBase(ctx, args.baseVersion);
+      if ('fail' in base) return base.fail;
 
       const fallbackBlockFromSelection = sess?.selectedNodes
         .find((k) => k.startsWith('blk:'))
@@ -848,7 +897,7 @@ export function createTripPlannerMcpServer(scope?: string | McpServerScope): Mcp
           ...contextMeta(ctx),
         });
       }
-      const current = getBlock(targetId);
+      const current = await store.getBlock(targetId);
       if (!current || current.projectId !== project.id) {
         return jsonText({
           error: `Block "${targetId}" does not belong to the accessible project "${project.id}".`,
@@ -873,8 +922,7 @@ export function createTripPlannerMcpServer(scope?: string | McpServerScope): Mcp
           endUtc = computed.endUtc;
         }
 
-        ensureBaselineVersion(project.id);
-        const updated = updateBlock(targetId, {
+        const updatedRes = await store.updateBlock(base.pre, targetId, {
           startUtc,
           endUtc,
           topic: args.topic,
@@ -891,23 +939,22 @@ export function createTripPlannerMcpServer(scope?: string | McpServerScope): Mcp
           places: args.places as BlockPlace[] | undefined,
           addPlaces: args.addPlaces as BlockPlace[] | undefined,
           updatedBy: 'agent',
-        });
-
-        recordProjectVersion(project.id, {
-          actor: 'agent',
-          action: 'mcp:augment_block',
-        });
+        }, { actor: 'agent', action: 'mcp:augment_block' });
+        const updated = updatedRes?.block ?? null;
         broadcastProjectUpdate(ctx.project.id, 'mcp:augment_block');
-        const blocks = listBlocks(project.id);
-        const hotels = listHotels(project.id);
+        const blocks = await store.listBlocks(project.id);
+        const hotels = await store.listHotels(project.id);
         return jsonText({
           ...contextMeta(ctx),
+          projectVersion: updatedRes
+            ? mintVersionToken(project.id, updatedRes.newVersion)
+            : await versionToken(project.id),
           updated: updated
             ? formatBlockForAgent(project, blocks, hotels, updated, displayTz)
             : null,
         });
       } catch (err) {
-        return jsonText({ error: (err as Error).message });
+        return failure(err, project.id);
       }
     }
   );
@@ -918,29 +965,36 @@ export function createTripPlannerMcpServer(scope?: string | McpServerScope): Mcp
     {
       sessionId: z.string().optional().describe('Optional Session ID shown in TripCanvas (implies the project; adds user context)'),
       projectId: z.string().optional().describe('Optional Project ID (project mode: no user context)'),
+      baseVersion: BASE_VERSION_SCHEMA,
       blockId: z.string().describe('Block ID to delete'),
     },
-    async ({ sessionId, projectId, blockId }) => {
-      const ctx = resolveTargetContext({ sessionId, projectId });
+    async ({ sessionId, projectId, baseVersion, blockId }) => {
+      const ctx = await resolveTargetContext({ sessionId, projectId });
       if ('error' in ctx) return jsonText({ error: ctx.error });
 
-      const blk = getBlock(blockId);
+      const blk = await store.getBlock(blockId);
       if (!blk || blk.projectId !== ctx.project.id) {
         return jsonText({
           deleted: false,
           error: `Block "${blockId}" not found in project "${ctx.project.id}".`,
         });
       }
-      ensureBaselineVersion(ctx.project.id);
-      const res = deleteBlock(blockId);
-      if (res.deleted) {
-        recordProjectVersion(ctx.project.id, {
-          actor: 'agent',
-          action: 'mcp:delete_block',
+      const base = await requireBase(ctx, baseVersion);
+      if ('fail' in base) return base.fail;
+      try {
+        const res = await store.deleteBlock(base.pre, blockId, { actor: 'agent', action: 'mcp:delete_block' });
+        if (res) broadcastProjectUpdate(ctx.project.id, 'mcp:delete_block');
+        return jsonText({
+          ...contextMeta(ctx),
+          projectVersion: res
+            ? mintVersionToken(ctx.project.id, res.newVersion)
+            : await versionToken(ctx.project.id),
+          deleted: Boolean(res),
+          blockId,
         });
-        broadcastProjectUpdate(ctx.project.id, 'mcp:delete_block');
+      } catch (err) {
+        return failure(err, ctx.project.id);
       }
-      return jsonText({ ...contextMeta(ctx), deleted: res.deleted, blockId });
     }
   );
 
@@ -955,6 +1009,7 @@ export function createTripPlannerMcpServer(scope?: string | McpServerScope): Mcp
         .string()
         .optional()
         .describe('Optional Project ID (project mode: no user context)'),
+      baseVersion: BASE_VERSION_SCHEMA,
       slot: HOTEL_SLOT_ENUM.describe(
         '"start" (morning departure hotel) or "end" (evening arrival hotel)'
       ),
@@ -975,14 +1030,14 @@ export function createTripPlannerMcpServer(scope?: string | McpServerScope): Mcp
       notes: z.string().optional(),
     },
     async (args) => {
-      const ctx = resolveTargetContext({ sessionId: args.sessionId, projectId: args.projectId });
+      const ctx = await resolveTargetContext({ sessionId: args.sessionId, projectId: args.projectId });
       if ('error' in ctx) return jsonText({ error: ctx.error });
 
       const { project } = ctx;
+      const base = await requireBase(ctx, args.baseVersion);
+      if ('fail' in base) return base.fail;
       try {
-        ensureBaselineVersion(project.id);
-        const hotel = upsertDayHotel({
-          projectId: project.id,
+        const hotelRes = await store.upsertDayHotel(base.pre, project.id, {
           slot: args.slot as HotelSlot,
           localDate: args.localDate,
           localTimezone: args.localTimezone ?? project.homeTimezone,
@@ -993,15 +1048,15 @@ export function createTripPlannerMcpServer(scope?: string | McpServerScope): Mcp
           lat: args.lat ?? null,
           lng: args.lng ?? null,
           notes: args.notes,
-        });
-        recordProjectVersion(project.id, {
-          actor: 'agent',
-          action: 'mcp:set_day_hotel',
-        });
+        }, { actor: 'agent', action: 'mcp:set_day_hotel' });
         broadcastProjectUpdate(ctx.project.id, 'mcp:set_day_hotel');
-        return jsonText({ ...contextMeta(ctx), hotel });
+        return jsonText({
+          ...contextMeta(ctx),
+          projectVersion: mintVersionToken(project.id, hotelRes.newVersion),
+          hotel: hotelRes.hotel,
+        });
       } catch (err) {
-        return jsonText({ error: (err as Error).message });
+        return failure(err, project.id);
       }
     }
   );
@@ -1012,29 +1067,36 @@ export function createTripPlannerMcpServer(scope?: string | McpServerScope): Mcp
     {
       sessionId: z.string().optional().describe('Optional Session ID shown in TripCanvas (implies the project; adds user context)'),
       projectId: z.string().optional().describe('Optional Project ID (project mode: no user context)'),
+      baseVersion: BASE_VERSION_SCHEMA,
       hotelId: z.string().describe('Hotel ID to remove'),
     },
-    async ({ sessionId, projectId, hotelId }) => {
-      const ctx = resolveTargetContext({ sessionId, projectId });
+    async ({ sessionId, projectId, baseVersion, hotelId }) => {
+      const ctx = await resolveTargetContext({ sessionId, projectId });
       if ('error' in ctx) return jsonText({ error: ctx.error });
 
-      const h = getHotel(hotelId);
+      const h = await store.getHotel(hotelId);
       if (!h || h.projectId !== ctx.project.id) {
         return jsonText({
           deleted: false,
           error: `Hotel "${hotelId}" not found in project "${ctx.project.id}".`,
         });
       }
-      ensureBaselineVersion(ctx.project.id);
-      const res = deleteDayHotel(hotelId);
-      if (res.deleted) {
-        recordProjectVersion(ctx.project.id, {
-          actor: 'agent',
-          action: 'mcp:remove_day_hotel',
+      const base = await requireBase(ctx, baseVersion);
+      if ('fail' in base) return base.fail;
+      try {
+        const res = await store.deleteDayHotel(base.pre, hotelId, { actor: 'agent', action: 'mcp:remove_day_hotel' });
+        if (res) broadcastProjectUpdate(ctx.project.id, 'mcp:remove_day_hotel');
+        return jsonText({
+          ...contextMeta(ctx),
+          projectVersion: res
+            ? mintVersionToken(ctx.project.id, res.newVersion)
+            : await versionToken(ctx.project.id),
+          deleted: Boolean(res),
+          hotelId,
         });
-        broadcastProjectUpdate(ctx.project.id, 'mcp:remove_day_hotel');
+      } catch (err) {
+        return failure(err, ctx.project.id);
       }
-      return jsonText({ ...contextMeta(ctx), deleted: res.deleted, hotelId });
     }
   );
 
@@ -1049,6 +1111,7 @@ export function createTripPlannerMcpServer(scope?: string | McpServerScope): Mcp
         .string()
         .optional()
         .describe('Optional Project ID (project mode: no user context)'),
+      baseVersion: BASE_VERSION_SCHEMA,
       name: z.string().optional().describe('Trip title'),
       description: z.string().optional().describe('Trip overview'),
       homeTimezone: z.string().optional().describe('Destination IANA timezone, e.g. "Asia/Tokyo"'),
@@ -1094,10 +1157,12 @@ export function createTripPlannerMcpServer(scope?: string | McpServerScope): Mcp
         .min(1),
     },
     async (args) => {
-      const ctx = resolveTargetContext({ sessionId: args.sessionId, projectId: args.projectId });
+      const ctx = await resolveTargetContext({ sessionId: args.sessionId, projectId: args.projectId });
       if ('error' in ctx) return jsonText({ error: ctx.error });
 
       const existing = ctx.project;
+      const base = await requireBase(ctx, args.baseVersion);
+      if ('fail' in base) return base.fail;
       try {
         const tz = normalizeTimezone(args.homeTimezone, existing.homeTimezone);
         const derivedDates = Array.from(
@@ -1110,7 +1175,7 @@ export function createTripPlannerMcpServer(scope?: string | McpServerScope): Mcp
           .filter((d) => ISO_DATE_RE.test(d))
           .sort();
 
-        const result = replaceProjectPlan(existing.id, {
+        const result = await store.replacePlan(base.pre, existing.id, {
           name: args.name,
           description: args.description,
           homeTimezone: tz,
@@ -1147,12 +1212,13 @@ export function createTripPlannerMcpServer(scope?: string | McpServerScope): Mcp
         broadcastProjectUpdate(ctx.project.id, 'mcp:build_full_plan');
         return jsonText({
           ...contextMeta(ctx),
+          projectVersion: mintVersionToken(existing.id, result.newVersion),
           project: result.project,
           hotelsCreated: result.hotels.length,
           blocksCreated: result.blocks.length,
         });
       } catch (err) {
-        return jsonText({ error: (err as Error).message });
+        return failure(err, existing.id);
       }
     }
   );
@@ -1169,14 +1235,18 @@ export function createTripPlannerMcpServer(scope?: string | McpServerScope): Mcp
       limit: z.number().int().min(1).max(100).optional().describe('Max versions to return (default 25)'),
     },
     async (args) => {
-      const ctx = resolveTargetContext({ sessionId: args.sessionId, projectId: args.projectId });
+      const ctx = await resolveTargetContext({ sessionId: args.sessionId, projectId: args.projectId });
       if ('error' in ctx) return jsonText({ error: ctx.error });
 
-      const versions = listProjectVersions(ctx.project.id, {
+      const versions = await store.listVersions(ctx.project.id, {
         actor: args.actor,
         limit: args.limit ?? 25,
       });
-      return jsonText({ ...contextMeta(ctx), versions });
+      return jsonText({
+        ...contextMeta(ctx),
+        projectVersion: await versionToken(ctx.project.id),
+        versions,
+      });
     }
   );
 
@@ -1186,18 +1256,29 @@ export function createTripPlannerMcpServer(scope?: string | McpServerScope): Mcp
     {
       sessionId: z.string().optional().describe('Optional Session ID shown in TripCanvas (implies the project; adds user context)'),
       projectId: z.string().optional().describe('Optional Project ID (project mode: no user context)'),
+      baseVersion: BASE_VERSION_SCHEMA,
       versionId: z.string().describe('Version ID from list_project_versions'),
     },
     async (args) => {
-      const ctx = resolveTargetContext({ sessionId: args.sessionId, projectId: args.projectId });
+      const ctx = await resolveTargetContext({ sessionId: args.sessionId, projectId: args.projectId });
       if ('error' in ctx) return jsonText({ error: ctx.error });
+      const base = await requireBase(ctx, args.baseVersion);
+      if ('fail' in base) return base.fail;
 
       try {
-        const res = restoreProjectVersion(ctx.project.id, args.versionId, 'agent');
+        const res = await store.restoreVersion(base.pre, ctx.project.id, args.versionId, {
+          actor: 'agent',
+          action: 'mcp:restore_version',
+        });
         broadcastProjectUpdate(ctx.project.id, 'mcp:restore_version');
-        return jsonText({ ...contextMeta(ctx), ...res });
+        return jsonText({
+          ...contextMeta(ctx),
+          projectVersion: mintVersionToken(ctx.project.id, res.newVersion),
+          restoredVersion: res.restoredVersion,
+          newVersion: res.newVersionSummary,
+        });
       } catch (err) {
-        return jsonText({ error: (err as Error).message });
+        return failure(err, ctx.project.id);
       }
     }
   );
@@ -1209,7 +1290,7 @@ export function createTripPlannerMcpServer(scope?: string | McpServerScope): Mcp
     new ResourceTemplate('trip://sessions/{sessionId}/context', { list: undefined }),
     { description: 'Live project context for a specific TripCanvas session ID.' },
     async (uri, { sessionId }) => {
-      const ctx = resolveTargetContext({ sessionId: String(sessionId) });
+      const ctx = await resolveTargetContext({ sessionId: String(sessionId) });
       const body =
         'error' in ctx
           ? { error: ctx.error }

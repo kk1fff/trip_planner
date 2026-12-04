@@ -4,7 +4,7 @@ Real browser against the **production Docker image**, fully hermetic:
 
 | service         | what it is                                                                                   |
 |-----------------|----------------------------------------------------------------------------------------------|
-| `web`           | the app, built from the root `Dockerfile`, fresh data volume, upstreams pointed at the mock |
+| `web`           | the app, built from the root `Dockerfile`, its own fresh Postgres 17 (`db`), upstreams pointed at the mock |
 | `mock-upstream` | deterministic Nominatim + OSRM stand-in (`mock-upstream/server.mjs`)                         |
 | `e2e`           | Playwright on a pinned Chromium/OS image; also stubs map tiles and blocks all other hosts   |
 
