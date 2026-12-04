@@ -11,8 +11,8 @@ interface ProjectSettingsModalProps {
     description?: string;
     homeTimezone?: string;
     dates?: string[];
-  }) => Promise<void>;
-  onDeleteProject: () => Promise<void>;
+  }) => Promise<boolean>;
+  onDeleteProject: () => Promise<boolean>;
   onClose: () => void;
 }
 
@@ -31,14 +31,25 @@ export const ProjectSettingsModal: React.FC<ProjectSettingsModalProps> = ({
     return last ? addDaysIso(last, 1) : '';
   });
   const [saving, setSaving] = useState(false);
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const [deleting, setDeleting] = useState(false);
 
+  // Only re-hydrate editable text/timezone fields when switching projects — never wipe unsaved typing on SSE updates or date clicks
   useEffect(() => {
     setName(project.name);
     setDescription(project.description);
     setHomeTimezone(project.homeTimezone);
+    setConfirmDelete(false);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [project.id]);
+
+  // Keep the "Add Date" picker defaulted to the day after the latest date
+  const datesKey = project.dates.join(',');
+  useEffect(() => {
     const last = project.dates[project.dates.length - 1];
     setNewDateVal(last ? addDaysIso(last, 1) : '');
-  }, [project.id, project.updatedAt, project.name, project.description, project.homeTimezone, project.dates]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [project.id, datesKey]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -54,17 +65,28 @@ export const ProjectSettingsModal: React.FC<ProjectSettingsModalProps> = ({
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!name.trim()) return;
+    if (!name.trim() || saving) return;
     setSaving(true);
     try {
-      await onUpdateProject({
+      const ok = await onUpdateProject({
         name: name.trim(),
         description,
         homeTimezone,
       });
-      onClose();
+      if (ok) onClose();
     } finally {
       setSaving(false);
+    }
+  };
+
+  const handleConfirmDelete = async () => {
+    if (deleting) return;
+    setDeleting(true);
+    try {
+      const ok = await onDeleteProject();
+      if (ok) onClose();
+    } finally {
+      setDeleting(false);
     }
   };
 
@@ -191,19 +213,40 @@ export const ProjectSettingsModal: React.FC<ProjectSettingsModalProps> = ({
             </div>
           </div>
 
-          <div className="flex items-center justify-between gap-2 pt-3 border-t border-slate-200">
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-3 border-t border-slate-200">
             {projectsCount > 1 ? (
-              <button
-                type="button"
-                onClick={async () => {
-                  await onDeleteProject();
-                  onClose();
-                }}
-                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-rose-200 text-rose-600 hover:bg-rose-50 cursor-pointer"
-              >
-                <Trash2 className="w-3.5 h-3.5" />
-                Delete Project
-              </button>
+              confirmDelete ? (
+                <div className="inline-flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    data-testid="confirm-delete-project-btn"
+                    disabled={deleting}
+                    onClick={() => void handleConfirmDelete()}
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-rose-600 text-white font-semibold hover:bg-rose-700 disabled:opacity-50 cursor-pointer"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    {deleting ? 'Deleting…' : 'Confirm Delete'}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={deleting}
+                    onClick={() => setConfirmDelete(false)}
+                    className="px-2 py-1.5 rounded-lg border border-slate-300 text-slate-600 hover:bg-slate-50 cursor-pointer"
+                  >
+                    Keep
+                  </button>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  data-testid="delete-project-btn"
+                  onClick={() => setConfirmDelete(true)}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-rose-200 text-rose-600 hover:bg-rose-50 cursor-pointer"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  Delete Project
+                </button>
+              )
             ) : (
               <span className="text-[11px] text-slate-400">
                 Keep at least one project in this workspace.
@@ -219,7 +262,7 @@ export const ProjectSettingsModal: React.FC<ProjectSettingsModalProps> = ({
               </button>
               <button
                 type="submit"
-                disabled={saving}
+                disabled={saving || deleting}
                 className="px-3.5 py-1.5 rounded-lg bg-blue-600 text-white font-medium hover:bg-blue-700 disabled:opacity-50 cursor-pointer"
               >
                 {saving ? 'Saving…' : 'Save Settings'}

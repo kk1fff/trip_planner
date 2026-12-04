@@ -151,6 +151,7 @@ interface DragSession {
   mode: DragMode;
   pointerId: number;
   block: TripBlock;
+  anchorDateStr: string;
   durationMs: number;
   durationMin: number;
   grabOffsetMin: number;
@@ -477,10 +478,12 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
       nextStartUtc = zonedLocalToUtcMs(targetDateStr, minInDay, tz);
       nextEndUtc = nextStartUtc + session.durationMs;
     } else {
+      // Anchor vertical edge resize to the resized segment's date column (supports cross-midnight vertical drag via dayDelta without horizontal jumps!)
       const snappedMin = Math.round(pointerMinInDay / SNAP_MINUTES) * SNAP_MINUTES;
       const dayDelta = Math.floor(snappedMin / 1440);
       const minInDay = snappedMin - dayDelta * 1440;
-      const targetDateStr = dayDelta === 0 ? pointerDateStr : addDaysIso(pointerDateStr, dayDelta);
+      const targetDateStr =
+        dayDelta === 0 ? session.anchorDateStr : addDaysIso(session.anchorDateStr, dayDelta);
       const pointerUtc = zonedLocalToUtcMs(targetDateStr, minInDay, tz);
       const minAllowedUtc = zonedLocalToUtcMs(firstDate, 0, tz);
       const maxAllowedUtc = zonedLocalToUtcMs(addDaysIso(lastDate, 1), 0, tz);
@@ -548,12 +551,14 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
     }
 
     let vx = 0;
-    const distLeft = x - effectiveLeft;
-    const distRight = effectiveRight - x;
-    if (distLeft < hEdgeZone && wrap.scrollLeft > 0) {
-      vx = -computeEdgeSpeed(distLeft, hEdgeZone);
-    } else if (distRight < hEdgeZone && wrap.scrollLeft < wrap.scrollWidth - wrap.clientWidth) {
-      vx = computeEdgeSpeed(distRight, hEdgeZone);
+    if (session.mode === 'move') {
+      const distLeft = x - effectiveLeft;
+      const distRight = effectiveRight - x;
+      if (distLeft < hEdgeZone && wrap.scrollLeft > 0) {
+        vx = -computeEdgeSpeed(distLeft, hEdgeZone);
+      } else if (distRight < hEdgeZone && wrap.scrollLeft < wrap.scrollWidth - wrap.clientWidth) {
+        vx = computeEdgeSpeed(distRight, hEdgeZone);
+      }
     }
 
     setEdgeGlows(vx, vy);
@@ -737,6 +742,7 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
       mode: 'move',
       pointerId: e.pointerId,
       block: blk,
+      anchorDateStr: seg.dateStr,
       durationMs,
       durationMin,
       grabOffsetMin,
@@ -772,6 +778,7 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
       mode,
       pointerId: e.pointerId,
       block: blk,
+      anchorDateStr: seg.dateStr,
       durationMs,
       durationMin,
       grabOffsetMin: 0,
@@ -782,24 +789,10 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
       lastX: e.clientX,
       lastY: e.clientY,
       additive: false,
-      activated: true,
+      activated: false,
       targetStartUtc: blk.startUtc,
       targetEndUtc: blk.endUtc,
     };
-
-    document.body.style.cursor = 'ns-resize';
-    setActiveDrag({
-      mode,
-      blockId: blk.id,
-      block: blk,
-      durationMin,
-      deltaMin: 0,
-      targetStartUtc: blk.startUtc,
-      targetEndUtc: blk.endUtc,
-      ghostWidth: 200,
-    });
-    stopAutoScroll();
-    autoScrollRafRef.current = requestAnimationFrame(autoScrollStep);
   };
 
   // Pre-split active drag shade across day columns

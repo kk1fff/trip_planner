@@ -576,12 +576,36 @@ test('Session map snapshots persist per-project drawings, enforce PNG/size valid
         (switchRes.content as Array<{ type: string; text?: string }>)[0]?.text ?? '',
         /Switching projects is disabled/i
       );
+      const createProjRes = await sessClient.callTool({
+        name: 'create_project',
+        arguments: { name: 'Unauthorized Trip' },
+      });
+      assert.match(
+        (createProjRes.content as Array<{ type: string; text?: string }>)[0]?.text ?? '',
+        /Creating new projects is disabled/i
+      );
+
+      // Malformed projectId parameter must be explicitly rejected, never silently ignored
+      const badProjArg = await sessClient.callTool({
+        name: 'get_project_plan',
+        arguments: { projectId: '!!!' },
+      });
+      assert.match(
+        (badProjArg.content as Array<{ type: string; text?: string }>)[0]?.text ?? '',
+        /Invalid projectId format/i
+      );
 
       await Promise.all([sessClient.close(), sessServer.close()]);
     }
 
-    // Verify Project-Direct Mode works WITHOUT sessionId and never exposes sessionId
+    // Verify Project-Direct Mode works WITHOUT sessionId, blocks sessionId oracle, and isolates cross-project blocks/hotels
     {
+      const projA1Blocks = dbMod.listBlocks(projA1);
+      const projA1Hotels = dbMod.listHotels(projA1);
+      const projA1Versions = dbMod.listProjectVersions(projA1);
+      const projA1BlockId = projA1Blocks[0]?.id;
+      const projA1HotelId = projA1Hotels[0]?.id;
+
       const projServer = mcpMod.createTripPlannerMcpServer({ projectId: projA2 });
       const projClient = new Client({ name: 'verify-project-direct', version: '1.0.0' });
       const [cT, sT] = InMemoryTransport.createLinkedPair();
@@ -608,6 +632,65 @@ test('Session map snapshots persist per-project drawings, enforce PNG/size valid
       assert.equal(planJson.sessionId, undefined);
       assert.equal(planJson.project.sessionId, undefined);
 
+      // Passing ANY sessionId (even the real owner!) in pure Project-Direct mode is uniformly rejected (no oracle)
+      const oracleRes = await projClient.callTool({
+        name: 'get_project_plan',
+        arguments: { sessionId: sessA.sessionId },
+      });
+      assert.match(
+        (oracleRes.content as Array<{ type: string; text?: string }>)[0]?.text ?? '',
+        /sessionId parameter is not accepted in Project-Direct mode/i
+      );
+
+      // Session context resource is disabled in pure Project-Direct mode
+      const resRead = await projClient.readResource({
+        uri: `trip://sessions/${sessA.sessionId}/context`,
+      });
+      assert.match(
+        String((resRead.contents[0] as { text?: string })?.text ?? ''),
+        /disabled in Project-Direct mode/i
+      );
+
+      // Cross-project block/hotel/version mutations must be rejected
+      if (projA1BlockId) {
+        const augDenied = await projClient.callTool({
+          name: 'augment_block',
+          arguments: { blockId: projA1BlockId, topic: 'Hacked' },
+        });
+        assert.match(
+          (augDenied.content as Array<{ type: string; text?: string }>)[0]?.text ?? '',
+          /does not belong to the accessible project/i
+        );
+        const delDenied = await projClient.callTool({
+          name: 'delete_block',
+          arguments: { blockId: projA1BlockId },
+        });
+        assert.match(
+          (delDenied.content as Array<{ type: string; text?: string }>)[0]?.text ?? '',
+          /not found in project/i
+        );
+      }
+      if (projA1HotelId) {
+        const htlDenied = await projClient.callTool({
+          name: 'remove_day_hotel',
+          arguments: { hotelId: projA1HotelId },
+        });
+        assert.match(
+          (htlDenied.content as Array<{ type: string; text?: string }>)[0]?.text ?? '',
+          /not found in project/i
+        );
+      }
+      if (projA1Versions[0]) {
+        const verDenied = await projClient.callTool({
+          name: 'restore_project_version',
+          arguments: { versionId: projA1Versions[0].id },
+        });
+        assert.match(
+          (verDenied.content as Array<{ type: string; text?: string }>)[0]?.text ?? '',
+          /not found for project/i
+        );
+      }
+
       // Can create block & read map snapshot directly on projA2 without sessionId
       const createdRes = await projClient.callTool({
         name: 'create_block',
@@ -624,6 +707,23 @@ test('Session map snapshots persist per-project drawings, enforce PNG/size valid
       ) as { created?: { id: string; topic: string }; sessionId?: string };
       assert.equal(createdJson.created?.topic, 'Kiyomizu-dera');
       assert.equal(createdJson.sessionId, undefined);
+
+      // Session-scoped server on sessA (active=projA1) must NOT be able to mutate projA2's newly created block
+      if (createdJson.created?.id) {
+        const sessServer2 = mcpMod.createTripPlannerMcpServer({ sessionId: sessA.sessionId });
+        const sessClient2 = new Client({ name: 'verify-cross-proj-block', version: '1.0.0' });
+        const [c2, s2] = InMemoryTransport.createLinkedPair();
+        await Promise.all([sessServer2.connect(s2), sessClient2.connect(c2)]);
+        const crossDel = await sessClient2.callTool({
+          name: 'delete_block',
+          arguments: { blockId: createdJson.created.id },
+        });
+        assert.match(
+          (crossDel.content as Array<{ type: string; text?: string }>)[0]?.text ?? '',
+          /not found in project/i
+        );
+        await Promise.all([sessClient2.close(), sessServer2.close()]);
+      }
 
       const directSnapRes = await projClient.callTool({
         name: 'get_map_snapshot',
@@ -657,6 +757,42 @@ test('Session map snapshots persist per-project drawings, enforce PNG/size valid
       assert.match(redoRes.newVersion.summary, /^Redid to v/);
 
       await Promise.all([projClient.close(), projServer.close()]);
+    }
+
+    // Malformed scope params must never downgrade to unscoped mode
+    {
+      const badScopeServer = mcpMod.createTripPlannerMcpServer({ projectId: '!!!' });
+      const badScopeClient = new Client({ name: 'verify-bad-scope', version: '1.0.0' });
+      const [cT, sT] = InMemoryTransport.createLinkedPair();
+      await Promise.all([badScopeServer.connect(sT), badScopeClient.connect(cT)]);
+
+      const res = await badScopeClient.callTool({
+        name: 'get_project_plan',
+        arguments: { projectId: projA2 },
+      });
+      assert.match(
+        (res.content as Array<{ type: string; text?: string }>)[0]?.text ?? '',
+        /Invalid project scope parameter format/i
+      );
+      await Promise.all([badScopeClient.close(), badScopeServer.close()]);
+    }
+
+    // Dual scope { sessionId, projectId } enforces ownership match
+    {
+      const mismatchServer = mcpMod.createTripPlannerMcpServer({
+        sessionId: sessB.sessionId,
+        projectId: projA2,
+      });
+      const mismatchClient = new Client({ name: 'verify-dual-mismatch', version: '1.0.0' });
+      const [cT, sT] = InMemoryTransport.createLinkedPair();
+      await Promise.all([mismatchServer.connect(sT), mismatchClient.connect(cT)]);
+
+      const res = await mismatchClient.callTool({ name: 'get_project_plan', arguments: {} });
+      assert.match(
+        (res.content as Array<{ type: string; text?: string }>)[0]?.text ?? '',
+        /does not belong to session/i
+      );
+      await Promise.all([mismatchClient.close(), mismatchServer.close()]);
     }
 
     // Unscoped server also supports passing projectId directly without sessionId

@@ -124,6 +124,7 @@ export default function App() {
     redoStack: Array<{ id: string; versionNum: number; summary: string }>;
     expectedServerVersionNum: number | null;
     lastObservedVersionNum: number | null;
+    inFlightRestore: boolean;
     busy: boolean;
   }>({
     projectId: null,
@@ -132,6 +133,7 @@ export default function App() {
     redoStack: [],
     expectedServerVersionNum: null,
     lastObservedVersionNum: null,
+    inFlightRestore: false,
     busy: false,
   });
   const [undoUi, setUndoUi] = useState<{ canUndo: boolean; canRedo: boolean; busy: boolean }>({
@@ -239,11 +241,13 @@ export default function App() {
   }, []);
 
   const runAction = useCallback(
-    async (fn: () => Promise<void>) => {
+    async (fn: () => Promise<void>): Promise<boolean> => {
       try {
         await fn();
+        return true;
       } catch (err) {
         showToast(`Error: ${(err as Error).message}`);
+        return false;
       }
     },
     [showToast]
@@ -346,6 +350,7 @@ export default function App() {
       redoStack: [],
       expectedServerVersionNum: null,
       lastObservedVersionNum: null,
+      inFlightRestore: false,
       busy: false,
     };
     setUndoUi({
@@ -360,6 +365,12 @@ export default function App() {
     const st = undoStateRef.current;
     if (!activeProjectIdForHistory || currentVersionNumForHistory <= 0) return;
     if (st.projectId !== activeProjectIdForHistory) return;
+
+    // While our own undo/redo restore is in flight, SSE may arrive before HTTP resolves — never wipe stacks!
+    if (st.inFlightRestore) {
+      st.lastObservedVersionNum = currentVersionNumForHistory;
+      return;
+    }
 
     if (
       st.expectedServerVersionNum !== null &&
@@ -395,8 +406,8 @@ export default function App() {
     try {
       if (!st.initialized || st.projectId !== projectId) {
         const list = await listVersionsApi(sessionId, projectId);
-        // Abort if project switched mid-fetch
-        if (undoStateRef.current.projectId !== projectId) return;
+        // Abort if project or session switched mid-fetch
+        if (undoStateRef.current !== st) return;
         st.historyStack = [...list]
           .reverse()
           .map((v) => ({ id: v.id, versionNum: v.versionNum, summary: v.summary }));
@@ -412,29 +423,54 @@ export default function App() {
       const undoneEntry = st.historyStack.pop()!;
       const targetEntry = st.historyStack[st.historyStack.length - 1];
       st.redoStack.push(undoneEntry);
+      st.inFlightRestore = true;
 
       try {
         const res = await restoreVersionApi(sessionId, projectId, targetEntry.id, 'undo');
-        st.expectedServerVersionNum = res.newVersion.versionNum;
-        st.lastObservedVersionNum = res.newVersion.versionNum;
+        if (undoStateRef.current !== st) return;
+        st.inFlightRestore = false;
+        if (
+          st.lastObservedVersionNum !== null &&
+          st.lastObservedVersionNum > res.newVersion.versionNum
+        ) {
+          // An external edit raced after our restore — reset stacks to stay consistent
+          st.initialized = false;
+          st.historyStack = [];
+          st.redoStack = [];
+          st.expectedServerVersionNum = null;
+        } else {
+          st.expectedServerVersionNum = res.newVersion.versionNum;
+          st.lastObservedVersionNum = Math.max(
+            st.lastObservedVersionNum ?? 0,
+            res.newVersion.versionNum
+          );
+        }
         showToast(
           `Undid: ${undoneEntry.summary || `v${undoneEntry.versionNum}`} → v${targetEntry.versionNum}`
         );
       } catch (err) {
-        // Roll back local cursor if restore failed
-        st.redoStack.pop();
-        st.historyStack.push(undoneEntry);
+        if (undoStateRef.current === st) {
+          st.inFlightRestore = false;
+          // Roll back local cursor if restore failed
+          st.redoStack.pop();
+          st.historyStack.push(undoneEntry);
+        }
         throw err;
       }
     } catch (err) {
-      showToast(`Undo failed: ${(err as Error).message}`);
+      if (undoStateRef.current === st) {
+        showToast(`Undo failed: ${(err as Error).message}`);
+      }
     } finally {
-      st.busy = false;
-      setUndoUi({
-        canUndo: st.initialized ? st.historyStack.length >= 2 : currentVersionNumForHistory > 1,
-        canRedo: st.redoStack.length > 0,
-        busy: false,
-      });
+      if (undoStateRef.current === st) {
+        st.inFlightRestore = false;
+        st.busy = false;
+        setUndoUi({
+          canUndo: st.initialized ? st.historyStack.length >= 2 : currentVersionNumForHistory > 1,
+          canRedo: st.redoStack.length > 0,
+          busy: false,
+        });
+      }
     }
   }, [activeProjectIdForHistory, currentVersionNumForHistory, previewVersion, sessionId, showToast]);
 
@@ -445,25 +481,47 @@ export default function App() {
     if (st.busy || st.redoStack.length === 0) return;
 
     st.busy = true;
+    st.inFlightRestore = true;
     setUndoUi((u) => ({ ...u, busy: true }));
     const nextEntry = st.redoStack.pop()!;
     st.historyStack.push(nextEntry);
     try {
       const res = await restoreVersionApi(sessionId, projectId, nextEntry.id, 'redo');
-      st.expectedServerVersionNum = res.newVersion.versionNum;
-      st.lastObservedVersionNum = res.newVersion.versionNum;
+      if (undoStateRef.current !== st) return;
+      st.inFlightRestore = false;
+      if (
+        st.lastObservedVersionNum !== null &&
+        st.lastObservedVersionNum > res.newVersion.versionNum
+      ) {
+        st.initialized = false;
+        st.historyStack = [];
+        st.redoStack = [];
+        st.expectedServerVersionNum = null;
+      } else {
+        st.expectedServerVersionNum = res.newVersion.versionNum;
+        st.lastObservedVersionNum = Math.max(
+          st.lastObservedVersionNum ?? 0,
+          res.newVersion.versionNum
+        );
+      }
       showToast(`Redid: ${nextEntry.summary || `v${nextEntry.versionNum}`}`);
     } catch (err) {
-      st.historyStack.pop();
-      st.redoStack.push(nextEntry);
-      showToast(`Redo failed: ${(err as Error).message}`);
+      if (undoStateRef.current === st) {
+        st.inFlightRestore = false;
+        st.historyStack.pop();
+        st.redoStack.push(nextEntry);
+        showToast(`Redo failed: ${(err as Error).message}`);
+      }
     } finally {
-      st.busy = false;
-      setUndoUi({
-        canUndo: st.initialized ? st.historyStack.length >= 2 : currentVersionNumForHistory > 1,
-        canRedo: st.redoStack.length > 0,
-        busy: false,
-      });
+      if (undoStateRef.current === st) {
+        st.inFlightRestore = false;
+        st.busy = false;
+        setUndoUi({
+          canUndo: st.initialized ? st.historyStack.length >= 2 : currentVersionNumForHistory > 1,
+          canRedo: st.redoStack.length > 0,
+          busy: false,
+        });
+      }
     }
   }, [activeProjectIdForHistory, currentVersionNumForHistory, previewVersion, sessionId, showToast]);
 
@@ -488,7 +546,7 @@ export default function App() {
         return;
       }
 
-      if (isEditable) return;
+      if (isEditable || e.altKey) return;
 
       const mod = e.metaKey || e.ctrlKey;
       if (!mod) return;
@@ -1434,82 +1492,82 @@ export default function App() {
             </div>
           )}
 
-          <ScheduleGrid
-            project={
-              previewVersion
-                ? { ...activeProject, ...previewVersion.snapshot.project }
-                : activeProject
-            }
-            blocks={previewVersion ? previewVersion.snapshot.blocks : blocks}
-            hotels={previewVersion ? previewVersion.snapshot.hotels : hotels}
-            displayTimezone={session.displayTimezone}
-            hotelTzPolicy={session.hotelTzPolicy}
-            selectedNodes={previewVersion ? [] : session.selectedNodes}
-            editorTarget={previewVersion ? null : editorTarget}
-            multiSelectMode={multiSelectMode}
-            zoomPct={scheduleZoomPct}
-            onChangeZoomPct={setAndPersistZoomPct}
-            readOnly={Boolean(previewVersion)}
-            previewDiff={previewVersion && showPreviewDiff ? previewVersion.diff : null}
-            onSelectBlock={handleSelectBlock}
-            onDoubleClickBlock={(blk) => {
-              exitVersionPreview();
-              setShowHistory(false);
-              setEditorTarget({ type: 'block', id: blk.id });
-              setEditorDrawerOpen(true);
-            }}
-            onSelectHotel={handleSelectHotel}
-            onDoubleClickHotel={(htl) => {
-              exitVersionPreview();
-              setShowHistory(false);
-              setEditorTarget({ type: 'hotel', id: htl.id });
-              setEditorDrawerOpen(true);
-            }}
-            onAddHotelClick={(slot: HotelSlot, localDate: string) => {
-              setShowHistory(false);
-              setEditorTarget({ type: 'new-hotel', slot, localDate });
-              setEditorDrawerOpen(true);
-            }}
-            onEmptySlotClick={(dateStr, hour) => {
-              setShowHistory(false);
-              setEditorTarget({
-                type: 'new-block',
-                kind: 'activity',
-                dateStr,
-                startMin: hour * 60,
-              });
-              setEditorDrawerOpen(true);
-            }}
-            onMoveBlock={handleMoveBlock}
-            onResizeBlock={handleResizeBlock}
-            onDeleteBlock={(id) => {
-              void runAction(async () => {
-                await deleteBlockApi(sessionId, id);
-                if (editorTarget?.type === 'block' && editorTarget.id === id) {
-                  setEditorTarget(null);
-                }
-                if (activeTransitionId === id) {
-                  setActiveTransitionId(null);
-                }
-                showToast('Block deleted');
-              });
-            }}
-            onDeleteDate={handleDeleteDate}
-          />
+          {/* Schedule Grid + Dedicated Floating Slide-Over Version History Overlay (anchored below title & preview banners) */}
+          <div className="relative flex-1 min-h-0 flex flex-col overflow-hidden">
+            <ScheduleGrid
+              project={
+                previewVersion
+                  ? { ...activeProject, ...previewVersion.snapshot.project }
+                  : activeProject
+              }
+              blocks={previewVersion ? previewVersion.snapshot.blocks : blocks}
+              hotels={previewVersion ? previewVersion.snapshot.hotels : hotels}
+              displayTimezone={session.displayTimezone}
+              hotelTzPolicy={session.hotelTzPolicy}
+              selectedNodes={previewVersion ? [] : session.selectedNodes}
+              editorTarget={previewVersion ? null : editorTarget}
+              multiSelectMode={multiSelectMode}
+              zoomPct={scheduleZoomPct}
+              onChangeZoomPct={setAndPersistZoomPct}
+              readOnly={Boolean(previewVersion)}
+              previewDiff={previewVersion && showPreviewDiff ? previewVersion.diff : null}
+              onSelectBlock={handleSelectBlock}
+              onDoubleClickBlock={(blk) => {
+                exitVersionPreview();
+                setShowHistory(false);
+                setEditorTarget({ type: 'block', id: blk.id });
+                setEditorDrawerOpen(true);
+              }}
+              onSelectHotel={handleSelectHotel}
+              onDoubleClickHotel={(htl) => {
+                exitVersionPreview();
+                setShowHistory(false);
+                setEditorTarget({ type: 'hotel', id: htl.id });
+                setEditorDrawerOpen(true);
+              }}
+              onAddHotelClick={(slot: HotelSlot, localDate: string) => {
+                setShowHistory(false);
+                setEditorTarget({ type: 'new-hotel', slot, localDate });
+                setEditorDrawerOpen(true);
+              }}
+              onEmptySlotClick={(dateStr, hour) => {
+                setShowHistory(false);
+                setEditorTarget({
+                  type: 'new-block',
+                  kind: 'activity',
+                  dateStr,
+                  startMin: hour * 60,
+                });
+                setEditorDrawerOpen(true);
+              }}
+              onMoveBlock={handleMoveBlock}
+              onResizeBlock={handleResizeBlock}
+              onDeleteBlock={(id) => {
+                void runAction(async () => {
+                  await deleteBlockApi(sessionId, id);
+                  if (editorTarget?.type === 'block' && editorTarget.id === id) {
+                    setEditorTarget(null);
+                  }
+                  if (activeTransitionId === id) {
+                    setActiveTransitionId(null);
+                  }
+                  showToast('Block deleted');
+                });
+              }}
+              onDeleteDate={handleDeleteDate}
+            />
 
-          {/* Reserved 36px bottom strip so schedule scrollbars are never covered by the folded editor sheet */}
-          <div className="shrink-0 h-9" aria-hidden="true" />
-
-          {/* Dedicated Floating Slide-Over Version History Overlay (keeps live Schedule diff visible) */}
-          <div
-            data-testid="history-overlay"
-            aria-hidden={!showHistory}
-            className={`history-overlay-sheet absolute top-11 right-2.5 bottom-11 w-[360px] max-w-[calc(100%-20px)] z-35 bg-white/98 backdrop-blur-xs border border-slate-300 rounded-xl shadow-2xl flex flex-col overflow-hidden ${
-              showHistory
-                ? 'translate-x-0 opacity-100 pointer-events-auto'
-                : 'translate-x-[calc(100%+24px)] opacity-0 pointer-events-none'
-            }`}
-          >
+            {/* Dedicated Floating Slide-Over Version History Overlay (never overlaps preview banner actions) */}
+            <div
+              data-testid="history-overlay"
+              aria-hidden={!showHistory}
+              inert={!showHistory}
+              className={`history-overlay-sheet absolute top-2.5 right-2.5 bottom-2.5 w-[360px] max-w-[calc(100%-20px)] z-35 bg-white/98 backdrop-blur-xs border border-slate-300 rounded-xl shadow-2xl flex flex-col overflow-hidden ${
+                showHistory
+                  ? 'translate-x-0 opacity-100 pointer-events-auto'
+                  : 'translate-x-[calc(100%+24px)] opacity-0 pointer-events-none'
+              }`}
+            >
             <div className="shrink-0 px-3 py-2 border-b border-slate-200 bg-slate-50/95 flex items-center justify-between gap-2">
               <div className="flex items-center gap-1.5 min-w-0">
                 <History className="w-3.5 h-3.5 text-violet-600 shrink-0" />
@@ -1603,6 +1661,10 @@ export default function App() {
               />
             </div>
           </div>
+          </div>
+
+          {/* Reserved 36px bottom strip so schedule scrollbars are never covered by the folded editor sheet */}
+          <div className="shrink-0 h-9" aria-hidden="true" />
 
           {/* Animated GPU-Composited Bottom Editor Overlay Sheet */}
           <div
@@ -1680,12 +1742,13 @@ export default function App() {
                   setIsDraggingDrawer(false);
                 }}
                 onKeyDown={(e) => {
+                  const baseH = clampDrawerHeight(drawerHeight);
                   if (e.key === 'ArrowUp') {
                     e.preventDefault();
-                    setAndPersistDrawerHeight(drawerHeight + 28);
+                    setAndPersistDrawerHeight(baseH + 28);
                   } else if (e.key === 'ArrowDown') {
                     e.preventDefault();
-                    setAndPersistDrawerHeight(drawerHeight - 28);
+                    setAndPersistDrawerHeight(baseH - 28);
                   }
                 }}
                 className="absolute -top-1 inset-x-0 h-2.5 cursor-row-resize z-20 focus:outline-none"
@@ -1693,28 +1756,21 @@ export default function App() {
             )}
 
             {/* Compact 36px Dock / Overlay Header Bar with Centered Visual Pill & Small Rotating Chevron */}
-            <div
-              role="button"
-              tabIndex={0}
+            <button
+              type="button"
               aria-expanded={editorDrawerOpen}
               data-testid="editor-dock-bar"
               onClick={() => setEditorDrawerOpen((v) => !v)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter' || e.key === ' ') {
-                  e.preventDefault();
-                  setEditorDrawerOpen((v) => !v);
-                }
-              }}
               title={editorDrawerOpen ? 'Fold editor panel down' : 'Expand editor panel'}
-              className="group relative h-9 shrink-0 px-3 border-b border-slate-200 bg-slate-50/95 hover:bg-slate-100/90 transition-colors flex items-center justify-between gap-2 cursor-pointer select-none"
+              className="group relative h-9 w-full shrink-0 px-3 border-b border-slate-200 bg-slate-50/95 hover:bg-slate-100/90 transition-colors flex items-center justify-between gap-2 cursor-pointer select-none text-left focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-blue-500"
             >
               {/* Centered subtle pill visual hint */}
-              <div
+              <span
                 aria-hidden="true"
                 className="pointer-events-none absolute top-1 left-1/2 -translate-x-1/2 w-7 group-hover:w-10 h-[3px] rounded-full bg-slate-300 group-hover:bg-blue-500 transition-all duration-200"
               />
 
-              <div className="flex items-center gap-2 min-w-0">
+              <span className="flex items-center gap-2 min-w-0">
                 <span className={`w-2 h-2 rounded-full shrink-0 ${drawerMeta.dotClass}`} />
                 <span className="text-xs font-semibold text-slate-900 shrink-0">
                   {drawerMeta.title}
@@ -1726,30 +1782,25 @@ export default function App() {
                     MCP
                   </span>
                 )}
-              </div>
+              </span>
 
-              <button
-                type="button"
+              <span
                 data-testid="editor-fold-btn"
-                aria-label={editorDrawerOpen ? 'Fold editor' : 'Expand editor'}
-                title={editorDrawerOpen ? 'Fold editor' : 'Expand editor'}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  setEditorDrawerOpen((v) => !v);
-                }}
-                className="w-[22px] h-[22px] rounded-md bg-white border border-slate-200 text-slate-500 group-hover:border-blue-500 group-hover:text-blue-600 hover:bg-blue-50 flex items-center justify-center shrink-0 transition-colors cursor-pointer"
+                aria-hidden="true"
+                className="w-[22px] h-[22px] rounded-md bg-white border border-slate-200 text-slate-500 group-hover:border-blue-500 group-hover:text-blue-600 group-hover:bg-blue-50 flex items-center justify-center shrink-0 transition-colors"
               >
                 <ChevronUp
                   className={`w-3.5 h-3.5 transition-transform duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] ${
                     editorDrawerOpen ? 'rotate-180' : 'rotate-0'
                   }`}
                 />
-              </button>
-            </div>
+              </span>
+            </button>
 
-            {/* Scrollable Overlay Body (Smooth fade + subtle lift on open) */}
+            {/* Scrollable Overlay Body (Smooth fade + subtle lift on open; inert when folded so focus & shortcuts stay clean) */}
             <div
               aria-hidden={!editorDrawerOpen}
+              inert={!editorDrawerOpen}
               className={`editor-sheet-body flex-1 min-h-0 overflow-y-auto bg-white ${
                 editorDrawerOpen
                   ? 'opacity-100 translate-y-0 pointer-events-auto'
@@ -1939,21 +1990,21 @@ export default function App() {
         <ProjectSettingsModal
           project={activeProject}
           projectsCount={projects.length}
-          onUpdateProject={async (patch) => {
-            await runAction(async () => {
+          onUpdateProject={async (patch) =>
+            runAction(async () => {
               await updateProjectApi(sessionId, activeProject.id, patch);
               showToast('Project settings updated');
-            });
-          }}
-          onDeleteProject={async () => {
-            await runAction(async () => {
+            })
+          }
+          onDeleteProject={async () =>
+            runAction(async () => {
               await deleteProjectApi(sessionId, activeProject.id);
               setEditorTarget(null);
               setEditorDrawerOpen(false);
               setShowProjectSettings(false);
               showToast('Project deleted');
-            });
-          }}
+            })
+          }
           onClose={() => setShowProjectSettings(false)}
         />
       )}

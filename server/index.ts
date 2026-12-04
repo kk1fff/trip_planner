@@ -479,24 +479,43 @@ app.post('/api/osrm-route', async (req, res) => {
   res.json(result);
 });
 
+const STRICT_ID_RE = /^[a-zA-Z0-9_-]{1,64}$/;
+
 // --- MCP Streamable HTTP Endpoint (/mcp, /mcp?project=<id>, or /mcp?session=<key>) ---
 app.post('/mcp', async (req, res) => {
   const rawQuerySession =
     typeof req.query.session === 'string'
-      ? req.query.session
+      ? req.query.session.trim()
       : typeof req.headers['x-session-id'] === 'string'
-        ? req.headers['x-session-id']
+        ? req.headers['x-session-id'].trim()
         : undefined;
   const rawQueryProject =
     typeof req.query.project === 'string'
-      ? req.query.project
+      ? req.query.project.trim()
       : typeof req.headers['x-project-id'] === 'string'
-        ? req.headers['x-project-id']
+        ? req.headers['x-project-id'].trim()
         : undefined;
 
+  if (rawQuerySession !== undefined && rawQuerySession !== '' && !STRICT_ID_RE.test(rawQuerySession)) {
+    res.status(400).json({
+      jsonrpc: '2.0',
+      error: { code: -32602, message: 'Invalid session parameter format.' },
+      id: null,
+    });
+    return;
+  }
+  if (rawQueryProject !== undefined && rawQueryProject !== '' && !STRICT_ID_RE.test(rawQueryProject)) {
+    res.status(400).json({
+      jsonrpc: '2.0',
+      error: { code: -32602, message: 'Invalid project parameter format.' },
+      id: null,
+    });
+    return;
+  }
+
   const mcpServer = createTripPlannerMcpServer({
-    sessionId: rawQuerySession,
-    projectId: rawQueryProject,
+    sessionId: rawQuerySession || undefined,
+    projectId: rawQueryProject || undefined,
   });
   const transport = new StreamableHTTPServerTransport({
     sessionIdGenerator: undefined,

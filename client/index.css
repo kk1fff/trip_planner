@@ -245,6 +245,7 @@ body {
 
 .block-resize-handle-top {
   top: 0;
+  right: 26px;
 }
 
 .block-resize-handle-bottom {

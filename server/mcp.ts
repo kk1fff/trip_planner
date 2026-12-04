@@ -66,10 +66,14 @@ interface ResolvedMcpContext {
   exposeSessionId: boolean;
 }
 
-function sanitizeProjectIdParam(raw?: string | null): string | null {
-  if (!raw) return null;
-  const clean = raw.trim().replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64);
-  return clean || null;
+const STRICT_ID_RE = /^[a-zA-Z0-9_-]{1,64}$/;
+
+function parseStrictId(raw?: string | null): { value: string | null; invalid: boolean } {
+  if (raw === undefined || raw === null) return { value: null, invalid: false };
+  const trimmed = raw.trim();
+  if (!trimmed) return { value: null, invalid: false };
+  if (!STRICT_ID_RE.test(trimmed)) return { value: null, invalid: true };
+  return { value: trimmed, invalid: false };
 }
 
 function jsonText(data: unknown): { content: Array<{ type: 'text'; text: string }> } {
@@ -177,10 +181,18 @@ export function createTripPlannerMcpServer(scope?: string | McpServerScope): Mcp
   const normalizedScope: McpServerScope =
     typeof scope === 'string' ? { sessionId: scope } : (scope ?? {});
 
-  const scopedSessionId = normalizedScope.sessionId?.trim()
-    ? sanitizeSessionId(normalizedScope.sessionId)
+  const parsedScopeSession = parseStrictId(normalizedScope.sessionId);
+  const parsedScopeProject = parseStrictId(normalizedScope.projectId);
+  const invalidScopeError = parsedScopeSession.invalid
+    ? 'Invalid session scope parameter format.'
+    : parsedScopeProject.invalid
+      ? 'Invalid project scope parameter format.'
+      : null;
+
+  const scopedSessionId = parsedScopeSession.value
+    ? sanitizeSessionId(parsedScopeSession.value)
     : undefined;
-  const scopedProjectId = sanitizeProjectIdParam(normalizedScope.projectId) ?? undefined;
+  const scopedProjectId = parsedScopeProject.value ?? undefined;
 
   /**
    * Unified access resolver supporting two isolated modes:
@@ -195,11 +207,37 @@ export function createTripPlannerMcpServer(scope?: string | McpServerScope): Mcp
     sessionId?: string;
     projectId?: string;
   }): ResolvedMcpContext | { error: string } {
-    const explicitSession = args.sessionId?.trim() ? sanitizeSessionId(args.sessionId) : null;
-    const explicitProject = sanitizeProjectIdParam(args.projectId);
+    if (invalidScopeError) {
+      return { error: invalidScopeError };
+    }
+
+    const parsedExplicitSession = parseStrictId(args.sessionId);
+    if (parsedExplicitSession.invalid) {
+      return { error: 'Invalid sessionId format.' };
+    }
+    const parsedExplicitProject = parseStrictId(args.projectId);
+    if (parsedExplicitProject.invalid) {
+      return { error: 'Invalid projectId format.' };
+    }
+
+    const explicitSession = parsedExplicitSession.value
+      ? sanitizeSessionId(parsedExplicitSession.value)
+      : null;
+    const explicitProject = parsedExplicitProject.value;
 
     // Mode 1: Connection pinned to a specific project (Project-Direct Mode)
     if (scopedProjectId) {
+      if (!scopedSessionId && explicitSession) {
+        return {
+          error:
+            'sessionId parameter is not accepted in Project-Direct mode. Omit sessionId when connected to a direct project endpoint.',
+        };
+      }
+      if (scopedSessionId && explicitSession && explicitSession !== scopedSessionId) {
+        return {
+          error: `This MCP connection is scoped to session "${scopedSessionId}" and cannot access session "${explicitSession}".`,
+        };
+      }
       if (explicitProject && explicitProject !== scopedProjectId) {
         return {
           error: `This MCP connection is scoped to project "${scopedProjectId}" and cannot access project "${explicitProject}".`,
@@ -211,9 +249,6 @@ export function createTripPlannerMcpServer(scope?: string | McpServerScope): Mcp
       }
       if (scopedSessionId && project.sessionId !== scopedSessionId) {
         return { error: `Project "${scopedProjectId}" does not belong to session "${scopedSessionId}".` };
-      }
-      if (explicitSession && explicitSession !== project.sessionId) {
-        return { error: `Project "${scopedProjectId}" cannot be accessed with the provided sessionId.` };
       }
       const session = ensureSession(project.sessionId);
       return {
@@ -310,6 +345,9 @@ export function createTripPlannerMcpServer(scope?: string | McpServerScope): Mcp
     'Inspect whether this MCP connection is pinned to Project-Direct mode (no sessionId needed), Session-Scoped active-project mode, or unscoped.',
     {},
     async () => {
+      if (invalidScopeError) {
+        return jsonText({ error: invalidScopeError });
+      }
       const mode = scopedProjectId
         ? 'project-direct'
         : scopedSessionId
@@ -442,7 +480,7 @@ export function createTripPlannerMcpServer(scope?: string | McpServerScope): Mcp
               drawingCount: 0,
               hint: 'No map viewport snapshot uploaded yet. Map drawing is an interactive way to collaborate with the user — invite them to open or draw on the map.',
             },
-        updatedAt: sess.updatedAt,
+        updatedAt: isLiveActiveInUi ? sess.updatedAt : project.updatedAt,
       });
     }
   );
@@ -1198,6 +1236,21 @@ export function createTripPlannerMcpServer(scope?: string | McpServerScope): Mcp
     new ResourceTemplate('trip://sessions/{sessionId}/context', { list: undefined }),
     { description: 'Live active-project context for a specific TripCanvas session key.' },
     async (uri, { sessionId }) => {
+      if (scopedProjectId && !scopedSessionId) {
+        return {
+          contents: [
+            {
+              uri: uri.href,
+              mimeType: 'application/json',
+              text: JSON.stringify(
+                { error: 'Session context resource is disabled in Project-Direct mode.' },
+                null,
+                2
+              ),
+            },
+          ],
+        };
+      }
       const ctx = resolveTargetContext({ sessionId: String(sessionId) });
       if ('error' in ctx) {
         return {
