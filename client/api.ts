@@ -16,22 +16,13 @@ import type {
   VersionActor,
 } from '../shared/types';
 
-const STORAGE_KEY = 'tripcanvas_session_id';
+const RECENT_KEY = 'tripcanvas_recent_projects';
+const PROJECT_PATH_RE = /^\/p\/([a-zA-Z0-9_-]{1,64})\/?$/;
 
-export function sanitizeClientSessionKey(raw: string | undefined | null): string {
-  return String(raw ?? '')
-    .trim()
-    .replace(/[^a-zA-Z0-9_-]/g, '')
-    .slice(0, 64);
-}
-
-export function generateSessionKey(): string {
-  const bytes = new Uint8Array(16);
-  crypto.getRandomValues(bytes);
-  const hex = Array.from(bytes)
-    .map((b) => b.toString(16).padStart(2, '0'))
-    .join('');
-  return `sess_${hex}`;
+export interface RecentProject {
+  id: string;
+  name: string;
+  openedAt: number;
 }
 
 function safeStorageGet(key: string): string | null {
@@ -50,81 +41,116 @@ function safeStorageSet(key: string, value: string): void {
   }
 }
 
-export function getInitialSessionKey(): string {
-  const params = new URLSearchParams(window.location.search);
-  const fromUrl = sanitizeClientSessionKey(params.get('session'));
-  if (fromUrl) {
-    safeStorageSet(STORAGE_KEY, fromUrl);
-    syncUrlSession(fromUrl);
-    return fromUrl;
-  }
-  const fromStorage = sanitizeClientSessionKey(safeStorageGet(STORAGE_KEY));
-  if (fromStorage) {
-    syncUrlSession(fromStorage);
-    return fromStorage;
-  }
-  const fresh = generateSessionKey();
-  safeStorageSet(STORAGE_KEY, fresh);
-  syncUrlSession(fresh);
-  return fresh;
+/** Project id from the current URL (`/p/<projectId>`), or null (landing page). */
+export function getProjectIdFromLocation(): string | null {
+  const m = PROJECT_PATH_RE.exec(window.location.pathname);
+  return m ? m[1] : null;
 }
 
-export function syncUrlSession(sessionId: string): void {
-  const clean = sanitizeClientSessionKey(sessionId);
-  if (!clean) return;
-  safeStorageSet(STORAGE_KEY, clean);
-  const url = new URL(window.location.href);
-  url.searchParams.set('session', clean);
-  window.history.replaceState({}, '', url.toString());
+export function projectPath(projectId: string): string {
+  return `/p/${encodeURIComponent(projectId)}`;
 }
 
-async function apiJson<T>(url: string, init?: RequestInit, sessionId?: string): Promise<T> {
-  const mergedHeaders: Record<string, string> = {
-    'Content-Type': 'application/json',
-    ...(sessionId ? { 'X-Session-Id': sanitizeClientSessionKey(sessionId) } : {}),
+export function getRecentProjects(): RecentProject[] {
+  try {
+    const parsed = JSON.parse(safeStorageGet(RECENT_KEY) ?? '[]');
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter((p) => p && typeof p.id === 'string' && typeof p.name === 'string')
+      .map((p) => ({ id: p.id, name: p.name, openedAt: Number(p.openedAt) || 0 }))
+      .sort((a, b) => b.openedAt - a.openedAt)
+      .slice(0, 50);
+  } catch {
+    return [];
+  }
+}
+
+export function rememberProject(project: { id: string; name: string }, touch = true): void {
+  const existing = getRecentProjects();
+  const prev = existing.find((p) => p.id === project.id);
+  const next: RecentProject = {
+    id: project.id,
+    name: project.name,
+    openedAt: touch ? Date.now() : (prev?.openedAt ?? Date.now()),
   };
+  safeStorageSet(
+    RECENT_KEY,
+    JSON.stringify([next, ...existing.filter((p) => p.id !== project.id)].slice(0, 50))
+  );
+}
 
-  if (init?.headers) {
-    const extra = new Headers(init.headers);
-    extra.forEach((v, k) => {
-      mergedHeaders[k] = v;
-    });
+export function forgetProject(projectId: string): void {
+  safeStorageSet(
+    RECENT_KEY,
+    JSON.stringify(getRecentProjects().filter((p) => p.id !== projectId))
+  );
+}
+
+export class ApiError extends Error {
+  status: number;
+  code?: string;
+  constructor(message: string, status: number, code?: string) {
+    super(message);
+    this.status = status;
+    this.code = code;
   }
+}
 
+async function apiJson<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, {
+    credentials: 'same-origin',
     ...init,
-    headers: mergedHeaders,
+    headers: { 'Content-Type': 'application/json', ...(init?.headers ?? {}) },
   });
 
   if (!res.ok) {
     let msg = `Request failed (${res.status})`;
+    let code: string | undefined;
     try {
-      const body = (await res.json()) as { error?: string };
+      const body = (await res.json()) as { error?: string; code?: string };
       if (body.error) msg = body.error;
+      code = body.code;
     } catch {
       // ignore
     }
-    throw new Error(msg);
+    throw new ApiError(msg, res.status, code);
   }
   return (await res.json()) as T;
 }
 
-export function fetchSnapshot(sessionId: string, preferredTz?: string): Promise<AppSnapshot> {
-  const clean = sanitizeClientSessionKey(sessionId);
-  const qs = preferredTz ? `?tz=${encodeURIComponent(preferredTz)}` : '';
-  return apiJson<AppSnapshot>(
-    `/api/sessions/${encodeURIComponent(clean)}/snapshot${qs}`,
-    undefined,
-    clean
-  );
+const proj = (projectId: string) => `/api/projects/${encodeURIComponent(projectId)}`;
+
+/** Reuses the signed session cookie when valid, otherwise the server mints a new session. */
+export function bootstrapSession(
+  projectId: string,
+  tz?: string
+): Promise<{ session: AppSnapshot['session']; created: boolean }> {
+  return apiJson(`${proj(projectId)}/session`, {
+    method: 'POST',
+    body: JSON.stringify(tz ? { tz } : {}),
+  });
+}
+
+/** Old `?session=<key>` URL: server mints a new session for the old key's project and deletes the key. */
+export function claimLegacySession(
+  oldKey: string,
+  tz?: string
+): Promise<{ projectId: string; projectIds: string[]; projects: Array<{ id: string; name: string }> }> {
+  return apiJson(`/api/legacy/sessions/${encodeURIComponent(oldKey)}/claim`, {
+    method: 'POST',
+    body: JSON.stringify(tz ? { tz } : {}),
+  });
+}
+
+export function fetchSnapshot(projectId: string): Promise<AppSnapshot> {
+  return apiJson<AppSnapshot>(`${proj(projectId)}/snapshot`);
 }
 
 export type MapSnapshotMeta = Omit<MapSnapshotRecord, 'imageBase64'>;
 
 export function uploadMapSnapshotApi(
-  sessionId: string,
+  projectId: string,
   payload: {
-    projectId: string;
     imageBase64: string;
     width: number;
     height: number;
@@ -134,77 +160,49 @@ export function uploadMapSnapshotApi(
     drawings: MapDrawingStroke[];
   }
 ): Promise<{ ok: boolean; updatedAt: string; drawingCount: number }> {
-  const clean = sanitizeClientSessionKey(sessionId);
-  return apiJson(
-    `/api/sessions/${encodeURIComponent(clean)}/map-snapshot`,
-    {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    },
-    clean
-  );
+  return apiJson(`${proj(projectId)}/session/map-snapshot`, {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
 }
 
-export async function fetchMapSnapshotMetaApi(
-  sessionId: string,
-  projectId?: string
-): Promise<MapSnapshotMeta | null> {
-  const clean = sanitizeClientSessionKey(sessionId);
-  const params = new URLSearchParams({ includeImage: '0' });
-  if (projectId) params.set('projectId', projectId);
+export async function fetchMapSnapshotMetaApi(projectId: string): Promise<MapSnapshotMeta | null> {
   const res = await apiJson<{ snapshot: MapSnapshotMeta | null }>(
-    `/api/sessions/${encodeURIComponent(clean)}/map-snapshot?${params.toString()}`,
-    undefined,
-    clean
+    `${proj(projectId)}/session/map-snapshot?includeImage=0`
   );
   return res.snapshot ?? null;
 }
 
 export function patchSessionState(
-  sessionId: string,
+  projectId: string,
   patch: {
-    activeProjectId?: string;
     displayTimezone?: string;
     hotelTzPolicy?: HotelTzPolicy;
     selectedNodes?: string[];
     activeBlockId?: string | null;
   }
 ): Promise<unknown> {
-  const clean = sanitizeClientSessionKey(sessionId);
-  return apiJson(
-    `/api/sessions/${encodeURIComponent(clean)}/state`,
-    {
-      method: 'PATCH',
-      body: JSON.stringify(patch),
-    },
-    clean
-  );
+  return apiJson(`${proj(projectId)}/session/state`, {
+    method: 'PATCH',
+    body: JSON.stringify(patch),
+  });
 }
 
-export function createProjectApi(
-  sessionId: string,
-  input: {
-    name?: string;
-    description?: string;
-    homeTimezone?: string;
-    startDate?: string;
-    numDays?: number;
-    dates?: string[];
-  }
-): Promise<Project> {
-  const clean = sanitizeClientSessionKey(sessionId);
-  return apiJson<Project>(
-    `/api/sessions/${encodeURIComponent(clean)}/projects`,
-    {
-      method: 'POST',
-      body: JSON.stringify(input),
-    },
-    clean
-  );
+export function createProjectApi(input: {
+  name?: string;
+  description?: string;
+  homeTimezone?: string;
+  startDate?: string;
+  numDays?: number;
+  dates?: string[];
+}): Promise<Project> {
+  return apiJson<Project>('/api/projects', {
+    method: 'POST',
+    body: JSON.stringify(input),
+  });
 }
 
 export function updateProjectApi(
-  sessionId: string,
   projectId: string,
   patch: {
     name?: string;
@@ -213,27 +211,17 @@ export function updateProjectApi(
     dates?: string[];
   }
 ): Promise<Project> {
-  return apiJson<Project>(
-    `/api/projects/${encodeURIComponent(projectId)}`,
-    {
-      method: 'PATCH',
-      body: JSON.stringify(patch),
-    },
-    sessionId
-  );
+  return apiJson<Project>(proj(projectId), {
+    method: 'PATCH',
+    body: JSON.stringify(patch),
+  });
 }
 
-export function deleteProjectApi(sessionId: string, projectId: string): Promise<void> {
-  const clean = sanitizeClientSessionKey(sessionId);
-  return apiJson(
-    `/api/sessions/${encodeURIComponent(clean)}/projects/${encodeURIComponent(projectId)}`,
-    { method: 'DELETE' },
-    clean
-  );
+export function deleteProjectApi(projectId: string): Promise<void> {
+  return apiJson(proj(projectId), { method: 'DELETE' });
 }
 
 export function createBlockApi(
-  sessionId: string,
   projectId: string,
   input: {
     kind: BlockKind;
@@ -251,18 +239,14 @@ export function createBlockApi(
     notes?: string;
   }
 ): Promise<TripBlock> {
-  return apiJson<TripBlock>(
-    `/api/projects/${encodeURIComponent(projectId)}/blocks`,
-    {
-      method: 'POST',
-      body: JSON.stringify(input),
-    },
-    sessionId
-  );
+  return apiJson<TripBlock>(`${proj(projectId)}/blocks`, {
+    method: 'POST',
+    body: JSON.stringify(input),
+  });
 }
 
 export function updateBlockApi(
-  sessionId: string,
+  projectId: string,
   blockId: string,
   patch: Partial<{
     kind: BlockKind;
@@ -281,26 +265,17 @@ export function updateBlockApi(
     action: 'update_block' | 'move_block' | 'resize_block';
   }>
 ): Promise<TripBlock> {
-  return apiJson<TripBlock>(
-    `/api/blocks/${encodeURIComponent(blockId)}`,
-    {
-      method: 'PATCH',
-      body: JSON.stringify(patch),
-    },
-    sessionId
-  );
+  return apiJson<TripBlock>(`${proj(projectId)}/blocks/${encodeURIComponent(blockId)}`, {
+    method: 'PATCH',
+    body: JSON.stringify(patch),
+  });
 }
 
-export function deleteBlockApi(sessionId: string, blockId: string): Promise<void> {
-  return apiJson(
-    `/api/blocks/${encodeURIComponent(blockId)}`,
-    { method: 'DELETE' },
-    sessionId
-  );
+export function deleteBlockApi(projectId: string, blockId: string): Promise<void> {
+  return apiJson(`${proj(projectId)}/blocks/${encodeURIComponent(blockId)}`, { method: 'DELETE' });
 }
 
 export function upsertHotelApi(
-  sessionId: string,
   projectId: string,
   input: {
     slot: HotelSlot;
@@ -315,28 +290,19 @@ export function upsertHotelApi(
     notes?: string;
   }
 ): Promise<DayHotel> {
-  return apiJson<DayHotel>(
-    `/api/projects/${encodeURIComponent(projectId)}/hotels`,
-    {
-      method: 'PUT',
-      body: JSON.stringify(input),
-    },
-    sessionId
-  );
+  return apiJson<DayHotel>(`${proj(projectId)}/hotels`, {
+    method: 'PUT',
+    body: JSON.stringify(input),
+  });
 }
 
-export function deleteHotelApi(sessionId: string, hotelId: string): Promise<void> {
-  return apiJson(
-    `/api/hotels/${encodeURIComponent(hotelId)}`,
-    { method: 'DELETE' },
-    sessionId
-  );
+export function deleteHotelApi(projectId: string, hotelId: string): Promise<void> {
+  return apiJson(`${proj(projectId)}/hotels/${encodeURIComponent(hotelId)}`, { method: 'DELETE' });
 }
 
 // --- Version History & Checkpoints ---
 
 export function listVersionsApi(
-  sessionId: string,
   projectId: string,
   filters?: { actor?: VersionActor; blockId?: string; checkpointsOnly?: boolean }
 ): Promise<ProjectVersionSummary[]> {
@@ -347,25 +313,21 @@ export function listVersionsApi(
   const qs = params.toString() ? `?${params.toString()}` : '';
   return apiJson<ProjectVersionSummary[]>(
     `/api/projects/${encodeURIComponent(projectId)}/versions${qs}`,
-    undefined,
-    sessionId
+    undefined
   );
 }
 
 export function getVersionDetailApi(
-  sessionId: string,
   projectId: string,
   versionId: string
 ): Promise<ProjectVersionDetail> {
   return apiJson<ProjectVersionDetail>(
     `/api/projects/${encodeURIComponent(projectId)}/versions/${encodeURIComponent(versionId)}`,
-    undefined,
-    sessionId
+    undefined
   );
 }
 
 export function saveCheckpointApi(
-  sessionId: string,
   projectId: string,
   input: { checkpointName: string | null; versionId?: string }
 ): Promise<ProjectVersionSummary> {
@@ -374,26 +336,22 @@ export function saveCheckpointApi(
     {
       method: 'POST',
       body: JSON.stringify(input),
-    },
-    sessionId
+    }
   );
 }
 
 export function restoreVersionApi(
-  sessionId: string,
   projectId: string,
   versionId: string,
   action: 'restore_version' | 'undo' | 'redo' = 'restore_version'
 ): Promise<{ restoredVersion: ProjectVersionSummary; newVersion: ProjectVersionSummary }> {
   return apiJson(
     `/api/projects/${encodeURIComponent(projectId)}/versions/${encodeURIComponent(versionId)}/restore`,
-    { method: 'POST', body: JSON.stringify({ action }) },
-    sessionId
+    { method: 'POST', body: JSON.stringify({ action }) }
   );
 }
 
 export function branchVersionApi(
-  sessionId: string,
   projectId: string,
   versionId: string,
   name?: string
@@ -403,8 +361,7 @@ export function branchVersionApi(
     {
       method: 'POST',
       body: JSON.stringify(name ? { name } : {}),
-    },
-    sessionId
+    }
   );
 }
 
@@ -439,24 +396,36 @@ export async function fetchOsrmRouteApi(
   }
 }
 
-export function subscribeSessionEvents(
-  sessionId: string,
-  preferredTz: string,
-  onSnapshot: (snap: AppSnapshot, reason?: string) => void,
-  onStatus: (connected: boolean) => void
+export function subscribeProjectEvents(
+  projectId: string,
+  handlers: {
+    onSnapshot: (snap: AppSnapshot, reason?: string) => void;
+    onStatus: (connected: boolean) => void;
+    /** The browser session was purged/expired while connected: re-bootstrap. */
+    onSessionExpired: () => void;
+    onProjectDeleted: () => void;
+  }
 ): () => void {
-  const clean = sanitizeClientSessionKey(sessionId);
-  const url = `/api/events?session=${encodeURIComponent(clean)}&tz=${encodeURIComponent(preferredTz)}`;
-  const es = new EventSource(url);
+  const es = new EventSource(`${proj(projectId)}/events`);
 
-  es.onopen = () => onStatus(true);
-  es.onerror = () => onStatus(false);
+  es.onopen = () => handlers.onStatus(true);
+  es.onerror = () => handlers.onStatus(false);
   es.onmessage = (ev) => {
     try {
-      const msg = JSON.parse(ev.data) as { type: string; reason?: string; payload: AppSnapshot };
+      const msg = JSON.parse(ev.data) as {
+        type: string;
+        reason?: string;
+        payload?: AppSnapshot;
+      };
       if (msg.type === 'snapshot' && msg.payload) {
-        onStatus(true);
-        onSnapshot(msg.payload, msg.reason);
+        handlers.onStatus(true);
+        handlers.onSnapshot(msg.payload, msg.reason);
+      } else if (msg.type === 'session_expired') {
+        es.close();
+        handlers.onSessionExpired();
+      } else if (msg.type === 'project_deleted') {
+        es.close();
+        handlers.onProjectDeleted();
       }
     } catch {
       // ignore
@@ -465,6 +434,6 @@ export function subscribeSessionEvents(
 
   return () => {
     es.close();
-    onStatus(false);
+    handlers.onStatus(false);
   };
 }

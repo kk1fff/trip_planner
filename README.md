@@ -4,7 +4,7 @@ A self-contained, single-folder web-based trip planner designed for live collabo
 
 ## Key Features
 
-- **Multi-User Session Isolation**: Each user/browser gets a unique **Session Key** (`sess_...`) displayed in the header with one-click copy. Pass `sessionId` in MCP tool calls or connect to `/mcp?session=<key>` so multiple users never collide.
+- **Project-first**: a project is the first-class object and its URL is `/p/<projectId>` (no user accounts, the project UUID is the share link). Opening it gives the browser a **session** bound to that project via a signed, HttpOnly cookie (never put in a URL). The session ID shown in the header is for MCP: connect to `/mcp?session=<sessionId>` (project implied; the agent sees your selection and map drawings) or `/mcp?project=<projectId>` (full project access, no user context). Sessions last `SESSION_TTL_DAYS` (default 3) after the last *browser* activity; MCP calls never extend them. Old `/?session=<key>` links are migrated once to a project URL with a new session, and the old key is deleted. Set `SESSION_SECRET` (or let the server create `data/session_secret`) for the cookie signing key.
 - **Multi-Project Workspace**: Starts with a blank project; create, edit, switch, or delete trip projects freely.
 - **Dated Day × Time Schedule Table**:
   - Horizontally scrollable across any number of days with a sticky time column and resizable split divider between the schedule and map panes.
@@ -17,7 +17,7 @@ A self-contained, single-folder web-based trip planner designed for live collabo
   - **Ordered Multi-Node Selection**: Shift/Cmd+Click (or enable Multi-Select Order) on blocks, hotels, or map pins in visiting order (`1 → 2 → 3`), preview OSRM routes in-app, and launch a multi-stop **Google Maps** directions tab with one click.
 - **MCP Server (`/mcp` Streamable HTTP)**:
   - Live Server-Sent Events (SSE) push every MCP mutation straight to the browser UI.
-  - Tools: `list_sessions`, `get_active_context`, `list_projects`, `create_project`, `switch_project`, `get_project_plan`, `create_block`, `augment_block`, `delete_block`, `set_day_hotel`, `remove_day_hotel`, `build_full_plan`.
+  - Tools: `get_session_info`, `get_active_context`, `get_map_snapshot`, `get_project_plan`, `create_block`, `augment_block`, `delete_block`, `set_day_hotel`, `remove_day_hotel`, `build_full_plan`.
 
 ## Quick Start (Local)
 

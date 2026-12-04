@@ -42,28 +42,125 @@ const db = new DatabaseSync(DB_PATH);
 db.exec(`
   PRAGMA journal_mode = WAL;
   PRAGMA busy_timeout = 5000;
-  PRAGMA foreign_keys = ON;
+`);
 
-  CREATE TABLE IF NOT EXISTS sessions (
-    session_id TEXT PRIMARY KEY,
-    active_project_id TEXT,
-    display_timezone TEXT NOT NULL DEFAULT 'Asia/Tokyo',
-    hotel_tz_policy TEXT NOT NULL DEFAULT 'follow-tz',
-    selected_nodes_json TEXT NOT NULL DEFAULT '[]',
-    active_block_id TEXT,
-    created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
-  );
+/** Session lifetime. Only browser (user) activity renews it; MCP calls never do. */
+export const SESSION_TTL_MS =
+  Math.max(1, Number(process.env.SESSION_TTL_DAYS) || 3) * 24 * 60 * 60 * 1000;
+
+/**
+ * One-time migration from the legacy session-owns-projects schema to the project-first schema.
+ * - projects lose `session_id` (a project is now the root entity)
+ * - old sessions / map snapshots are dropped (transient UI state)
+ * - old session keys are remembered in `legacy_session_keys` so old `?session=` URLs can be
+ *   redirected to a project URL exactly once, then deleted.
+ */
+function migrateToProjectFirst(): void {
+  const cols = db.prepare('PRAGMA table_info(projects)').all() as Array<{ name?: string }>;
+  if (!cols.some((c) => c.name === 'session_id')) return;
+
+  try {
+    const backup = path.join(DATA_DIR, `trip_planner.pre-project-first.${Date.now()}.db`);
+    db.exec(`VACUUM INTO '${backup.replace(/'/g, "''")}'`);
+  } catch (err) {
+    console.warn('Could not write pre-migration DB backup:', (err as Error).message);
+  }
+
+  db.exec('PRAGMA foreign_keys = OFF');
+  db.exec('BEGIN');
+  try {
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS legacy_session_keys (
+        old_key TEXT PRIMARY KEY,
+        active_project_id TEXT NOT NULL,
+        project_ids_json TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+    `);
+    const hasSessions = db
+      .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='sessions'")
+      .get();
+    if (hasSessions) {
+      const sessions = db
+        .prepare('SELECT session_id, active_project_id FROM sessions')
+        .all() as Array<{ session_id: string; active_project_id: string | null }>;
+      const insertLegacy = db.prepare(
+        `INSERT OR REPLACE INTO legacy_session_keys (old_key, active_project_id, project_ids_json, created_at)
+         VALUES (?, ?, ?, ?)`
+      );
+      for (const sess of sessions) {
+        const ids = (
+          db
+            .prepare('SELECT id FROM projects WHERE session_id = ? ORDER BY updated_at DESC')
+            .all(sess.session_id) as Array<{ id: string }>
+        ).map((r) => r.id);
+        if (ids.length === 0) continue;
+        const active =
+          sess.active_project_id && ids.includes(sess.active_project_id)
+            ? sess.active_project_id
+            : ids[0];
+        insertLegacy.run(sess.session_id, active, JSON.stringify(ids), new Date().toISOString());
+      }
+    }
+    db.exec(`
+      CREATE TABLE projects_new (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        description TEXT NOT NULL DEFAULT '',
+        home_timezone TEXT NOT NULL DEFAULT 'Asia/Tokyo',
+        dates_json TEXT NOT NULL DEFAULT '[]',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      INSERT INTO projects_new (id, name, description, home_timezone, dates_json, created_at, updated_at)
+        SELECT id, name, description, home_timezone, dates_json, created_at, updated_at FROM projects;
+      DROP TABLE projects;
+      ALTER TABLE projects_new RENAME TO projects;
+      DROP TABLE IF EXISTS session_map_snapshots;
+      DROP TABLE IF EXISTS sessions;
+    `);
+    db.exec('COMMIT');
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  } finally {
+    db.exec('PRAGMA foreign_keys = ON');
+  }
+}
+
+migrateToProjectFirst();
+
+db.exec(`
+  PRAGMA foreign_keys = ON;
 
   CREATE TABLE IF NOT EXISTS projects (
     id TEXT PRIMARY KEY,
-    session_id TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
     name TEXT NOT NULL,
     description TEXT NOT NULL DEFAULT '',
     home_timezone TEXT NOT NULL DEFAULT 'Asia/Tokyo',
     dates_json TEXT NOT NULL DEFAULT '[]',
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS sessions (
+    session_id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    display_timezone TEXT NOT NULL DEFAULT 'Asia/Tokyo',
+    hotel_tz_policy TEXT NOT NULL DEFAULT 'follow-tz',
+    selected_nodes_json TEXT NOT NULL DEFAULT '[]',
+    active_block_id TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    last_user_seen_at TEXT NOT NULL,
+    expires_at INTEGER NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS legacy_session_keys (
+    old_key TEXT PRIMARY KEY,
+    active_project_id TEXT NOT NULL,
+    project_ids_json TEXT NOT NULL,
+    created_at TEXT NOT NULL
   );
 
   CREATE TABLE IF NOT EXISTS blocks (
@@ -121,7 +218,7 @@ db.exec(`
   );
 
   CREATE TABLE IF NOT EXISTS session_map_snapshots (
-    session_id TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
+    session_id TEXT PRIMARY KEY REFERENCES sessions(session_id) ON DELETE CASCADE,
     project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
     image_base64 TEXT NOT NULL,
     width INTEGER NOT NULL,
@@ -130,42 +227,15 @@ db.exec(`
     center_json TEXT NOT NULL,
     bounds_json TEXT NOT NULL,
     drawings_json TEXT NOT NULL DEFAULT '[]',
-    updated_at TEXT NOT NULL,
-    PRIMARY KEY (session_id, project_id)
+    updated_at TEXT NOT NULL
   );
 
-  CREATE INDEX IF NOT EXISTS idx_projects_session ON projects(session_id);
+  CREATE INDEX IF NOT EXISTS idx_sessions_project ON sessions(project_id);
+  CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions(expires_at);
   CREATE INDEX IF NOT EXISTS idx_blocks_project_start ON blocks(project_id, start_utc);
   CREATE INDEX IF NOT EXISTS idx_hotels_project ON day_hotels(project_id);
   CREATE INDEX IF NOT EXISTS idx_versions_project_num ON project_versions(project_id, version_num DESC);
 `);
-
-// Upgrade legacy single-row-per-session map snapshot table if present
-{
-  const cols = db.prepare('PRAGMA table_info(session_map_snapshots)').all() as Array<{
-    name?: string;
-    pk?: number;
-  }>;
-  const projCol = cols.find((c) => c.name === 'project_id');
-  if (projCol && Number(projCol.pk) === 0) {
-    db.exec(`
-      DROP TABLE session_map_snapshots;
-      CREATE TABLE session_map_snapshots (
-        session_id TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
-        project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
-        image_base64 TEXT NOT NULL,
-        width INTEGER NOT NULL,
-        height INTEGER NOT NULL,
-        zoom REAL NOT NULL,
-        center_json TEXT NOT NULL,
-        bounds_json TEXT NOT NULL,
-        drawings_json TEXT NOT NULL DEFAULT '[]',
-        updated_at TEXT NOT NULL,
-        PRIMARY KEY (session_id, project_id)
-      );
-    `);
-  }
-}
 
 function nowIso(): string {
   return new Date().toISOString();
@@ -175,12 +245,10 @@ function genId(prefix: string): string {
   return `${prefix}_${crypto.randomBytes(6).toString('hex')}`;
 }
 
-export function sanitizeSessionId(raw: string | undefined | null): string {
-  const cleaned = String(raw ?? '')
-    .trim()
-    .replace(/[^a-zA-Z0-9_-]/g, '')
-    .slice(0, 64);
-  return cleaned || `sess_${crypto.randomBytes(16).toString('hex')}`;
+const STRICT_ID_RE = /^[a-zA-Z0-9_-]{1,64}$/;
+
+export function isValidId(raw: unknown): raw is string {
+  return typeof raw === 'string' && STRICT_ID_RE.test(raw);
 }
 
 function validateCoord(val: number | null | undefined, min: number, max: number, label: string): number | null {
@@ -201,7 +269,6 @@ function mapProject(row: Record<string, unknown>): Project {
   }
   return {
     id: String(row.id),
-    sessionId: String(row.session_id),
     name: String(row.name),
     description: String(row.description ?? ''),
     homeTimezone: normalizeTimezone(String(row.home_timezone ?? 'Asia/Tokyo')),
@@ -264,12 +331,15 @@ function mapSession(row: Record<string, unknown>): SessionState {
   }
   return {
     sessionId: String(row.session_id),
-    activeProjectId: String(row.active_project_id ?? ''),
+    projectId: String(row.project_id),
     displayTimezone: normalizeTimezone(String(row.display_timezone ?? 'Asia/Tokyo')),
     hotelTzPolicy: row.hotel_tz_policy === 'pin-local' ? 'pin-local' : 'follow-tz',
     selectedNodes,
     activeBlockId: row.active_block_id ? String(row.active_block_id) : null,
+    createdAt: String(row.created_at),
     updatedAt: String(row.updated_at),
+    lastUserSeenAt: String(row.last_user_seen_at),
+    expiresAt: new Date(Number(row.expires_at)).toISOString(),
   };
 }
 
@@ -278,95 +348,81 @@ function defaultThreeDates(tz: string): string[] {
   return [start, addDaysIso(start, 1), addDaysIso(start, 2)];
 }
 
-export function ensureSession(rawSessionId: string, preferredTz = 'Asia/Tokyo'): SessionState {
-  const sessionId = sanitizeSessionId(rawSessionId);
-  const existing = db
-    .prepare('SELECT * FROM sessions WHERE session_id = ?')
-    .get(sessionId) as Record<string, unknown> | undefined;
+// --- Sessions (child of exactly one project) ---
 
-  if (!existing) {
-    const tz = normalizeTimezone(preferredTz, 'Asia/Tokyo');
-    const now = nowIso();
-    db.prepare(
-      `INSERT INTO sessions (
-         session_id, active_project_id, display_timezone, hotel_tz_policy,
-         selected_nodes_json, active_block_id, created_at, updated_at
-       ) VALUES (?, NULL, ?, 'follow-tz', '[]', NULL, ?, ?)`
-    ).run(sessionId, tz, now, now);
+/** Returns a live (non-expired) session, or null if it does not exist or has expired. */
+export function getSession(rawSessionId: string | undefined | null): SessionState | null {
+  if (!isValidId(rawSessionId)) return null;
+  const row = db.prepare('SELECT * FROM sessions WHERE session_id = ?').get(rawSessionId) as
+    | Record<string, unknown>
+    | undefined;
+  if (!row) return null;
+  if (Number(row.expires_at) <= Date.now()) return null;
+  return mapSession(row);
+}
 
-    const blank = createProject(sessionId, {
-      name: 'Untitled Trip',
-      description: 'Blank trip plan — add blocks manually or paste your Session Key to an MCP agent.',
-      homeTimezone: tz,
-      dates: defaultThreeDates(tz),
-      switchTo: true,
-    });
+export function createSession(projectId: string, preferredTz?: string): SessionState {
+  const proj = getProject(projectId);
+  if (!proj) throw new Error(`Project "${projectId}" not found.`);
+  const id = `sess_${crypto.randomBytes(16).toString('hex')}`;
+  const tz = normalizeTimezone(preferredTz, proj.homeTimezone);
+  const now = nowIso();
+  db.prepare(
+    `INSERT INTO sessions (
+       session_id, project_id, display_timezone, hotel_tz_policy,
+       selected_nodes_json, active_block_id, created_at, updated_at, last_user_seen_at, expires_at
+     ) VALUES (?, ?, ?, 'follow-tz', '[]', NULL, ?, ?, ?, ?)`
+  ).run(id, proj.id, tz, now, now, now, Date.now() + SESSION_TTL_MS);
+  return getSession(id)!;
+}
 
-    db.prepare('UPDATE sessions SET active_project_id = ?, updated_at = ? WHERE session_id = ?').run(
-      blank.id,
-      nowIso(),
-      sessionId
-    );
-  }
+/**
+ * Marks the user as present: extends the session lifetime. Call ONLY for browser (user)
+ * activity, never for MCP-only access. Returns false if the session is gone/expired.
+ */
+export function touchSession(sessionId: string): boolean {
+  const res = db
+    .prepare(
+      `UPDATE sessions SET last_user_seen_at = ?, expires_at = ?
+       WHERE session_id = ? AND expires_at > ?`
+    )
+    .run(nowIso(), Date.now() + SESSION_TTL_MS, sessionId, Date.now());
+  return Number(res.changes) > 0;
+}
 
-  let sess = mapSession(
-    db.prepare('SELECT * FROM sessions WHERE session_id = ?').get(sessionId) as Record<string, unknown>
-  );
+export function deleteSession(sessionId: string): void {
+  db.prepare('DELETE FROM sessions WHERE session_id = ?').run(sessionId);
+}
 
-  const projects = listProjects(sessionId);
-  if (!sess.activeProjectId || !projects.some((p) => p.id === sess.activeProjectId)) {
-    const fallback =
-      projects[0] ??
-      createProject(sessionId, {
-        name: 'Untitled Trip',
-        description: 'Blank trip plan.',
-        homeTimezone: sess.displayTimezone,
-        dates: defaultThreeDates(sess.displayTimezone),
-        switchTo: true,
-      });
-    db.prepare(
-      `UPDATE sessions
-       SET active_project_id = ?, selected_nodes_json = '[]', active_block_id = NULL, updated_at = ?
-       WHERE session_id = ?`
-    ).run(fallback.id, nowIso(), sessionId);
-    sess = mapSession(
-      db.prepare('SELECT * FROM sessions WHERE session_id = ?').get(sessionId) as Record<string, unknown>
-    );
-  }
+export function purgeExpiredSessions(): number {
+  const res = db.prepare('DELETE FROM sessions WHERE expires_at <= ?').run(Date.now());
+  return Number(res.changes);
+}
 
-  return sess;
+export function listProjectSessions(projectId: string): SessionState[] {
+  const rows = db
+    .prepare('SELECT * FROM sessions WHERE project_id = ? AND expires_at > ?')
+    .all(projectId, Date.now()) as Record<string, unknown>[];
+  return rows.map(mapSession);
 }
 
 export function updateSessionState(
   rawSessionId: string,
   patch: {
-    activeProjectId?: string;
     displayTimezone?: string;
     hotelTzPolicy?: HotelTzPolicy;
     selectedNodes?: string[];
     activeBlockId?: string | null;
   }
 ): SessionState {
-  const current = ensureSession(rawSessionId);
+  const current = getSession(rawSessionId);
+  if (!current) throw new Error('Session not found or expired.');
   const sessionId = current.sessionId;
-  let activeProjectId = current.activeProjectId;
+  const projectId = current.projectId;
   let selectedNodes = current.selectedNodes;
   let activeBlockId = current.activeBlockId;
   let displayTimezone = current.displayTimezone;
   let hotelTzPolicy = current.hotelTzPolicy;
-
-  if (patch.activeProjectId && patch.activeProjectId !== current.activeProjectId) {
-    const proj = getProject(patch.activeProjectId);
-    if (!proj || proj.sessionId !== sessionId) {
-      throw new Error(`Project "${patch.activeProjectId}" not found in session "${sessionId}".`);
-    }
-    activeProjectId = proj.id;
-    selectedNodes = [];
-    activeBlockId = null;
-    if (!patch.displayTimezone) {
-      displayTimezone = proj.homeTimezone;
-    }
-  }
 
   if (patch.displayTimezone !== undefined) {
     displayTimezone = normalizeTimezone(patch.displayTimezone, current.displayTimezone);
@@ -375,8 +431,8 @@ export function updateSessionState(
     hotelTzPolicy = patch.hotelTzPolicy === 'pin-local' ? 'pin-local' : 'follow-tz';
   }
   if (patch.selectedNodes !== undefined) {
-    const validBlockIds = new Set(listBlocks(activeProjectId).map((b) => `blk:${b.id}`));
-    const validHotelIds = new Set(listHotels(activeProjectId).map((h) => `hotel:${h.id}`));
+    const validBlockIds = new Set(listBlocks(projectId).map((b) => `blk:${b.id}`));
+    const validHotelIds = new Set(listHotels(projectId).map((h) => `hotel:${h.id}`));
     const seen = new Set<string>();
     selectedNodes = [];
     for (const k of patch.selectedNodes) {
@@ -392,8 +448,8 @@ export function updateSessionState(
       activeBlockId = null;
     } else {
       const blk = getBlock(patch.activeBlockId);
-      if (!blk || blk.projectId !== activeProjectId) {
-        throw new Error(`Block "${patch.activeBlockId}" does not belong to the active project.`);
+      if (!blk || blk.projectId !== projectId) {
+        throw new Error(`Block "${patch.activeBlockId}" does not belong to this project.`);
       }
       activeBlockId = blk.id;
     }
@@ -401,31 +457,74 @@ export function updateSessionState(
 
   db.prepare(
     `UPDATE sessions
-     SET active_project_id = ?, display_timezone = ?, hotel_tz_policy = ?,
-         selected_nodes_json = ?, active_block_id = ?, updated_at = ?
+     SET display_timezone = ?, hotel_tz_policy = ?, selected_nodes_json = ?, active_block_id = ?, updated_at = ?
      WHERE session_id = ?`
-  ).run(
-    activeProjectId,
-    displayTimezone,
-    hotelTzPolicy,
-    JSON.stringify(selectedNodes),
-    activeBlockId,
-    nowIso(),
-    sessionId
-  );
+  ).run(displayTimezone, hotelTzPolicy, JSON.stringify(selectedNodes), activeBlockId, nowIso(), sessionId);
 
-  return ensureSession(sessionId);
+  return getSession(sessionId)!;
+}
+
+/** Drops a deleted block/hotel from every live session's selection of that project. */
+function pruneSessionSelections(
+  projectId: string,
+  opts: { nodeKey: string; blockId?: string }
+): void {
+  for (const sess of listProjectSessions(projectId)) {
+    const filtered = sess.selectedNodes.filter((k) => k !== opts.nodeKey);
+    const nextActive = opts.blockId && sess.activeBlockId === opts.blockId ? null : sess.activeBlockId;
+    if (filtered.length !== sess.selectedNodes.length || nextActive !== sess.activeBlockId) {
+      db.prepare(
+        `UPDATE sessions SET selected_nodes_json = ?, active_block_id = ?, updated_at = ? WHERE session_id = ?`
+      ).run(JSON.stringify(filtered), nextActive, nowIso(), sess.sessionId);
+    }
+  }
+}
+
+/** Clears selection/focus in every live session of a project (after a wholesale plan change). */
+function resetProjectSessions(projectId: string, displayTimezone?: string): void {
+  if (displayTimezone) {
+    db.prepare(
+      `UPDATE sessions SET display_timezone = ?, selected_nodes_json = '[]', active_block_id = NULL, updated_at = ?
+       WHERE project_id = ?`
+    ).run(displayTimezone, nowIso(), projectId);
+  } else {
+    db.prepare(
+      `UPDATE sessions SET selected_nodes_json = '[]', active_block_id = NULL, updated_at = ?
+       WHERE project_id = ?`
+    ).run(nowIso(), projectId);
+  }
+}
+
+/**
+ * Claims a legacy `?session=<key>` URL: returns the projects it used to own and deletes the
+ * key so it can never be used again.
+ */
+export function claimLegacySessionKey(
+  rawKey: string
+): { activeProjectId: string; projectIds: string[] } | null {
+  if (!isValidId(rawKey)) return null;
+  const row = db.prepare('SELECT * FROM legacy_session_keys WHERE old_key = ?').get(rawKey) as
+    | Record<string, unknown>
+    | undefined;
+  if (!row) return null;
+  db.prepare('DELETE FROM legacy_session_keys WHERE old_key = ?').run(rawKey);
+  let projectIds: string[] = [];
+  try {
+    const parsed = JSON.parse(String(row.project_ids_json));
+    if (Array.isArray(parsed)) projectIds = parsed.map(String);
+  } catch {
+    projectIds = [];
+  }
+  projectIds = projectIds.filter((id) => getProject(id));
+  const active = String(row.active_project_id);
+  if (!getProject(active)) {
+    if (projectIds.length === 0) return null;
+    return { activeProjectId: projectIds[0], projectIds };
+  }
+  return { activeProjectId: active, projectIds };
 }
 
 // --- Projects ---
-
-export function listProjects(rawSessionId: string): Project[] {
-  const sessionId = sanitizeSessionId(rawSessionId);
-  const rows = db
-    .prepare('SELECT * FROM projects WHERE session_id = ? ORDER BY updated_at DESC, created_at DESC')
-    .all(sessionId) as Record<string, unknown>[];
-  return rows.map(mapProject);
-}
 
 export function getProject(id: string): Project | null {
   const row = db.prepare('SELECT * FROM projects WHERE id = ?').get(id) as
@@ -434,34 +533,17 @@ export function getProject(id: string): Project | null {
   return row ? mapProject(row) : null;
 }
 
-export function createProject(
-  rawSessionId: string,
-  input: {
-    name?: string;
-    description?: string;
-    homeTimezone?: string;
-    startDate?: string;
-    numDays?: number;
-    dates?: string[];
-    switchTo?: boolean;
-    actor?: VersionActor;
-    skipInitialVersion?: boolean;
-  }
-): Project {
-  const sessionId = sanitizeSessionId(rawSessionId);
-  const sessExists = db
-    .prepare('SELECT session_id FROM sessions WHERE session_id = ?')
-    .get(sessionId);
-  if (!sessExists) {
-    const tz = normalizeTimezone(input.homeTimezone, 'Asia/Tokyo');
-    const now = nowIso();
-    db.prepare(
-      `INSERT INTO sessions (session_id, active_project_id, display_timezone, hotel_tz_policy, selected_nodes_json, active_block_id, created_at, updated_at)
-       VALUES (?, NULL, ?, 'follow-tz', '[]', NULL, ?, ?)`
-    ).run(sessionId, tz, now, now);
-  }
-
-  const id = genId('proj');
+export function createProject(input: {
+  name?: string;
+  description?: string;
+  homeTimezone?: string;
+  startDate?: string;
+  numDays?: number;
+  dates?: string[];
+  actor?: VersionActor;
+  skipInitialVersion?: boolean;
+}): Project {
+  const id = crypto.randomUUID();
   const now = nowIso();
   const homeTimezone = normalizeTimezone(input.homeTimezone, 'Asia/Tokyo');
   let dates: string[] = [];
@@ -481,11 +563,10 @@ export function createProject(
   if (dates.length === 0) dates = defaultThreeDates(homeTimezone);
 
   db.prepare(
-    `INSERT INTO projects (id, session_id, name, description, home_timezone, dates_json, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+    `INSERT INTO projects (id, name, description, home_timezone, dates_json, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?)`
   ).run(
     id,
-    sessionId,
     input.name?.trim() || 'Untitled Trip',
     input.description?.trim() ?? '',
     homeTimezone,
@@ -493,14 +574,6 @@ export function createProject(
     now,
     now
   );
-
-  if (input.switchTo !== false) {
-    db.prepare(
-      `UPDATE sessions
-       SET active_project_id = ?, display_timezone = ?, selected_nodes_json = '[]', active_block_id = NULL, updated_at = ?
-       WHERE session_id = ?`
-    ).run(id, homeTimezone, now, sessionId);
-  }
 
   if (!input.skipInitialVersion) {
     recordProjectVersion(id, {
@@ -549,24 +622,9 @@ export function updateProject(
   return getProject(id);
 }
 
-export function deleteProject(rawSessionId: string, projectId: string): boolean {
-  const sessionId = sanitizeSessionId(rawSessionId);
-  const proj = getProject(projectId);
-  if (!proj || proj.sessionId !== sessionId) return false;
-
-  const sess = ensureSession(sessionId);
-  const wasActive = sess.activeProjectId === projectId;
-
-  db.prepare('DELETE FROM projects WHERE id = ?').run(projectId);
-  if (wasActive) {
-    db.prepare(
-      `UPDATE sessions
-       SET active_project_id = NULL, selected_nodes_json = '[]', active_block_id = NULL, updated_at = ?
-       WHERE session_id = ?`
-    ).run(nowIso(), sessionId);
-  }
-  ensureSession(sessionId);
-  return true;
+export function deleteProject(projectId: string): boolean {
+  const res = db.prepare('DELETE FROM projects WHERE id = ?').run(projectId);
+  return Number(res.changes) > 0;
 }
 
 // --- Blocks (Activity & Transition) ---
@@ -725,27 +783,15 @@ export function updateBlock(
   return getBlock(id);
 }
 
-export function deleteBlock(id: string): { deleted: boolean; projectId?: string; sessionId?: string } {
+export function deleteBlock(id: string): { deleted: boolean; projectId?: string } {
   const existing = getBlock(id);
   if (!existing) return { deleted: false };
-  const proj = getProject(existing.projectId);
 
   db.prepare('DELETE FROM blocks WHERE id = ?').run(id);
   db.prepare('UPDATE projects SET updated_at = ? WHERE id = ?').run(nowIso(), existing.projectId);
+  pruneSessionSelections(existing.projectId, { nodeKey: `blk:${id}`, blockId: id });
 
-  if (proj) {
-    const sess = ensureSession(proj.sessionId);
-    const filteredNodes = sess.selectedNodes.filter((k) => k !== `blk:${id}`);
-    const nextActive = sess.activeBlockId === id ? null : sess.activeBlockId;
-    if (filteredNodes.length !== sess.selectedNodes.length || nextActive !== sess.activeBlockId) {
-      updateSessionState(proj.sessionId, {
-        selectedNodes: filteredNodes,
-        activeBlockId: nextActive,
-      });
-    }
-  }
-
-  return { deleted: true, projectId: existing.projectId, sessionId: proj?.sessionId };
+  return { deleted: true, projectId: existing.projectId };
 }
 
 // --- Per-Day Optional Start / End Hotels ---
@@ -841,20 +887,13 @@ export function upsertDayHotel(input: {
   return getHotel(id)!;
 }
 
-export function deleteDayHotel(id: string): { deleted: boolean; sessionId?: string } {
+export function deleteDayHotel(id: string): { deleted: boolean; projectId?: string } {
   const existing = getHotel(id);
   if (!existing) return { deleted: false };
-  const proj = getProject(existing.projectId);
 
   db.prepare('DELETE FROM day_hotels WHERE id = ?').run(id);
-  if (proj) {
-    const sess = ensureSession(proj.sessionId);
-    const filtered = sess.selectedNodes.filter((k) => k !== `hotel:${id}`);
-    if (filtered.length !== sess.selectedNodes.length) {
-      updateSessionState(proj.sessionId, { selectedNodes: filtered });
-    }
-  }
-  return { deleted: true, sessionId: proj?.sessionId };
+  pruneSessionSelections(existing.projectId, { nodeKey: `hotel:${id}` });
+  return { deleted: true, projectId: existing.projectId };
 }
 
 export function replaceProjectPlan(
@@ -945,21 +984,10 @@ export function replaceProjectPlan(
   }
 
   const updatedProj = getProject(projectId)!;
-  const sess = ensureSession(updatedProj.sessionId);
-  // Only adjust session UI state if this project is the session's active project
-  if (sess.activeProjectId === projectId) {
-    if (plan.homeTimezone) {
-      updateSessionState(updatedProj.sessionId, {
-        displayTimezone: updatedProj.homeTimezone,
-        selectedNodes: [],
-        activeBlockId: null,
-      });
-    } else if (plan.clearExisting !== false) {
-      updateSessionState(updatedProj.sessionId, {
-        selectedNodes: [],
-        activeBlockId: null,
-      });
-    }
+  if (plan.homeTimezone) {
+    resetProjectSessions(projectId, updatedProj.homeTimezone);
+  } else if (plan.clearExisting !== false) {
+    resetProjectSessions(projectId);
   }
 
   return {
@@ -1315,27 +1343,19 @@ export function restoreProjectVersion(
   }
 
   const proj = getProject(projectId)!;
-  const sess = ensureSession(proj.sessionId);
-  if (sess.activeProjectId === projectId) {
-    updateSessionState(proj.sessionId, {
-      selectedNodes: [],
-      activeBlockId: null,
-    });
-  }
+  resetProjectSessions(projectId);
 
   return { restoredVersion: target, newVersion };
 }
 
 export function branchProjectFromVersion(
-  rawSessionId: string,
   sourceProjectId: string,
   versionId: string,
   newName?: string
 ): Project {
-  const sessionId = sanitizeSessionId(rawSessionId);
   const srcProj = getProject(sourceProjectId);
-  if (!srcProj || srcProj.sessionId !== sessionId) {
-    throw new Error('Source project not found in session.');
+  if (!srcProj) {
+    throw new Error('Source project not found.');
   }
   const target = getProjectVersion(sourceProjectId, versionId);
   if (!target) {
@@ -1351,12 +1371,11 @@ export function branchProjectFromVersion(
 
   db.exec('BEGIN');
   try {
-    const branched = createProject(sessionId, {
+    const branched = createProject({
       name: branchName,
       description: snap.project.description,
       homeTimezone: snap.project.homeTimezone,
       dates: snap.project.dates,
-      switchTo: true,
       skipInitialVersion: true,
     });
     branchedId = branched.id;
@@ -1413,17 +1432,17 @@ export function branchProjectFromVersion(
   return getProject(branchedId)!;
 }
 
-export function getSnapshot(rawSessionId: string, preferredTz?: string): AppSnapshot {
-  const session = ensureSession(rawSessionId, preferredTz);
-  const projects = listProjects(session.sessionId);
-  const activeProject = getProject(session.activeProjectId) ?? projects[0];
-  const blocks = listBlocks(activeProject.id);
-  const hotels = listHotels(activeProject.id);
-  const latestVer = ensureBaselineVersion(activeProject.id);
+export function getSnapshot(sessionId: string): AppSnapshot {
+  const session = getSession(sessionId);
+  if (!session) throw new Error('Session not found or expired.');
+  const project = getProject(session.projectId);
+  if (!project) throw new Error('Project not found.');
+  const blocks = listBlocks(project.id);
+  const hotels = listHotels(project.id);
+  const latestVer = ensureBaselineVersion(project.id);
   return {
     session,
-    projects,
-    activeProject,
+    project,
     blocks,
     hotels,
     currentVersionNum: latestVer?.versionNum ?? 1,
@@ -1513,7 +1532,6 @@ function sanitizeDrawings(raw: unknown): MapDrawingStroke[] {
 export function upsertSessionMapSnapshot(
   rawSessionId: string,
   input: {
-    projectId: string;
     imageBase64: string;
     width: number;
     height: number;
@@ -1523,11 +1541,10 @@ export function upsertSessionMapSnapshot(
     drawings: MapDrawingStroke[];
   }
 ): MapSnapshotRecord {
-  const session = ensureSession(rawSessionId);
-  const proj = getProject(String(input.projectId ?? ''));
-  if (!proj || proj.sessionId !== session.sessionId) {
-    throw new Error('Project not found in this session.');
-  }
+  const session = getSession(rawSessionId);
+  if (!session) throw new Error('Session not found or expired.');
+  const proj = getProject(session.projectId);
+  if (!proj) throw new Error('Project not found.');
 
   const rawB64 = String(input.imageBase64 ?? '')
     .trim()
@@ -1559,7 +1576,8 @@ export function upsertSessionMapSnapshot(
        session_id, project_id, image_base64, width, height, zoom,
        center_json, bounds_json, drawings_json, updated_at
      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-     ON CONFLICT(session_id, project_id) DO UPDATE SET
+     ON CONFLICT(session_id) DO UPDATE SET
+       project_id = excluded.project_id,
        image_base64 = excluded.image_base64,
        width = excluded.width,
        height = excluded.height,
@@ -1596,21 +1614,10 @@ export function upsertSessionMapSnapshot(
   };
 }
 
-export function getSessionMapSnapshot(
-  rawSessionId: string,
-  projectId?: string
-): MapSnapshotRecord | null {
-  const sessionId = sanitizeSessionId(rawSessionId);
-  const cleanProjId = projectId?.trim() || undefined;
-  const row = cleanProjId
-    ? (db
-        .prepare('SELECT * FROM session_map_snapshots WHERE session_id = ? AND project_id = ?')
-        .get(sessionId, cleanProjId) as Record<string, unknown> | undefined)
-    : (db
-        .prepare(
-          'SELECT * FROM session_map_snapshots WHERE session_id = ? ORDER BY updated_at DESC LIMIT 1'
-        )
-        .get(sessionId) as Record<string, unknown> | undefined);
+export function getSessionMapSnapshot(rawSessionId: string): MapSnapshotRecord | null {
+  const row = db
+    .prepare('SELECT * FROM session_map_snapshots WHERE session_id = ?')
+    .get(rawSessionId) as Record<string, unknown> | undefined;
   if (!row) return null;
 
   let center = { lat: 35.6812, lng: 139.7671 };

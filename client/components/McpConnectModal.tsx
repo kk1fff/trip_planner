@@ -1,26 +1,22 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Check, Copy, FolderKey, KeyRound, Link2, Terminal, X } from 'lucide-react';
 import type { Project } from '../../shared/types';
-import { sanitizeClientSessionKey } from '../api';
 
 interface McpConnectModalProps {
   sessionId: string;
   activeProject: Project;
   onClose: () => void;
-  onSwitchSession: (nextSessionId: string) => void;
 }
 
-type ConnectMode = 'project-direct' | 'session-active';
+type ConnectMode = 'project' | 'session';
 
 export const McpConnectModal: React.FC<McpConnectModalProps> = ({
   sessionId,
   activeProject,
   onClose,
-  onSwitchSession,
 }) => {
-  const [mode, setMode] = useState<ConnectMode>('project-direct');
+  const [mode, setMode] = useState<ConnectMode>('session');
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
-  const [joinInput, setJoinInput] = useState('');
   const copyTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
@@ -39,7 +35,7 @@ export const McpConnectModal: React.FC<McpConnectModalProps> = ({
     window.location.port === '5173' ? 'http://localhost:3001/mcp' : `${origin}/mcp`;
 
   const scopedMcpUrl =
-    mode === 'project-direct'
+    mode === 'project'
       ? `${mcpBaseUrl}?project=${encodeURIComponent(activeProject.id)}`
       : `${mcpBaseUrl}?session=${encodeURIComponent(sessionId)}`;
 
@@ -56,9 +52,9 @@ export const McpConnectModal: React.FC<McpConnectModalProps> = ({
   );
 
   const promptHint =
-    mode === 'project-direct'
-      ? `Use the trip-planner MCP server with projectId "${activeProject.id}" (no sessionId needed). Inspect the trip via get_active_context or get_project_plan (and call get_map_snapshot whenever I draw or circle areas on the map) to help plan or augment blocks and transitions.`
-      : `Use the trip-planner MCP server with sessionId "${sessionId}". Inspect my active project via get_active_context (and call get_map_snapshot whenever I draw or circle areas on the map) to help plan or augment my selected blocks and transitions.`;
+    mode === 'project'
+      ? `Use the trip-planner MCP server with projectId "${activeProject.id}". Inspect the trip via get_project_plan to help plan or augment blocks and transitions.`
+      : `Use the trip-planner MCP server with sessionId "${sessionId}". Inspect my trip via get_active_context (and call get_map_snapshot whenever I draw or circle areas on the map) to help plan or augment my selected blocks and transitions.`;
 
   const copyText = async (id: string, text: string) => {
     try {
@@ -106,68 +102,69 @@ export const McpConnectModal: React.FC<McpConnectModalProps> = ({
             <button
               type="button"
               role="tab"
-              aria-selected={mode === 'project-direct'}
-              data-testid="mcp-tab-project-direct"
-              onClick={() => setMode('project-direct')}
+              aria-selected={mode === 'project'}
+              data-testid="mcp-tab-project"
+              onClick={() => setMode('project')}
               className={`inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-lg font-semibold cursor-pointer transition ${
-                mode === 'project-direct'
+                mode === 'project'
                   ? 'bg-white text-blue-700 shadow-xs'
                   : 'text-slate-600 hover:text-slate-900'
               }`}
             >
               <FolderKey className="w-3.5 h-3.5 shrink-0" />
-              <span className="truncate">Direct Project (No Session ID)</span>
+              <span className="truncate">Project only</span>
             </button>
             <button
               type="button"
               role="tab"
-              aria-selected={mode === 'session-active'}
-              data-testid="mcp-tab-session-active"
-              onClick={() => setMode('session-active')}
+              aria-selected={mode === 'session'}
+              data-testid="mcp-tab-session"
+              onClick={() => setMode('session')}
               className={`inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-lg font-semibold cursor-pointer transition ${
-                mode === 'session-active'
+                mode === 'session'
                   ? 'bg-white text-blue-700 shadow-xs'
                   : 'text-slate-600 hover:text-slate-900'
               }`}
             >
               <KeyRound className="w-3.5 h-3.5 shrink-0" />
-              <span className="truncate">Session (Active Project Only)</span>
+              <span className="truncate">With my session</span>
             </button>
           </div>
 
-          {mode === 'project-direct' ? (
+          {mode === 'project' ? (
             <div className="p-2.5 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-900 leading-relaxed">
-              <strong>Project-Direct Mode:</strong> Connects an agent straight to{' '}
-              <strong>{activeProject.name}</strong> (<code>{activeProject.id}</code>) with{' '}
-              <strong>no Session ID required</strong>. Edits still live-sync to your browser while
-              keeping your session key and other projects completely hidden.
+              <strong>Project only:</strong> the agent can read and edit{' '}
+              <strong>{activeProject.name}</strong> (<code>{activeProject.id}</code>) and edits
+              live-sync to every open browser. It <strong>cannot see what you are doing</strong>{' '}
+              (selection, focused block, map drawings). Anyone with this project ID can edit the
+              project, so treat it like a share link.
             </div>
           ) : (
             <div className="p-2.5 rounded-lg bg-blue-50 border border-blue-200 text-blue-900 leading-relaxed">
-              <strong>Active-Project Session Mode:</strong> Uses your Session Key and automatically
-              follows whichever project you currently have open, while{' '}
-              <strong>limiting the agent strictly to that active project</strong> (your other
-              projects remain hidden).
+              <strong>With my session:</strong> the session is tied to this project, so the agent
+              knows the project <em>and</em> sees your selection, focused block and map drawings.
+              The session stays valid for a few days after you close the browser, but only{' '}
+              <strong>your browser activity</strong> keeps it alive — agent calls never extend it.
             </div>
           )}
 
           <div className="space-y-1.5">
             <div className="font-semibold text-slate-900">
-              {mode === 'project-direct' ? '1. Target Project ID' : '1. Your Isolated Session Key'}
+              {mode === 'project' ? '1. Project ID' : '1. Session ID'}
             </div>
             <div className="flex items-center gap-2">
               <code className="flex-1 px-3 py-2 rounded-lg bg-slate-100 border border-slate-200 font-mono text-sm font-semibold text-slate-900 truncate">
-                {mode === 'project-direct' ? activeProject.id : sessionId}
+                {mode === 'project' ? activeProject.id : sessionId}
               </code>
               <button
                 type="button"
                 onClick={() =>
-                  copyText('key', mode === 'project-direct' ? activeProject.id : sessionId)
+                  copyText('key', mode === 'project' ? activeProject.id : sessionId)
                 }
                 className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-blue-600 text-white font-medium hover:bg-blue-700 cursor-pointer shrink-0"
               >
                 {copiedKey === 'key' ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
-                {copiedKey === 'key' ? 'Copied' : mode === 'project-direct' ? 'Copy Project ID' : 'Copy Key'}
+                {copiedKey === 'key' ? 'Copied' : mode === 'project' ? 'Copy Project ID' : 'Copy Session ID'}
               </button>
             </div>
           </div>
@@ -222,35 +219,6 @@ export const McpConnectModal: React.FC<McpConnectModalProps> = ({
             <div className="p-2.5 rounded-lg bg-slate-50 border border-slate-200 text-slate-800">
               {promptHint}
             </div>
-          </div>
-
-          <div className="pt-2 border-t border-slate-200 space-y-1.5">
-            <div className="font-semibold text-slate-900">Open Existing Session Key</div>
-            <form
-              className="flex gap-2"
-              onSubmit={(e) => {
-                e.preventDefault();
-                const clean = sanitizeClientSessionKey(joinInput);
-                if (clean) {
-                  onSwitchSession(clean);
-                  onClose();
-                }
-              }}
-            >
-              <input
-                type="text"
-                value={joinInput}
-                onChange={(e) => setJoinInput(e.target.value)}
-                placeholder="Paste another session key (e.g. sess_...)"
-                className="flex-1 px-3 py-1.5 rounded-lg border border-slate-300 text-xs focus:outline-none focus:border-blue-500"
-              />
-              <button
-                type="submit"
-                className="px-3 py-1.5 rounded-lg bg-slate-100 border border-slate-300 text-slate-800 font-medium hover:bg-slate-200 cursor-pointer"
-              >
-                Switch Session
-              </button>
-            </form>
           </div>
         </div>
       </div>

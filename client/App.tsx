@@ -50,17 +50,21 @@ import {
   deleteBlockApi,
   deleteHotelApi,
   deleteProjectApi,
+  ApiError,
+  bootstrapSession,
+  claimLegacySession,
+  getProjectIdFromLocation,
   fetchSnapshot,
-  generateSessionKey,
-  getInitialSessionKey,
+  forgetProject,
+  getRecentProjects,
   getVersionDetailApi,
   listVersionsApi,
   patchSessionState,
+  projectPath,
+  rememberProject,
   restoreVersionApi,
-  sanitizeClientSessionKey,
   saveCheckpointApi,
-  subscribeSessionEvents,
-  syncUrlSession,
+  subscribeProjectEvents,
   updateBlockApi,
   updateProjectApi,
   upsertHotelApi,
@@ -72,8 +76,15 @@ import { HistoryPanel, type HistoryFilter } from './components/HistoryPanel';
 import { McpConnectModal } from './components/McpConnectModal';
 import { ProjectSettingsModal } from './components/ProjectSettingsModal';
 import { TripCanvasIcon } from './components/TripCanvasIcon';
+import { Landing } from './components/Landing';
 
-export default function App() {
+function ProjectView({
+  projectId,
+  onNavigate,
+}: {
+  projectId: string;
+  onNavigate: (path: string, replace?: boolean) => void;
+}) {
   const browserTz = useMemo(() => {
     try {
       return Intl.DateTimeFormat().resolvedOptions().timeZone || 'Asia/Tokyo';
@@ -82,7 +93,8 @@ export default function App() {
     }
   }, []);
 
-  const [sessionId, setSessionId] = useState<string>(() => getInitialSessionKey());
+  const [loadError, setLoadError] = useState<{ message: string; notFound: boolean } | null>(null);
+  const [bootNonce, setBootNonce] = useState(0);
   const [snapshot, setSnapshot] = useState<AppSnapshot | null>(null);
   const [sseConnected, setSseConnected] = useState(false);
   const [multiSelectMode, setMultiSelectMode] = useState(false);
@@ -114,6 +126,7 @@ export default function App() {
   const [showMcpModal, setShowMcpModal] = useState(false);
   const [showProjectSettings, setShowProjectSettings] = useState(false);
   const [copiedSession, setCopiedSession] = useState(false);
+  const sessionKey = snapshot?.session.sessionId ?? '';
   const [toast, setToast] = useState<string | null>(null);
 
   // Per-project Undo/Redo cursor over immutable project_versions
@@ -260,17 +273,16 @@ export default function App() {
     };
   }, []);
 
-  // Load initial snapshot & subscribe to per-session SSE
+  // Bootstrap the browser session (cookie reuse or new), load the snapshot, subscribe to live updates
   useEffect(() => {
-    syncUrlSession(sessionId);
     let cancelled = false;
+    let unsub: (() => void) | null = null;
+    setLoadError(null);
 
     const applySnapshot = (snap: AppSnapshot, reason?: string) => {
       if (cancelled) return;
-      if (snap.session.sessionId !== sessionId) {
-        setSessionId(snap.session.sessionId);
-      }
       setSnapshot(snap);
+      rememberProject({ id: snap.project.id, name: snap.project.name }, false);
       if (reason === 'ui:checkpoint') {
         setHistoryRefreshTick((t) => t + 1);
       }
@@ -279,27 +291,44 @@ export default function App() {
       }
     };
 
-    fetchSnapshot(sessionId, browserTz)
-      .then((snap) => applySnapshot(snap))
-      .catch((err) => showToast(`Failed to load session: ${(err as Error).message}`));
-
-    const unsub = subscribeSessionEvents(
-      sessionId,
-      browserTz,
-      applySnapshot,
-      (ok) => {
-        if (!cancelled) setSseConnected(ok);
+    (async () => {
+      try {
+        await bootstrapSession(projectId, browserTz);
+        const snap = await fetchSnapshot(projectId);
+        if (cancelled) return;
+        rememberProject({ id: snap.project.id, name: snap.project.name }, true);
+        applySnapshot(snap);
+        unsub = subscribeProjectEvents(projectId, {
+          onSnapshot: applySnapshot,
+          onStatus: (ok) => {
+            if (!cancelled) setSseConnected(ok);
+          },
+          // Session purged while open: transparently mint a new one and reconnect
+          onSessionExpired: () => {
+            if (!cancelled) setBootNonce((n) => n + 1);
+          },
+          onProjectDeleted: () => {
+            if (cancelled) return;
+            forgetProject(projectId);
+            setSnapshot(null);
+            setLoadError({ message: 'This project was deleted.', notFound: true });
+          },
+        });
+      } catch (err) {
+        if (cancelled) return;
+        const notFound = err instanceof ApiError && err.status === 404;
+        if (notFound) forgetProject(projectId);
+        setLoadError({ message: (err as Error).message, notFound });
       }
-    );
+    })();
 
     return () => {
       cancelled = true;
-      unsub();
+      unsub?.();
     };
-  }, [sessionId, browserTz, showToast]);
+  }, [projectId, bootNonce, browserTz, showToast]);
 
-  // Refresh version list whenever history is open, project changes, filter changes, or a new version arrives via SSE
-  const activeProjectIdForHistory = snapshot?.activeProject.id ?? null;
+  const activeProjectIdForHistory = snapshot?.project.id ?? null;
   const currentVersionNumForHistory = snapshot?.currentVersionNum ?? 0;
 
   const refreshVersions = useCallback(async () => {
@@ -307,7 +336,7 @@ export default function App() {
     const reqId = ++versionsReqIdRef.current;
     setLoadingVersions(true);
     try {
-      const list = await listVersionsApi(sessionId, activeProjectIdForHistory, {
+      const list = await listVersionsApi(activeProjectIdForHistory, {
         actor:
           historyFilter === 'agent'
             ? 'agent'
@@ -329,7 +358,7 @@ export default function App() {
         setLoadingVersions(false);
       }
     }
-  }, [sessionId, activeProjectIdForHistory, historyFilter, historyBlockFilter, showToast]);
+  }, [projectId, activeProjectIdForHistory, historyFilter, historyBlockFilter, showToast]);
 
   useEffect(() => {
     if (!showHistory) return;
@@ -358,7 +387,7 @@ export default function App() {
       canRedo: false,
       busy: false,
     });
-  }, [activeProjectIdForHistory, sessionId]);
+  }, [activeProjectIdForHistory, projectId]);
 
   // Synchronize Undo/Redo stack whenever server version advances (external edit resets redo stack)
   useEffect(() => {
@@ -405,7 +434,7 @@ export default function App() {
     setUndoUi((u) => ({ ...u, busy: true }));
     try {
       if (!st.initialized || st.projectId !== projectId) {
-        const list = await listVersionsApi(sessionId, projectId);
+        const list = await listVersionsApi(projectId);
         // Abort if project or session switched mid-fetch
         if (undoStateRef.current !== st) return;
         st.historyStack = [...list]
@@ -426,7 +455,7 @@ export default function App() {
       st.inFlightRestore = true;
 
       try {
-        const res = await restoreVersionApi(sessionId, projectId, targetEntry.id, 'undo');
+        const res = await restoreVersionApi(projectId, targetEntry.id, 'undo');
         if (undoStateRef.current !== st) return;
         st.inFlightRestore = false;
         if (
@@ -472,7 +501,7 @@ export default function App() {
         });
       }
     }
-  }, [activeProjectIdForHistory, currentVersionNumForHistory, previewVersion, sessionId, showToast]);
+  }, [activeProjectIdForHistory, currentVersionNumForHistory, previewVersion, projectId, showToast]);
 
   const handleRedo = useCallback(async () => {
     const projectId = activeProjectIdForHistory;
@@ -486,7 +515,7 @@ export default function App() {
     const nextEntry = st.redoStack.pop()!;
     st.historyStack.push(nextEntry);
     try {
-      const res = await restoreVersionApi(sessionId, projectId, nextEntry.id, 'redo');
+      const res = await restoreVersionApi(projectId, nextEntry.id, 'redo');
       if (undoStateRef.current !== st) return;
       st.inFlightRestore = false;
       if (
@@ -523,7 +552,7 @@ export default function App() {
         });
       }
     }
-  }, [activeProjectIdForHistory, currentVersionNumForHistory, previewVersion, sessionId, showToast]);
+  }, [activeProjectIdForHistory, currentVersionNumForHistory, previewVersion, projectId, showToast]);
 
   // Global Cmd/Ctrl+Z (Undo) & Cmd/Ctrl+Shift+Z / Ctrl+Y (Redo) + Escape to close History Overlay
   useEffect(() => {
@@ -577,13 +606,13 @@ export default function App() {
       if (!activeProjectIdForHistory) return;
       const reqId = ++previewReqIdRef.current;
       void runAction(async () => {
-        const detail = await getVersionDetailApi(sessionId, activeProjectIdForHistory, versionId);
+        const detail = await getVersionDetailApi(activeProjectIdForHistory, versionId);
         if (reqId === previewReqIdRef.current) {
           setPreviewVersion(detail);
         }
       });
     },
-    [sessionId, activeProjectIdForHistory, runAction]
+    [projectId, activeProjectIdForHistory, runAction]
   );
 
   // Sync global cursor while dragging split pane or overlay drawer
@@ -627,59 +656,36 @@ export default function App() {
 
   const handleCopySession = async () => {
     try {
-      await navigator.clipboard.writeText(sessionId);
+      await navigator.clipboard.writeText(sessionKey);
     } catch {
       // ignore
     }
     setCopiedSession(true);
-    showToast(`Copied Session Key: ${sessionId}`);
+    showToast(`Copied Session ID: ${sessionKey}`);
     if (copyTimerRef.current) window.clearTimeout(copyTimerRef.current);
     copyTimerRef.current = window.setTimeout(() => setCopiedSession(false), 1800);
-  };
-
-  const handleNewSession = () => {
-    const fresh = generateSessionKey();
-    setEditorTarget(null);
-    setEditorDrawerOpen(false);
-    setShowHistory(false);
-    setShowMcpMenu(false);
-    setSnapshot(null);
-    setSessionId(fresh);
-    showToast(`Started new isolated session ${fresh}`);
-  };
-
-  const handleSwitchSession = (nextId: string) => {
-    const clean = sanitizeClientSessionKey(nextId);
-    if (!clean) return;
-    setEditorTarget(null);
-    setEditorDrawerOpen(false);
-    setShowHistory(false);
-    setShowMcpMenu(false);
-    setSnapshot(null);
-    setSessionId(clean);
-    showToast(`Switched to session ${clean}`);
   };
 
   const updateSelectedNodes = useCallback(
     (nextNodes: string[], activeBlockId?: string | null) => {
       void runAction(async () => {
-        await patchSessionState(sessionId, {
+        await patchSessionState(projectId, {
           selectedNodes: nextNodes,
           ...(activeBlockId !== undefined ? { activeBlockId } : {}),
         });
       });
     },
-    [sessionId, runAction]
+    [projectId, runAction]
   );
 
   const activeTransition = useMemo<ActiveTransitionHighlight | null>(() => {
-    if (!activeTransitionId || !snapshot || snapshot.session.sessionId !== sessionId) return null;
+    if (!activeTransitionId || !snapshot) return null;
     const blk = snapshot.blocks.find(
       (b) => b.id === activeTransitionId && b.kind === 'transition'
     );
     if (!blk) return null;
     const { from, to } = resolveTransitionEndpoints(
-      snapshot.activeProject,
+      snapshot.project,
       snapshot.blocks,
       snapshot.hotels,
       blk
@@ -702,24 +708,53 @@ export default function App() {
       fromKey,
       toKey,
     };
-  }, [activeTransitionId, snapshot, sessionId]);
+  }, [activeTransitionId, snapshot]);
 
-  // Never render stale snapshot from a previous session while switching
-  if (!snapshot || snapshot.session.sessionId !== sessionId) {
+  if (loadError) {
     return (
-      <div className="min-h-screen flex items-center justify-center bg-slate-50 text-slate-600 text-sm">
-        <div className="flex items-center gap-2.5">
-          <TripCanvasIcon className="w-6 h-6 shrink-0" />
-          <span>
-            Connecting to TripCanvas session{' '}
-            <code className="ml-1 font-mono font-semibold text-slate-800">{sessionId}</code>…
-          </span>
+      <div className="min-h-screen flex items-center justify-center bg-slate-50 text-slate-600 text-sm p-6">
+        <div className="max-w-sm text-center space-y-3">
+          <TripCanvasIcon className="w-8 h-8 mx-auto" />
+          <p className="font-medium text-slate-800">
+            {loadError.notFound ? 'Project not found' : 'Could not open this project'}
+          </p>
+          <p className="text-slate-500">{loadError.message}</p>
+          <div className="flex items-center justify-center gap-2">
+            {!loadError.notFound && (
+              <button
+                type="button"
+                onClick={() => setBootNonce((n) => n + 1)}
+                className="px-3 py-1.5 rounded-md bg-slate-900 text-white text-xs font-medium cursor-pointer"
+              >
+                Retry
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => onNavigate('/')}
+              className="px-3 py-1.5 rounded-md bg-white border border-slate-300 text-slate-700 text-xs font-medium cursor-pointer"
+            >
+              All projects
+            </button>
+          </div>
         </div>
       </div>
     );
   }
 
-  const { session, projects, activeProject, blocks, hotels } = snapshot;
+  if (!snapshot || snapshot.project.id !== projectId) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-slate-50 text-slate-600 text-sm">
+        <div className="flex items-center gap-2.5">
+          <TripCanvasIcon className="w-6 h-6 shrink-0" />
+          <span>Opening TripCanvas project…</span>
+        </div>
+      </div>
+    );
+  }
+
+  const { session, project: activeProject, blocks, hotels } = snapshot;
+  const recentProjects = getRecentProjects();
 
   const tzOptions = COMMON_TIMEZONES.some((t) => t.id === session.displayTimezone)
     ? COMMON_TIMEZONES
@@ -789,7 +824,7 @@ export default function App() {
     const blk = blocks.find((b) => b.id === blockId);
     if (!blk) return;
     void runAction(async () => {
-      await updateBlockApi(sessionId, blockId, {
+      await updateBlockApi(projectId, blockId, {
         startUtc: newStartUtc,
         endUtc: newEndUtc,
         action: 'move_block',
@@ -809,7 +844,7 @@ export default function App() {
     const blk = blocks.find((b) => b.id === blockId);
     if (!blk) return;
     void runAction(async () => {
-      await updateBlockApi(sessionId, blockId, {
+      await updateBlockApi(projectId, blockId, {
         startUtc: newStartUtc,
         endUtc: newEndUtc,
         action: 'resize_block',
@@ -829,7 +864,7 @@ export default function App() {
     void runAction(async () => {
       const last = activeProject.dates[activeProject.dates.length - 1];
       const next = last ? addDaysIso(last, 1) : '2026-05-14';
-      await updateProjectApi(sessionId, activeProject.id, {
+      await updateProjectApi(activeProject.id, {
         dates: [...activeProject.dates, next],
       });
       showToast(`Added day ${next}`);
@@ -840,23 +875,21 @@ export default function App() {
     const remaining = activeProject.dates.filter((d) => d !== dateStr);
     if (remaining.length === 0) return;
     void runAction(async () => {
-      await updateProjectApi(sessionId, activeProject.id, { dates: remaining });
+      await updateProjectApi(activeProject.id, { dates: remaining });
       showToast(`Removed date ${dateStr}`);
     });
   };
 
   const handleCreateNewProject = () => {
     void runAction(async () => {
-      const created = await createProjectApi(sessionId, {
-        name: `Untitled Trip #${projects.length + 1}`,
+      const created = await createProjectApi({
+        name: `Untitled Trip #${recentProjects.length + 1}`,
         description: 'Blank trip plan — add blocks or let your MCP agent design it.',
         homeTimezone: session.displayTimezone,
         numDays: 3,
       });
-      setShowHistory(false);
-      setEditorTarget(null);
-      setShowProjectSettings(true);
-      showToast(`Created blank project "${created.name}"`);
+      rememberProject({ id: created.id, name: created.name }, true);
+      onNavigate(projectPath(created.id));
     });
   };
 
@@ -924,24 +957,27 @@ export default function App() {
           {/* Project Switcher & Compact Controls */}
           <div className="flex items-center gap-1.5 min-w-0">
             <select
-              aria-label="Active Project"
+              aria-label="Project"
               value={activeProject.id}
               onChange={(e) => {
                 const nextProjId = e.target.value;
-                setEditorTarget(null);
-                setEditorDrawerOpen(false);
-                setShowHistory(false);
-                void runAction(async () => {
-                  await patchSessionState(sessionId, { activeProjectId: nextProjId });
-                });
+                if (nextProjId === '__all__') {
+                  onNavigate('/');
+                } else if (nextProjId !== activeProject.id) {
+                  onNavigate(projectPath(nextProjId));
+                }
               }}
               className="bg-slate-50 border border-slate-300 rounded-md px-2 py-1 text-xs font-medium text-slate-900 min-w-0 max-w-[120px] sm:max-w-[180px] truncate cursor-pointer"
             >
-              {projects.map((p) => (
+              {[
+                { id: activeProject.id, name: activeProject.name },
+                ...recentProjects.filter((p) => p.id !== activeProject.id),
+              ].map((p) => (
                 <option key={p.id} value={p.id}>
-                  {p.name}
+                  {p.id === activeProject.id ? activeProject.name : p.name}
                 </option>
               ))}
+              <option value="__all__">All projects…</option>
             </select>
             <button
               type="button"
@@ -1027,7 +1063,7 @@ export default function App() {
             <span>MCP</span>
             <span className="hidden lg:inline text-slate-400 font-mono text-[11px]">·</span>
             <code className="hidden lg:inline font-mono text-[11px] text-slate-300 max-w-[92px] truncate">
-              {sessionId}
+              {sessionKey}
             </code>
             <ChevronDown
               className={`w-3.5 h-3.5 text-slate-400 transition-transform ${
@@ -1067,9 +1103,9 @@ export default function App() {
                   <code
                     data-testid="session-key-value"
                     className="flex-1 text-xs font-mono font-semibold text-slate-900 truncate"
-                    title={sessionId}
+                    title={sessionKey}
                   >
-                    {sessionId}
+                    {sessionKey}
                   </code>
                   <button
                     type="button"
@@ -1078,15 +1114,6 @@ export default function App() {
                   >
                     {copiedSession ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
                     {copiedSession ? 'Copied' : 'Copy'}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={handleNewSession}
-                    aria-label="Start a brand-new isolated session"
-                    title="Start a brand-new isolated session"
-                    className="p-1 rounded text-slate-500 hover:text-slate-900 hover:bg-slate-200 cursor-pointer shrink-0"
-                  >
-                    <RefreshCw className="w-3 h-3" />
                   </button>
                 </div>
               </div>
@@ -1259,7 +1286,7 @@ export default function App() {
                   onChange={(e) => {
                     const nextTz = e.target.value;
                     void runAction(async () => {
-                      await patchSessionState(sessionId, { displayTimezone: nextTz });
+                      await patchSessionState(projectId, { displayTimezone: nextTz });
                       showToast(`Viewing in ${nextTz}`);
                     });
                   }}
@@ -1305,7 +1332,7 @@ export default function App() {
                       onClick={() => {
                         setShowHotelPolicyMenu(false);
                         void runAction(async () => {
-                          await patchSessionState(sessionId, { hotelTzPolicy: 'follow-tz' });
+                          await patchSessionState(projectId, { hotelTzPolicy: 'follow-tz' });
                           showToast('Timed hotels shift with timezone');
                         });
                       }}
@@ -1330,7 +1357,7 @@ export default function App() {
                       onClick={() => {
                         setShowHotelPolicyMenu(false);
                         void runAction(async () => {
-                          await patchSessionState(sessionId, { hotelTzPolicy: 'pin-local' });
+                          await patchSessionState(projectId, { hotelTzPolicy: 'pin-local' });
                           showToast('Hotels pinned to destination date');
                         });
                       }}
@@ -1443,9 +1470,7 @@ export default function App() {
                     type="button"
                     onClick={() => {
                       void runAction(async () => {
-                        const res = await restoreVersionApi(
-                          sessionId,
-                          activeProject.id,
+                        const res = await restoreVersionApi(activeProject.id,
                           previewVersion.id
                         );
                         exitVersionPreview();
@@ -1465,15 +1490,11 @@ export default function App() {
                   type="button"
                   onClick={() => {
                     void runAction(async () => {
-                      const branched = await branchVersionApi(
-                        sessionId,
-                        activeProject.id,
+                      const branched = await branchVersionApi(activeProject.id,
                         previewVersion.id
                       );
-                      exitVersionPreview();
-                      setEditorTarget(null);
-                      setShowHistory(false);
-                      showToast(`Branched into "${branched.name}"`);
+                      rememberProject({ id: branched.id, name: branched.name }, true);
+                      onNavigate(projectPath(branched.id));
                     });
                   }}
                   className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-white border border-slate-300 text-slate-700 font-medium hover:border-blue-500 cursor-pointer"
@@ -1544,7 +1565,7 @@ export default function App() {
               onResizeBlock={handleResizeBlock}
               onDeleteBlock={(id) => {
                 void runAction(async () => {
-                  await deleteBlockApi(sessionId, id);
+                  await deleteBlockApi(projectId, id);
                   if (editorTarget?.type === 'block' && editorTarget.id === id) {
                     setEditorTarget(null);
                   }
@@ -1606,7 +1627,7 @@ export default function App() {
                 onExitPreview={exitVersionPreview}
                 onSaveCheckpoint={async (checkpointName, versionId) => {
                   await runAction(async () => {
-                    const saved = await saveCheckpointApi(sessionId, activeProject.id, {
+                    const saved = await saveCheckpointApi(activeProject.id, {
                       checkpointName,
                       versionId,
                     });
@@ -1626,9 +1647,7 @@ export default function App() {
                 }}
                 onRestoreVersion={async (versionId) => {
                   await runAction(async () => {
-                    const res = await restoreVersionApi(
-                      sessionId,
-                      activeProject.id,
+                    const res = await restoreVersionApi(activeProject.id,
                       versionId
                     );
                     exitVersionPreview();
@@ -1641,16 +1660,11 @@ export default function App() {
                 }}
                 onBranchVersion={async (versionId) => {
                   await runAction(async () => {
-                    const branched = await branchVersionApi(
-                      sessionId,
-                      activeProject.id,
+                    const branched = await branchVersionApi(activeProject.id,
                       versionId
                     );
-                    exitVersionPreview();
-                    setEditorTarget(null);
-                    setShowHistory(false);
-                    setEditorDrawerOpen(false);
-                    showToast(`Branched into "${branched.name}"`);
+                    rememberProject({ id: branched.id, name: branched.name }, true);
+                    onNavigate(projectPath(branched.id));
                   });
                 }}
                 onClose={() => {
@@ -1824,16 +1838,16 @@ export default function App() {
                 }}
                 onCreateBlock={async (input) => {
                   await runAction(async () => {
-                    const created = await createBlockApi(sessionId, activeProject.id, input);
+                    const created = await createBlockApi(activeProject.id, input);
                     setEditorTarget({ type: 'block', id: created.id });
                     setActiveTransitionId(null);
                     if (created.kind === 'activity') {
-                      await patchSessionState(sessionId, {
+                      await patchSessionState(projectId, {
                         selectedNodes: [...session.selectedNodes, `blk:${created.id}`],
                         activeBlockId: created.id,
                       });
                     } else {
-                      await patchSessionState(sessionId, { activeBlockId: created.id });
+                      await patchSessionState(projectId, { activeBlockId: created.id });
                     }
                     showToast(
                       created.kind === 'transition' ? 'Transition added' : 'Activity added'
@@ -1842,13 +1856,13 @@ export default function App() {
                 }}
                 onUpdateBlock={async (blockId, patch) => {
                   await runAction(async () => {
-                    await updateBlockApi(sessionId, blockId, patch);
+                    await updateBlockApi(projectId, blockId, patch);
                     showToast('Saved changes');
                   });
                 }}
                 onDeleteBlock={async (blockId) => {
                   await runAction(async () => {
-                    await deleteBlockApi(sessionId, blockId);
+                    await deleteBlockApi(projectId, blockId);
                     setEditorTarget(null);
                     if (activeTransitionId === blockId) {
                       setActiveTransitionId(null);
@@ -1860,14 +1874,14 @@ export default function App() {
                   await runAction(async () => {
                     if (applyToAllDays) {
                       for (const d of activeProject.dates) {
-                        await upsertHotelApi(sessionId, activeProject.id, {
+                        await upsertHotelApi(activeProject.id, {
                           ...input,
                           localDate: d,
                         });
                       }
                       showToast(`Applied ${input.name} to all ${activeProject.dates.length} days`);
                     } else {
-                      const saved = await upsertHotelApi(sessionId, activeProject.id, input);
+                      const saved = await upsertHotelApi(activeProject.id, input);
                       setEditorTarget({ type: 'hotel', id: saved.id });
                       showToast(`Saved ${input.slot} hotel: ${saved.name}`);
                     }
@@ -1875,7 +1889,7 @@ export default function App() {
                 }}
                 onDeleteHotel={async (hotelId) => {
                   await runAction(async () => {
-                    await deleteHotelApi(sessionId, hotelId);
+                    await deleteHotelApi(projectId, hotelId);
                     setEditorTarget(null);
                     showToast('Hotel removed');
                   });
@@ -1959,7 +1973,6 @@ export default function App() {
           }`}
         >
           <MapPanel
-            sessionId={sessionId}
             project={
               previewVersion
                 ? { ...activeProject, ...previewVersion.snapshot.project }
@@ -1989,20 +2002,17 @@ export default function App() {
       {showProjectSettings && (
         <ProjectSettingsModal
           project={activeProject}
-          projectsCount={projects.length}
           onUpdateProject={async (patch) =>
             runAction(async () => {
-              await updateProjectApi(sessionId, activeProject.id, patch);
+              await updateProjectApi(activeProject.id, patch);
               showToast('Project settings updated');
             })
           }
           onDeleteProject={async () =>
             runAction(async () => {
-              await deleteProjectApi(sessionId, activeProject.id);
-              setEditorTarget(null);
-              setEditorDrawerOpen(false);
-              setShowProjectSettings(false);
-              showToast('Project deleted');
+              await deleteProjectApi(activeProject.id);
+              forgetProject(activeProject.id);
+              onNavigate('/');
             })
           }
           onClose={() => setShowProjectSettings(false)}
@@ -2011,10 +2021,9 @@ export default function App() {
 
       {showMcpModal && (
         <McpConnectModal
-          sessionId={sessionId}
+          sessionId={sessionKey}
           activeProject={activeProject}
           onClose={() => setShowMcpModal(false)}
-          onSwitchSession={handleSwitchSession}
         />
       )}
 
@@ -2025,4 +2034,64 @@ export default function App() {
       )}
     </div>
   );
+}
+
+export default function App() {
+  const [path, setPath] = useState(() => window.location.pathname + window.location.search);
+  const legacyKey = useMemo(
+    () => new URLSearchParams(window.location.search).get('session'),
+    []
+  );
+
+  useEffect(() => {
+    const onPop = () => setPath(window.location.pathname + window.location.search);
+    window.addEventListener('popstate', onPop);
+    return () => window.removeEventListener('popstate', onPop);
+  }, []);
+
+  const navigate = useCallback((to: string, replace = false) => {
+    if (replace) window.history.replaceState({}, '', to);
+    else window.history.pushState({}, '', to);
+    setPath(window.location.pathname + window.location.search);
+  }, []);
+
+  // Old `/?session=<key>` links: swap for a project URL + brand-new session, delete the old key.
+  const [legacyState, setLegacyState] = useState<'idle' | 'working' | 'failed'>(
+    legacyKey ? 'working' : 'idle'
+  );
+  useEffect(() => {
+    if (!legacyKey) return;
+    let cancelled = false;
+    (async () => {
+      try {
+        const tz = Intl.DateTimeFormat().resolvedOptions().timeZone || undefined;
+        const res = await claimLegacySession(legacyKey, tz);
+        for (const p of res.projects) rememberProject(p, false);
+        if (!cancelled) navigate(projectPath(res.projectId), true);
+      } catch {
+        if (!cancelled) {
+          setLegacyState('failed');
+          navigate('/', true);
+        }
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [legacyKey, navigate]);
+
+  const projectId = getProjectIdFromLocation();
+  if (legacyKey && legacyState === 'working' && !projectId) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-slate-50 text-slate-600 text-sm">
+        <div className="flex items-center gap-2.5">
+          <TripCanvasIcon className="w-6 h-6 shrink-0" />
+          <span>Migrating your old TripCanvas link…</span>
+        </div>
+      </div>
+    );
+  }
+  void path;
+  if (projectId) return <ProjectView key={projectId} projectId={projectId} onNavigate={navigate} />;
+  return <Landing onNavigate={navigate} legacyFailed={legacyState === 'failed'} />;
 }

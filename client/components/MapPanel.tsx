@@ -145,7 +145,6 @@ export interface ActiveTransitionHighlight {
 }
 
 interface MapPanelProps {
-  sessionId: string;
   project: Project;
   blocks: TripBlock[];
   hotels: DayHotel[];
@@ -244,7 +243,6 @@ function buildCurvedArrowSegment(
 }
 
 export const MapPanel: React.FC<MapPanelProps> = ({
-  sessionId,
   project,
   blocks,
   hotels,
@@ -269,8 +267,6 @@ export const MapPanel: React.FC<MapPanelProps> = ({
 
   const onUpdateRef = useRef(onUpdateSelectedNodes);
   onUpdateRef.current = onUpdateSelectedNodes;
-  const sessionIdRef = useRef(sessionId);
-  sessionIdRef.current = sessionId;
   const projectIdRef = useRef(project.id);
   projectIdRef.current = project.id;
   const readOnlyRef = useRef(readOnly);
@@ -369,7 +365,7 @@ export const MapPanel: React.FC<MapPanelProps> = ({
     return () => {
       cancelActiveDrawGesture();
     };
-  }, [drawMode, readOnly, project.id, sessionId, cancelActiveDrawGesture]);
+  }, [drawMode, readOnly, project.id, cancelActiveDrawGesture]);
 
   // Attach native non-passive wheel listener to drawing overlay so zooming works without browser warnings
   useEffect(() => {
@@ -825,11 +821,9 @@ export const MapPanel: React.FC<MapPanelProps> = ({
 
     const uploadSeq = ++snapshotUploadSeqRef.current;
     setSnapshotSyncStatus('syncing');
-    const targetSessionId = sessionIdRef.current;
     const targetProjectId = projectIdRef.current;
 
-    void uploadMapSnapshotApi(targetSessionId, {
-      projectId: targetProjectId,
+    void uploadMapSnapshotApi(targetProjectId, {
       imageBase64: dataUrl,
       width: finalW,
       height: finalH,
@@ -888,7 +882,7 @@ export const MapPanel: React.FC<MapPanelProps> = ({
       return;
     }
 
-    fetchMapSnapshotMetaApi(sessionId, project.id)
+    fetchMapSnapshotMetaApi(project.id)
       .then((meta) => {
         if (reqId !== restoreReqIdRef.current) return;
         const restored =
@@ -912,7 +906,7 @@ export const MapPanel: React.FC<MapPanelProps> = ({
         if (reqId !== restoreReqIdRef.current) return;
         drawingsReadyRef.current = true;
       });
-  }, [sessionId, project.id, readOnly, scheduleSnapshotSync]);
+  }, [project.id, readOnly, scheduleSnapshotSync]);
 
   // Initialize Leaflet map once with free OpenFreeMap Liberty vector tiles via MapLibre GL
   useEffect(() => {
