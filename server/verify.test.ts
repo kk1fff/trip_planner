@@ -173,7 +173,6 @@ test('Hotel timezone boundary policies (follow-tz vs pin-local)', () => {
 test('Multi-day Transition endpoints resolve to each day’s Start/End hotels instead of leaking across days', () => {
   const project: Project = {
     id: 'proj_1',
-    sessionId: 'sess_test',
     name: 'Tokyo to Kyoto',
     description: '',
     homeTimezone: 'Asia/Tokyo',
@@ -401,533 +400,334 @@ test('Version diff engine tracks added, modified, and removed blocks/hotels accu
   );
 });
 
-test('Session map snapshots persist per-project drawings, enforce PNG/JPEG/size validation, cascade on delete, and serve MCP get_map_snapshot', async () => {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tripcanvas-snapshot-test-'));
+type ToolText = { content: Array<{ type: string; text?: string }> };
+const firstText = (r: unknown): string => (r as ToolText).content[0]?.text ?? '';
+
+test('Project-first model: sessions are bound to one project; MCP works with or without a session; MCP never extends session life', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tripcanvas-project-first-test-'));
   const prevDataDir = process.env.DATA_DIR;
   process.env.DATA_DIR = tmpDir;
 
   const dbMod = await import('./db.js');
   const mcpMod = await import('./mcp.js');
+  const { DatabaseSync } = await import('node:sqlite');
   const { Client } = await import('@modelcontextprotocol/sdk/client/index.js');
   const { InMemoryTransport } = await import('@modelcontextprotocol/sdk/inMemory.js');
+  const raw = new DatabaseSync(path.join(tmpDir, 'trip_planner.db'));
+
+  const connect = async (scope?: { sessionId?: string; projectId?: string }) => {
+    const server = mcpMod.createTripPlannerMcpServer(scope);
+    const client = new Client({ name: 'verify-test', version: '1.0.0' });
+    const [cT, sT] = InMemoryTransport.createLinkedPair();
+    await Promise.all([server.connect(sT), client.connect(cT)]);
+    return { client, close: () => Promise.all([client.close(), server.close()]) };
+  };
 
   try {
-    const sessA = dbMod.ensureSession('sess_map_alpha');
-    const sessB = dbMod.ensureSession('sess_map_beta');
-    const projA1 = sessA.activeProjectId;
-    const projA2 = dbMod.createProject(sessA.sessionId, {
-      name: 'Kyoto Extension',
-      switchTo: false,
-    }).id;
+    const projA1 = dbMod.createProject({ name: 'Tokyo' }).id;
+    const projA2 = dbMod.createProject({ name: 'Kyoto Extension' }).id;
+    assert.match(projA1, /^[0-9a-f-]{36}$/); // real UUIDs
 
-    assert.equal(dbMod.getSessionMapSnapshot(sessA.sessionId, projA1), null);
+    const sessA = dbMod.createSession(projA1);
+    const sessB = dbMod.createSession(projA2);
+    assert.equal(sessA.projectId, projA1);
+    assert.equal(dbMod.getSession(sessA.sessionId)?.projectId, projA1);
+    assert.equal(dbMod.getSession('sess_does_not_exist'), null);
+    assert.equal(dbMod.getSessionMapSnapshot(sessA.sessionId), null);
 
-    // 1x1 transparent PNG base64
+    // Several sessions can share one project
+    const sessA2 = dbMod.createSession(projA1);
+    assert.notEqual(sessA2.sessionId, sessA.sessionId);
+    assert.equal(dbMod.listProjectSessions(projA1).length, 2);
+
+    // ---- map snapshots (per session) ----
     const tinyPngB64 =
       'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
-
-    const saved = dbMod.upsertSessionMapSnapshot(sessA.sessionId, {
-      projectId: projA1,
-      imageBase64: `data:image/png;base64,${tinyPngB64}`,
+    const baseSnap = {
       width: 800,
       height: 600,
       zoom: 13,
       center: { lat: 35.6812, lng: 139.7671 },
       bounds: { north: 35.75, south: 35.61, east: 139.85, west: 139.68 },
+    };
+
+    const saved = dbMod.upsertSessionMapSnapshot(sessA.sessionId, {
+      ...baseSnap,
+      imageBase64: `data:image/png;base64,${tinyPngB64}`,
       drawings: [
-        {
-          id: 'stroke_valid',
-          color: '#2563eb',
-          points: [
-            [35.6812, 139.7671],
-            [35.6912, 139.7771],
-            [999, 999], // out-of-range point must be stripped
-          ],
-        },
-        {
-          id: 'stroke_bad_color',
-          color: 'javascript:alert(1)',
-          points: [
-            [35.68, 139.76],
-            [35.69, 139.77],
-          ],
-        },
-        {
-          id: 'stroke_single_pt_dropped',
-          color: '#ef4444',
-          points: [[35.68, 139.76]],
-        },
+        { id: 'stroke_valid', color: '#2563eb', points: [[35.6812, 139.7671], [35.6912, 139.7771], [999, 999]] },
+        { id: 'stroke_bad_color', color: 'javascript:alert(1)', points: [[35.68, 139.76], [35.69, 139.77]] },
+        { id: 'stroke_single_pt_dropped', color: '#ef4444', points: [[35.68, 139.76]] },
       ],
     });
-
+    assert.equal(saved.projectId, projA1);
     assert.equal(saved.imageBase64, tinyPngB64);
     assert.equal(saved.drawings.length, 2);
-    assert.equal(saved.drawings[0].id, 'stroke_valid');
     assert.equal(saved.drawings[0].points.length, 2);
-    assert.equal(saved.drawings[1].color, '#ef4444'); // sanitized fallback
+    assert.equal(saved.drawings[1].color, '#ef4444');
 
-    // Per-project snapshot isolation within same session (also verifies JPEG snapshot support!)
     const tinyJpegB64 = Buffer.from([
       0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01, 0xff, 0xd9,
     ]).toString('base64');
-
-    const savedA2 = dbMod.upsertSessionMapSnapshot(sessA.sessionId, {
-      projectId: projA2,
+    const savedB = dbMod.upsertSessionMapSnapshot(sessB.sessionId, {
+      ...baseSnap,
       imageBase64: `data:image/jpeg;base64,${tinyJpegB64}`,
-      width: 640,
-      height: 480,
-      zoom: 11,
-      center: { lat: 35.0116, lng: 135.7681 },
-      bounds: { north: 35.08, south: 34.95, east: 135.85, west: 135.7 },
-      drawings: [
-        {
-          id: 'kyoto_stroke',
-          color: '#d97706',
-          points: [
-            [35.01, 135.76],
-            [35.02, 135.77],
-          ],
-        },
-      ],
+      drawings: [{ id: 'kyoto_stroke', color: '#d97706', points: [[35.01, 135.76], [35.02, 135.77]] }],
     });
-    assert.equal(savedA2.mimeType, 'image/jpeg');
+    assert.equal(savedB.mimeType, 'image/jpeg');
+    assert.equal(dbMod.getSessionMapSnapshot(sessA.sessionId)?.drawings.length, 2);
+    assert.equal(dbMod.getSessionMapSnapshot(sessB.sessionId)?.drawings[0].id, 'kyoto_stroke');
+    // A second session on the same project has its own (empty) drawings
+    assert.equal(dbMod.getSessionMapSnapshot(sessA2.sessionId), null);
 
-    const fetchedA1 = dbMod.getSessionMapSnapshot(sessA.sessionId, projA1);
-    const fetchedA2 = dbMod.getSessionMapSnapshot(sessA.sessionId, projA2);
-    assert.ok(fetchedA1 && fetchedA2);
-    assert.equal(fetchedA1.mimeType, 'image/png');
-    assert.equal(fetchedA2.mimeType, 'image/jpeg');
-    assert.equal(fetchedA1.drawings.length, 2);
-    assert.equal(fetchedA2.drawings.length, 1);
-    assert.equal(fetchedA2.drawings[0].id, 'kyoto_stroke');
-    assert.equal(dbMod.getSessionMapSnapshot(sessB.sessionId), null);
+    assert.throws(
+      () => dbMod.upsertSessionMapSnapshot(sessA.sessionId, { ...baseSnap, imageBase64: Buffer.from('not-a-png-file').toString('base64'), drawings: [] }),
+      /Invalid or oversized PNG\/JPEG snapshot payload/
+    );
+    assert.throws(
+      () => dbMod.upsertSessionMapSnapshot(sessA.sessionId, { ...baseSnap, imageBase64: `${tinyPngB64}${'A'.repeat(4_000_000)}`, drawings: [] }),
+      /Invalid or oversized PNG\/JPEG snapshot payload/
+    );
+    assert.throws(
+      () => dbMod.upsertSessionMapSnapshot(sessA.sessionId, { ...baseSnap, imageBase64: tinyPngB64, center: { lat: null as unknown as number, lng: 139.76 }, drawings: [] }),
+      /Invalid center\.lat/
+    );
+    assert.throws(
+      () => dbMod.upsertSessionMapSnapshot('sess_nope', { ...baseSnap, imageBase64: tinyPngB64, drawings: [] }),
+      /Session not found or expired/
+    );
 
-    // MCP end-to-end verification of get_active_context & get_map_snapshot
-    const mcpServer = mcpMod.createTripPlannerMcpServer(sessA.sessionId);
-    const mcpClient = new Client({ name: 'verify-test', version: '1.0.0' });
-    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
-    await Promise.all([mcpServer.connect(serverTransport), mcpClient.connect(clientTransport)]);
+    // ---- selection is validated against the session's own project and pruned on delete ----
+    const blkA = dbMod.createBlock({
+      projectId: projA1,
+      kind: 'activity',
+      startUtc: zonedLocalToUtcMs('2026-05-14', 540, 'Asia/Tokyo'),
+      endUtc: zonedLocalToUtcMs('2026-05-14', 660, 'Asia/Tokyo'),
+      topic: 'Tokyo Seed Stop',
+    });
+    const blkOther = dbMod.createBlock({
+      projectId: projA2,
+      kind: 'activity',
+      startUtc: zonedLocalToUtcMs('2026-05-14', 540, 'Asia/Tokyo'),
+      endUtc: zonedLocalToUtcMs('2026-05-14', 660, 'Asia/Tokyo'),
+      topic: 'Kyoto Seed Stop',
+    });
+    const hotelA = dbMod.upsertDayHotel({
+      projectId: projA1,
+      slot: 'start',
+      localDate: '2026-05-14',
+      localTimezone: 'Asia/Tokyo',
+      localTime: '08:30',
+      name: 'Tokyo Seed Hotel',
+    });
+    const upd = dbMod.updateSessionState(sessA.sessionId, {
+      selectedNodes: [`blk:${blkA.id}`, `blk:${blkOther.id}`, `hotel:${hotelA.id}`],
+      activeBlockId: blkA.id,
+    });
+    assert.deepEqual(upd.selectedNodes, [`blk:${blkA.id}`, `hotel:${hotelA.id}`]);
+    assert.throws(
+      () => dbMod.updateSessionState(sessA.sessionId, { activeBlockId: blkOther.id }),
+      /does not belong to this project/
+    );
+    dbMod.updateSessionState(sessA2.sessionId, { selectedNodes: [`blk:${blkA.id}`] });
 
-    const ctxRes = await mcpClient.callTool({ name: 'get_active_context', arguments: {} });
-    const ctxText = (ctxRes.content as Array<{ type: string; text?: string }>)[0]?.text ?? '{}';
-    const ctxJson = JSON.parse(ctxText) as {
-      mapSnapshot?: { available: boolean; drawingCount: number; hint: string };
-    };
-    assert.equal(ctxJson.mapSnapshot?.available, true);
-    assert.equal(ctxJson.mapSnapshot?.drawingCount, 2);
-    assert.match(ctxJson.mapSnapshot?.hint ?? '', /get_map_snapshot/);
-
-    const snapRes = await mcpClient.callTool({ name: 'get_map_snapshot', arguments: {} });
-    const parts = snapRes.content as Array<{
-      type: string;
-      mimeType?: string;
-      data?: string;
-      text?: string;
-    }>;
-    assert.equal(parts.length, 2);
-    assert.equal(parts[0].type, 'image');
-    assert.equal(parts[0].mimeType, 'image/png');
-    assert.equal(parts[0].data, tinyPngB64);
-    const snapMeta = JSON.parse(parts[1].text ?? '{}') as {
-      projectId: string;
-      drawingCount: number;
-      drawingsBoundingBox: { north: number; south: number; east: number; west: number } | null;
-      visibleStopsInViewport: unknown[];
-      collaborationNote: string;
-    };
-    assert.equal(snapMeta.projectId, projA1);
-    assert.equal(snapMeta.drawingCount, 2);
-    assert.ok(snapMeta.drawingsBoundingBox);
-    assert.ok(Array.isArray(snapMeta.visibleStopsInViewport));
-    assert.match(snapMeta.collaborationNote, /interactive/i);
-
-    await Promise.all([mcpClient.close(), mcpServer.close()]);
-
-    // Verify Session-Scoped mode strictly limits agent to the active project (hides projA2)
+    // ---- MCP in SESSION mode: project implied, user context visible ----
     {
-      const sessServer = mcpMod.createTripPlannerMcpServer({ sessionId: sessA.sessionId });
-      const sessClient = new Client({ name: 'verify-session-scope', version: '1.0.0' });
-      const [cT, sT] = InMemoryTransport.createLinkedPair();
-      await Promise.all([sessServer.connect(sT), sessClient.connect(cT)]);
+      const c = await connect({ sessionId: sessA.sessionId });
+      const info = JSON.parse(firstText(await c.client.callTool({ name: 'get_session_info', arguments: {} }))) as {
+        connectionScope: string;
+        resolved: { mode: string; projectId: string; sessionId: string };
+      };
+      assert.equal(info.connectionScope, 'session');
+      assert.equal(info.resolved.projectId, projA1);
+      assert.equal(info.resolved.sessionId, sessA.sessionId);
 
-      const infoRes = await sessClient.callTool({ name: 'get_session_info', arguments: {} });
-      const infoJson = JSON.parse(
-        (infoRes.content as Array<{ type: string; text?: string }>)[0]?.text ?? '{}'
-      ) as { mode: string; scopedSessionId: string; scopedProjectId: string | null };
-      assert.equal(infoJson.mode, 'session-active-project');
-      assert.equal(infoJson.scopedSessionId, sessA.sessionId);
-      assert.equal(infoJson.scopedProjectId, null);
+      const ctxJson = JSON.parse(firstText(await c.client.callTool({ name: 'get_active_context', arguments: {} }))) as {
+        mode: string;
+        orderedSelectedNodes: Array<{ nodeKey: string }>;
+        activeBlock: { id: string } | null;
+        mapSnapshot?: { available: boolean; drawingCount: number; hint: string };
+      };
+      assert.equal(ctxJson.mode, 'session');
+      assert.deepEqual(ctxJson.orderedSelectedNodes.map((n) => n.nodeKey), [`blk:${blkA.id}`, `hotel:${hotelA.id}`]);
+      assert.equal(ctxJson.activeBlock?.id, blkA.id);
+      assert.equal(ctxJson.mapSnapshot?.available, true);
+      assert.equal(ctxJson.mapSnapshot?.drawingCount, 2);
+      assert.match(ctxJson.mapSnapshot?.hint ?? '', /get_map_snapshot/);
 
-      const listRes = await sessClient.callTool({ name: 'list_projects', arguments: {} });
-      const listJson = JSON.parse(
-        (listRes.content as Array<{ type: string; text?: string }>)[0]?.text ?? '{}'
-      ) as { projects: Array<{ id: string }> };
-      assert.equal(listJson.projects.length, 1);
-      assert.equal(listJson.projects[0].id, projA1);
+      const parts = (await c.client.callTool({ name: 'get_map_snapshot', arguments: {} })).content as Array<{
+        type: string;
+        mimeType?: string;
+        data?: string;
+        text?: string;
+      }>;
+      assert.equal(parts.length, 2);
+      assert.equal(parts[0].type, 'image');
+      assert.equal(parts[0].mimeType, 'image/png');
+      const snapMeta = JSON.parse(parts[1].text ?? '{}') as { projectId: string; drawingCount: number };
+      assert.equal(snapMeta.projectId, projA1);
+      assert.equal(snapMeta.drawingCount, 2);
 
-      // Attempting to read inactive projA2 while session is on projA1 must be rejected
-      const otherPlanRes = await sessClient.callTool({
-        name: 'get_project_plan',
-        arguments: { projectId: projA2 },
-      });
-      const otherPlanText =
-        (otherPlanRes.content as Array<{ type: string; text?: string }>)[0]?.text ?? '';
-      assert.match(otherPlanText, /limited to the project the user is currently working on/i);
-
-      // switch_project & create_project must be rejected
-      const switchRes = await sessClient.callTool({
-        name: 'switch_project',
-        arguments: { projectId: projA2 },
-      });
+      // other project via explicit arg is rejected; removed/disabled tools are gone/disabled
       assert.match(
-        (switchRes.content as Array<{ type: string; text?: string }>)[0]?.text ?? '',
-        /Switching projects is disabled/i
+        firstText(await c.client.callTool({ name: 'get_project_plan', arguments: { projectId: projA2 } })),
+        /belongs to a different project/i
       );
-      const createProjRes = await sessClient.callTool({
-        name: 'create_project',
-        arguments: { name: 'Unauthorized Trip' },
-      });
       assert.match(
-        (createProjRes.content as Array<{ type: string; text?: string }>)[0]?.text ?? '',
+        firstText(await c.client.callTool({ name: 'create_project', arguments: { name: 'Nope' } })),
         /Creating new projects is disabled/i
       );
-
-      // Malformed projectId parameter must be explicitly rejected, never silently ignored
-      const badProjArg = await sessClient.callTool({
-        name: 'get_project_plan',
-        arguments: { projectId: '!!!' },
-      });
+      const tools = (await c.client.listTools()).tools.map((t) => t.name);
+      assert.ok(!tools.includes('list_projects'));
+      assert.ok(!tools.includes('switch_project'));
       assert.match(
-        (badProjArg.content as Array<{ type: string; text?: string }>)[0]?.text ?? '',
+        firstText(await c.client.callTool({ name: 'get_project_plan', arguments: { projectId: '!!!' } })),
         /Invalid projectId format/i
       );
 
-      await Promise.all([sessClient.close(), sessServer.close()]);
+      // Session mode via tool parameter on an unscoped connection
+      const u = await connect();
+      const viaParam = JSON.parse(firstText(await u.client.callTool({ name: 'get_project_plan', arguments: { sessionId: sessA.sessionId } }))) as { mode: string; projectId: string };
+      assert.equal(viaParam.mode, 'session');
+      assert.equal(viaParam.projectId, projA1);
+      assert.match(firstText(await u.client.callTool({ name: 'get_project_plan', arguments: {} })), /Missing sessionId or projectId/);
+      await u.close();
+      await c.close();
     }
 
-    // Verify Project-Direct Mode works WITHOUT sessionId, blocks sessionId oracle, and isolates cross-project blocks/hotels
+    // ---- MCP in PROJECT mode: full access, no user context ----
     {
-      const seededA1Block = dbMod.createBlock({
-        projectId: projA1,
-        kind: 'activity',
-        startUtc: zonedLocalToUtcMs('2026-05-14', 540, 'Asia/Tokyo'),
-        endUtc: zonedLocalToUtcMs('2026-05-14', 660, 'Asia/Tokyo'),
-        topic: 'Tokyo Seed Stop',
-      });
-      const seededA1Hotel = dbMod.upsertDayHotel({
-        projectId: projA1,
-        slot: 'start',
-        localDate: '2026-05-14',
-        localTimezone: 'Asia/Tokyo',
-        localTime: '08:30',
-        name: 'Tokyo Seed Hotel',
-      });
-      const projA1Versions = dbMod.listProjectVersions(projA1);
-      const projA1BlockId = seededA1Block.id;
-      const projA1HotelId = seededA1Hotel.id;
-
-      const projServer = mcpMod.createTripPlannerMcpServer({ projectId: projA2 });
-      const projClient = new Client({ name: 'verify-project-direct', version: '1.0.0' });
-      const [cT, sT] = InMemoryTransport.createLinkedPair();
-      await Promise.all([projServer.connect(sT), projClient.connect(cT)]);
-
-      const infoRes = await projClient.callTool({ name: 'get_session_info', arguments: {} });
-      const infoJson = JSON.parse(
-        (infoRes.content as Array<{ type: string; text?: string }>)[0]?.text ?? '{}'
-      ) as { mode: string; scopedProjectId: string; scopedSessionId: string | null };
-      assert.equal(infoJson.mode, 'project-direct');
-      assert.equal(infoJson.scopedProjectId, projA2);
-      assert.equal(infoJson.scopedSessionId, null);
-
-      const planRes = await projClient.callTool({ name: 'get_project_plan', arguments: {} });
-      const planText = (planRes.content as Array<{ type: string; text?: string }>)[0]?.text ?? '{}';
-      const planJson = JSON.parse(planText) as {
+      const c = await connect({ projectId: projA1 });
+      const plan = JSON.parse(firstText(await c.client.callTool({ name: 'get_project_plan', arguments: {} }))) as {
         mode: string;
         projectId: string;
         sessionId?: string;
-        project: { id: string; sessionId?: string };
-        mapSnapshot?: { available: boolean; drawingCount: number };
+        userContext: null;
+        blocks: Array<{ id: string }>;
+        mapSnapshot?: { available: boolean };
       };
-      assert.equal(planJson.mode, 'project-direct');
-      assert.equal(planJson.projectId, projA2);
-      assert.equal(planJson.sessionId, undefined);
-      assert.equal(planJson.project.sessionId, undefined);
-      assert.equal(planJson.mapSnapshot?.available, true);
-      assert.equal(planJson.mapSnapshot?.drawingCount, 1);
+      assert.equal(plan.mode, 'project');
+      assert.equal(plan.projectId, projA1);
+      assert.equal(plan.sessionId, undefined);
+      assert.equal(plan.userContext, null);
+      assert.equal(plan.blocks.length, 1);
+      assert.equal(plan.mapSnapshot?.available, false); // no user session => no drawings
 
-      // Passing ANY sessionId (even the real owner!) in pure Project-Direct mode is uniformly rejected (no oracle)
-      const oracleRes = await projClient.callTool({
-        name: 'get_project_plan',
-        arguments: { sessionId: sessA.sessionId },
-      });
+      const ctxJson = JSON.parse(firstText(await c.client.callTool({ name: 'get_active_context', arguments: {} }))) as {
+        orderedSelectedNodes: unknown[];
+        activeBlock: unknown;
+        note?: string;
+      };
+      assert.deepEqual(ctxJson.orderedSelectedNodes, []);
+      assert.equal(ctxJson.activeBlock, null);
+      assert.match(ctxJson.note ?? '', /no user session/i);
+
       assert.match(
-        (oracleRes.content as Array<{ type: string; text?: string }>)[0]?.text ?? '',
-        /sessionId parameter is not accepted in Project-Direct mode/i
+        firstText(await c.client.callTool({ name: 'get_map_snapshot', arguments: {} })),
+        /needs a user session/i
       );
 
-      // Session context resource is disabled in pure Project-Direct mode
-      const resRead = await projClient.readResource({
-        uri: `trip://sessions/${sessA.sessionId}/context`,
-      });
-      assert.match(
-        String((resRead.contents[0] as { text?: string })?.text ?? ''),
-        /disabled in Project-Direct mode/i
-      );
-
-      // Cross-project block/hotel/version mutations must be rejected
-      if (projA1BlockId) {
-        const augDenied = await projClient.callTool({
-          name: 'augment_block',
-          arguments: { blockId: projA1BlockId, topic: 'Hacked' },
-        });
-        assert.match(
-          (augDenied.content as Array<{ type: string; text?: string }>)[0]?.text ?? '',
-          /does not belong to the accessible project/i
-        );
-        const delDenied = await projClient.callTool({
-          name: 'delete_block',
-          arguments: { blockId: projA1BlockId },
-        });
-        assert.match(
-          (delDenied.content as Array<{ type: string; text?: string }>)[0]?.text ?? '',
-          /not found in project/i
-        );
-      }
-      if (projA1HotelId) {
-        const htlDenied = await projClient.callTool({
-          name: 'remove_day_hotel',
-          arguments: { hotelId: projA1HotelId },
-        });
-        assert.match(
-          (htlDenied.content as Array<{ type: string; text?: string }>)[0]?.text ?? '',
-          /not found in project/i
-        );
-      }
-      if (projA1Versions[0]) {
-        const verDenied = await projClient.callTool({
-          name: 'restore_project_version',
-          arguments: { versionId: projA1Versions[0].id },
-        });
-        assert.match(
-          (verDenied.content as Array<{ type: string; text?: string }>)[0]?.text ?? '',
-          /not found for project/i
-        );
-      }
-
-      // Can create block & read map snapshot directly on projA2 without sessionId
-      const createdRes = await projClient.callTool({
-        name: 'create_block',
-        arguments: {
-          date: '2026-05-14',
-          startTime: '10:00',
-          endTime: '11:30',
-          topic: 'Kiyomizu-dera',
-          location: 'Kyoto',
-        },
-      });
-      const createdJson = JSON.parse(
-        (createdRes.content as Array<{ type: string; text?: string }>)[0]?.text ?? '{}'
+      // can write, and the write is visible
+      const created = JSON.parse(
+        firstText(
+          await c.client.callTool({
+            name: 'create_block',
+            arguments: { date: '2026-05-14', startTime: '13:00', endTime: '14:00', topic: 'Lunch', location: 'Tokyo' },
+          })
+        )
       ) as { created?: { id: string; topic: string }; sessionId?: string };
-      assert.equal(createdJson.created?.topic, 'Kiyomizu-dera');
-      assert.equal(createdJson.sessionId, undefined);
+      assert.equal(created.created?.topic, 'Lunch');
+      assert.equal(created.sessionId, undefined);
+      assert.equal(dbMod.listBlocks(projA1).length, 2);
 
-      // Session-scoped server on sessA (active=projA1) must NOT be able to mutate projA2's newly created block
-      if (createdJson.created?.id) {
-        const sessServer2 = mcpMod.createTripPlannerMcpServer({ sessionId: sessA.sessionId });
-        const sessClient2 = new Client({ name: 'verify-cross-proj-block', version: '1.0.0' });
-        const [c2, s2] = InMemoryTransport.createLinkedPair();
-        await Promise.all([sessServer2.connect(s2), sessClient2.connect(c2)]);
-        const crossDel = await sessClient2.callTool({
-          name: 'delete_block',
-          arguments: { blockId: createdJson.created.id },
-        });
-        assert.match(
-          (crossDel.content as Array<{ type: string; text?: string }>)[0]?.text ?? '',
-          /not found in project/i
-        );
-        await Promise.all([sessClient2.close(), sessServer2.close()]);
-      }
-
-      const directSnapRes = await projClient.callTool({
-        name: 'get_map_snapshot',
-        arguments: {},
-      });
-      const directParts = directSnapRes.content as Array<{
-        type: string;
-        mimeType?: string;
-        text?: string;
-      }>;
-      assert.equal(directParts.length, 2);
-      assert.equal(directParts[0].type, 'image');
-      assert.equal(directParts[0].mimeType, 'image/jpeg');
-      const directMeta = JSON.parse(directParts[1].text ?? '{}') as { mimeType?: string };
-      assert.equal(directMeta.mimeType, 'image/jpeg');
-      assert.match(directParts[1].text ?? '', /kyoto_stroke/);
-
-      // Cannot target projA1 from projA2-scoped server
-      const deniedRes = await projClient.callTool({
-        name: 'get_project_plan',
-        arguments: { projectId: projA1 },
-      });
+      // cannot reach another project, or another project's rows
       assert.match(
-        (deniedRes.content as Array<{ type: string; text?: string }>)[0]?.text ?? '',
+        firstText(await c.client.callTool({ name: 'get_project_plan', arguments: { projectId: projA2 } })),
         /scoped to project/i
       );
-
-      // Verify Undo & Redo version actions on projA2
-      const vers = dbMod.listProjectVersions(projA2);
-      assert.ok(vers.length >= 2);
-      const oldestVer = vers[vers.length - 1];
-      const latestBeforeUndo = vers[0];
-      const undoRes = dbMod.restoreProjectVersion(projA2, oldestVer.id, 'user', 'undo');
-      assert.equal(undoRes.newVersion.action, 'undo');
-      assert.match(undoRes.newVersion.summary, /^Undid to v/);
-      const redoRes = dbMod.restoreProjectVersion(projA2, latestBeforeUndo.id, 'user', 'redo');
-      assert.equal(redoRes.newVersion.action, 'redo');
-      assert.match(redoRes.newVersion.summary, /^Redid to v/);
-
-      await Promise.all([projClient.close(), projServer.close()]);
-    }
-
-    // Malformed scope params must never downgrade to unscoped mode
-    {
-      const badScopeServer = mcpMod.createTripPlannerMcpServer({ projectId: '!!!' });
-      const badScopeClient = new Client({ name: 'verify-bad-scope', version: '1.0.0' });
-      const [cT, sT] = InMemoryTransport.createLinkedPair();
-      await Promise.all([badScopeServer.connect(sT), badScopeClient.connect(cT)]);
-
-      const res = await badScopeClient.callTool({
-        name: 'get_project_plan',
-        arguments: { projectId: projA2 },
-      });
       assert.match(
-        (res.content as Array<{ type: string; text?: string }>)[0]?.text ?? '',
-        /Invalid project scope parameter format/i
+        firstText(await c.client.callTool({ name: 'augment_block', arguments: { blockId: blkOther.id, topic: 'Hacked' } })),
+        /does not belong to the accessible project/i
       );
-      await Promise.all([badScopeClient.close(), badScopeServer.close()]);
-    }
-
-    // Dual scope { sessionId, projectId } enforces ownership match
-    {
-      const mismatchServer = mcpMod.createTripPlannerMcpServer({
-        sessionId: sessB.sessionId,
-        projectId: projA2,
-      });
-      const mismatchClient = new Client({ name: 'verify-dual-mismatch', version: '1.0.0' });
-      const [cT, sT] = InMemoryTransport.createLinkedPair();
-      await Promise.all([mismatchServer.connect(sT), mismatchClient.connect(cT)]);
-
-      const res = await mismatchClient.callTool({ name: 'get_project_plan', arguments: {} });
       assert.match(
-        (res.content as Array<{ type: string; text?: string }>)[0]?.text ?? '',
-        /does not belong to session/i
+        firstText(await c.client.callTool({ name: 'delete_block', arguments: { blockId: blkOther.id } })),
+        /not found in project/i
       );
-      await Promise.all([mismatchClient.close(), mismatchServer.close()]);
+      await c.close();
     }
 
-    // Unscoped server also supports passing projectId directly without sessionId
+    // malformed scope never downgrades; session+project mismatch rejected; unknown session rejected
     {
-      const unscopedServer = mcpMod.createTripPlannerMcpServer();
-      const unscopedClient = new Client({ name: 'verify-unscoped', version: '1.0.0' });
-      const [cT, sT] = InMemoryTransport.createLinkedPair();
-      await Promise.all([unscopedServer.connect(sT), unscopedClient.connect(cT)]);
+      const bad = await connect({ projectId: '!!!' });
+      assert.match(firstText(await bad.client.callTool({ name: 'get_project_plan', arguments: { projectId: projA2 } })), /Invalid project scope parameter format/i);
+      await bad.close();
 
-      const directRes = await unscopedClient.callTool({
-        name: 'get_project_plan',
-        arguments: { projectId: projA2 },
-      });
-      const directJson = JSON.parse(
-        (directRes.content as Array<{ type: string; text?: string }>)[0]?.text ?? '{}'
-      ) as { mode: string; projectId: string; sessionId?: string };
-      assert.equal(directJson.mode, 'project-direct');
-      assert.equal(directJson.projectId, projA2);
-      assert.equal(directJson.sessionId, undefined);
+      const mismatch = await connect({ sessionId: sessB.sessionId, projectId: projA1 });
+      assert.match(firstText(await mismatch.client.callTool({ name: 'get_project_plan', arguments: {} })), /belongs to a different project/i);
+      await mismatch.close();
 
-      await Promise.all([unscopedClient.close(), unscopedServer.close()]);
+      const gone = await connect({ sessionId: 'sess_unknown' });
+      assert.match(firstText(await gone.client.callTool({ name: 'get_project_plan', arguments: {} })), /Session not found or expired/i);
+      await gone.close();
     }
 
-    // Updating snapshot to clear drawings to []
-    const cleared = dbMod.upsertSessionMapSnapshot(sessA.sessionId, {
-      projectId: projA1,
-      imageBase64: tinyPngB64,
-      width: 800,
-      height: 600,
-      zoom: 13,
-      center: { lat: 35.6812, lng: 139.7671 },
-      bounds: { north: 35.75, south: 35.61, east: 139.85, west: 139.68 },
-      drawings: [],
-    });
-    assert.equal(cleared.drawings.length, 0);
+    // ---- session lifetime: only browser activity renews; MCP never does ----
+    {
+      const expiresOf = (id: string) =>
+        Number((raw.prepare('SELECT expires_at FROM sessions WHERE session_id = ?').get(id) as { expires_at: number }).expires_at);
+      // age the session so a renewal is observable
+      const aged = Date.now() + 60_000;
+      raw.prepare('UPDATE sessions SET expires_at = ? WHERE session_id = ?').run(aged, sessB.sessionId);
 
-    // Deleting projA2 cascades and removes its snapshot without touching projA1
-    assert.equal(dbMod.deleteProject(sessA.sessionId, projA2), true);
-    assert.equal(dbMod.getSessionMapSnapshot(sessA.sessionId, projA2), null);
-    assert.ok(dbMod.getSessionMapSnapshot(sessA.sessionId, projA1));
+      const c = await connect({ sessionId: sessB.sessionId });
+      await c.client.callTool({ name: 'get_project_plan', arguments: {} });
+      await c.client.callTool({
+        name: 'create_block',
+        arguments: { date: '2026-05-14', startTime: '15:00', endTime: '16:00', topic: 'MCP write' },
+      });
+      assert.equal(expiresOf(sessB.sessionId), aged, 'MCP calls must not extend the session');
 
-    // Cross-session project injection must throw
-    assert.throws(
-      () =>
-        dbMod.upsertSessionMapSnapshot(sessB.sessionId, {
-          projectId: projA1,
-          imageBase64: tinyPngB64,
-          width: 400,
-          height: 300,
-          zoom: 12,
-          center: { lat: 35.68, lng: 139.76 },
-          bounds: { north: 35.75, south: 35.61, east: 139.85, west: 139.68 },
-          drawings: [],
-        }),
-      /Project not found in this session/
-    );
+      assert.equal(dbMod.touchSession(sessB.sessionId), true);
+      assert.ok(expiresOf(sessB.sessionId) > aged + 24 * 3600 * 1000, 'browser activity extends the session');
 
-    // Non-PNG base64 payload must throw (magic bytes validation)
-    assert.throws(
-      () =>
-        dbMod.upsertSessionMapSnapshot(sessA.sessionId, {
-          projectId: projA1,
-          imageBase64: Buffer.from('not-a-png-file').toString('base64'),
-          width: 400,
-          height: 300,
-          zoom: 12,
-          center: { lat: 35.68, lng: 139.76 },
-          bounds: { north: 35.75, south: 35.61, east: 139.85, west: 139.68 },
-          drawings: [],
-        }),
-      /Invalid or oversized PNG\/JPEG snapshot payload/
-    );
+      // expired session: MCP gets a clear error, touch refuses to resurrect it
+      raw.prepare('UPDATE sessions SET expires_at = ? WHERE session_id = ?').run(Date.now() - 1000, sessB.sessionId);
+      assert.equal(dbMod.getSession(sessB.sessionId), null);
+      assert.equal(dbMod.touchSession(sessB.sessionId), false);
+      assert.match(firstText(await c.client.callTool({ name: 'get_project_plan', arguments: {} })), /Session not found or expired/i);
+      await c.close();
 
-    // Oversized base64 payload must throw
-    assert.throws(
-      () =>
-        dbMod.upsertSessionMapSnapshot(sessA.sessionId, {
-          projectId: projA1,
-          imageBase64: `${tinyPngB64}${'A'.repeat(4_000_000)}`,
-          width: 400,
-          height: 300,
-          zoom: 12,
-          center: { lat: 35.68, lng: 139.76 },
-          bounds: { north: 35.75, south: 35.61, east: 139.85, west: 139.68 },
-          drawings: [],
-        }),
-      /Invalid or oversized PNG\/JPEG snapshot payload/
-    );
+      // purge removes expired sessions (and their snapshots) but never projects
+      assert.ok(dbMod.purgeExpiredSessions() >= 1);
+      assert.equal(dbMod.getSessionMapSnapshot(sessB.sessionId), null);
+      assert.ok(dbMod.getProject(projA2));
+    }
 
-    // Non-number coordinate must throw instead of coercing null to 0
-    assert.throws(
-      () =>
-        dbMod.upsertSessionMapSnapshot(sessA.sessionId, {
-          projectId: projA1,
-          imageBase64: tinyPngB64,
-          width: 400,
-          height: 300,
-          zoom: 12,
-          center: { lat: null as unknown as number, lng: 139.76 },
-          bounds: { north: 35.75, south: 35.61, east: 139.85, west: 139.68 },
-          drawings: [],
-        }),
-      /Invalid center\.lat/
-    );
+    // ---- deleting a block prunes it from EVERY session of the project ----
+    dbMod.deleteBlock(blkA.id);
+    assert.deepEqual(dbMod.getSession(sessA.sessionId)?.selectedNodes, [`hotel:${hotelA.id}`]);
+    assert.equal(dbMod.getSession(sessA.sessionId)?.activeBlockId, null);
+    assert.deepEqual(dbMod.getSession(sessA2.sessionId)?.selectedNodes, []);
+
+    // ---- snapshot payload is per session ----
+    const snap = dbMod.getSnapshot(sessA.sessionId);
+    assert.equal(snap.project.id, projA1);
+    assert.equal(snap.session.sessionId, sessA.sessionId);
+
+    // ---- undo / redo still works ----
+    const vers = dbMod.listProjectVersions(projA1);
+    assert.ok(vers.length >= 2);
+    const undoRes = dbMod.restoreProjectVersion(projA1, vers[vers.length - 1].id, 'user', 'undo');
+    assert.equal(undoRes.newVersion.action, 'undo');
+    assert.deepEqual(dbMod.getSession(sessA.sessionId)?.selectedNodes, []); // plan reset clears selections
+
+    // ---- deleting a project cascades to its sessions and snapshots ----
+    assert.equal(dbMod.deleteProject(projA1), true);
+    assert.equal(dbMod.getSession(sessA.sessionId), null);
+    assert.equal(dbMod.getSessionMapSnapshot(sessA.sessionId), null);
+    assert.equal(dbMod.deleteProject(projA1), false);
   } finally {
+    raw.close();
     dbMod.closeDatabase();
     if (prevDataDir === undefined) {
       delete process.env.DATA_DIR;

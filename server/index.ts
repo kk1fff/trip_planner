@@ -7,55 +7,56 @@ import {
   DATA_DIR,
   DB_PATH,
   branchProjectFromVersion,
+  claimLegacySessionKey,
   closeDatabase,
   createBlock,
   createProject,
+  createSession,
   deleteBlock,
   deleteDayHotel,
   deleteProject,
   ensureBaselineVersion,
-  ensureSession,
   getBlock,
   getHotel,
   getProject,
   getProjectVersion,
   getSessionMapSnapshot,
   getSnapshot,
+  isValidId,
   listProjectVersions,
-  listProjects,
+  purgeExpiredSessions,
   recordProjectVersion,
   replaceProjectPlan,
   restoreProjectVersion,
-  sanitizeSessionId,
   saveProjectCheckpoint,
+  renewSession,
   updateBlock,
   updateProject,
   updateSessionState,
   upsertDayHotel,
   upsertSessionMapSnapshot,
 } from './db.js';
-import { broadcastSessionUpdate, getSseStats, registerSseClient } from './events.js';
+import { sessionFromCookie, setSessionCookie } from './auth.js';
+import { broadcastProjectDeleted, broadcastProjectUpdate, broadcastSessionUpdate, getSseStats, registerSseClient } from './events.js';
 import { fetchOsrmMultiRoute, geocodeLocation } from './geo.js';
 import { createTripPlannerMcpServer } from './mcp.js';
-import type { TravelMode, VersionActor } from '../shared/types.js';
+import type { Project, SessionState, TravelMode, VersionActor } from '../shared/types.js';
 
 const PORT = Number(process.env.PORT || 3001);
 const ALLOWED_TRAVEL_MODES = new Set<TravelMode>(['transit', 'walking', 'driving', 'bicycling']);
 const app = express();
 
+// Behind nginx / a TLS-terminating proxy: lets req.secure reflect X-Forwarded-Proto
+app.set('trust proxy', true);
 app.use(cors());
 app.use(express.json({ limit: '5mb' }));
 
-function requireSessionId(req: express.Request, res: express.Response): string | null {
-  const raw =
-    (typeof req.params.sessionId === 'string' && req.params.sessionId) ||
-    (typeof req.headers['x-session-id'] === 'string' && req.headers['x-session-id']) ||
-    (typeof req.query.session === 'string' && req.query.session);
-  if (!raw || !raw.trim()) {
-    res.status(401).json({ error: 'Missing session identifier (X-Session-Id header or session parameter).' });
-    return null;
+declare module 'express-serve-static-core' {
+  interface Locals {
+    project: Project;
+    /** The browser session proven by this request's signed cookie (user presence), if any. */
+    session: SessionState | null;
   }
-  return sanitizeSessionId(raw);
 }
 
 // --- Health ---
@@ -69,40 +70,119 @@ app.get('/api/health', (_req, res) => {
   });
 });
 
-// --- SSE Live Sync per Session ---
-app.get('/api/events', (req, res) => {
-  const sessionId = requireSessionId(req, res);
-  if (!sessionId) return;
-  const preferredTz = typeof req.query.tz === 'string' ? req.query.tz : undefined;
-  registerSseClient(sessionId, res, preferredTz);
-});
-
-// --- Session Snapshot & State ---
-app.get('/api/sessions/:sessionId/snapshot', (req, res) => {
-  const sessionId = requireSessionId(req, res);
-  if (!sessionId) return;
-  const preferredTz = typeof req.query.tz === 'string' ? req.query.tz : undefined;
-  res.json(getSnapshot(sessionId, preferredTz));
-});
-
-app.patch('/api/sessions/:sessionId/state', (req, res) => {
-  const sessionId = requireSessionId(req, res);
-  if (!sessionId) return;
+// Expired sessions are purged on a timer; reads also re-check expiry.
+purgeExpiredSessions();
+setInterval(() => {
   try {
-    const updated = updateSessionState(sessionId, req.body ?? {});
-    broadcastSessionUpdate(sessionId, 'ui:state');
+    purgeExpiredSessions();
+  } catch (err) {
+    console.error('Session purge failed:', err);
+  }
+}, 60 * 60 * 1000).unref();
+
+// --- Legacy `?session=<key>` URL migration (one-shot) ---
+// Maps an old session key to its project, mints a NEW session for it (cookie), and deletes the old key.
+app.post('/api/legacy/sessions/:oldKey/claim', (req, res) => {
+  const claimed = claimLegacySessionKey(req.params.oldKey);
+  if (!claimed) return res.status(404).json({ error: 'Unknown or already-migrated session key.' });
+  const tz = typeof req.body?.tz === 'string' ? req.body.tz : undefined;
+  const session = createSession(claimed.activeProjectId, tz);
+  setSessionCookie(req, res, claimed.activeProjectId, session.sessionId);
+  res.json({
+    projectId: claimed.activeProjectId,
+    projectIds: claimed.projectIds,
+    projects: claimed.projectIds
+      .map((id) => getProject(id))
+      .filter((p): p is Project => Boolean(p))
+      .map((p) => ({ id: p.id, name: p.name })),
+  });
+});
+
+// --- Projects: create (no project/session needed) ---
+app.post('/api/projects', (req, res) => {
+  try {
+    const project = createProject(req.body ?? {});
+    res.status(201).json(project);
+  } catch (err) {
+    res.status(400).json({ error: (err as Error).message });
+  }
+});
+
+// --- Everything under /api/projects/:projectId ---
+// The project id is the capability (unguessable UUID). A valid signed cookie additionally
+// identifies the user's session; browser activity renews it (MCP never does).
+app.use('/api/projects/:projectId', (req, res, next) => {
+  const projectId = req.params.projectId;
+  if (!isValidId(projectId)) return res.status(400).json({ error: 'Invalid project id.' });
+  const project = getProject(projectId);
+  if (!project) return res.status(404).json({ error: 'Project not found' });
+  res.locals.project = project;
+  const session = sessionFromCookie(req, projectId);
+  // Browser activity renews the session AND slides the cookie, so a long-lived tab never
+  // outlives its cookie. (MCP never reaches this path.)
+  if (session && renewSession(session.sessionId) === 'renewed') {
+    setSessionCookie(req, res, projectId, session.sessionId);
+  }
+  res.locals.session = session;
+  next();
+});
+
+function requireSession(res: express.Response): SessionState | null {
+  const session = res.locals.session;
+  if (!session) {
+    res.status(401).json({ error: 'No valid browser session for this project.', code: 'no_session' });
+    return null;
+  }
+  return session;
+}
+
+app.get('/api/projects/:projectId', (_req, res) => {
+  res.json(res.locals.project);
+});
+
+// Bootstrap: reuse the cookie's session when valid, otherwise mint a new one.
+app.post('/api/projects/:projectId/session', (req, res) => {
+  const project: Project = res.locals.project;
+  let session: SessionState | null = res.locals.session;
+  if (!session) {
+    const tz = typeof req.body?.tz === 'string' ? req.body.tz : undefined;
+    session = createSession(project.id, tz);
+    setSessionCookie(req, res, project.id, session.sessionId);
+  }
+  res.json({ session, created: session !== res.locals.session });
+});
+
+// --- SSE Live Sync (per browser session, broadcast per project) ---
+app.get('/api/projects/:projectId/events', (req, res) => {
+  const session = requireSession(res);
+  if (!session) return;
+  registerSseClient(session.projectId, session.sessionId, res);
+});
+
+app.get('/api/projects/:projectId/snapshot', (req, res) => {
+  const session = requireSession(res);
+  if (!session) return;
+  res.json(getSnapshot(session.sessionId));
+});
+
+app.patch('/api/projects/:projectId/session/state', (req, res) => {
+  const session = requireSession(res);
+  if (!session) return;
+  try {
+    const updated = updateSessionState(session.sessionId, req.body ?? {});
+    broadcastSessionUpdate(session.projectId, session.sessionId, 'ui:state');
     res.json(updated);
   } catch (err) {
     res.status(400).json({ error: (err as Error).message });
   }
 });
 
-// --- Session Map Viewport Snapshot & Freehand Drawings (for MCP collaboration) ---
-app.post('/api/sessions/:sessionId/map-snapshot', (req, res) => {
-  const sessionId = requireSessionId(req, res);
-  if (!sessionId) return;
+// --- Map viewport snapshot & freehand drawings (for MCP collaboration, per session) ---
+app.post('/api/projects/:projectId/session/map-snapshot', (req, res) => {
+  const session = requireSession(res);
+  if (!session) return;
   try {
-    const saved = upsertSessionMapSnapshot(sessionId, req.body ?? {});
+    const saved = upsertSessionMapSnapshot(session.sessionId, req.body ?? {});
     res.json({
       ok: true,
       sessionId: saved.sessionId,
@@ -118,14 +198,10 @@ app.post('/api/sessions/:sessionId/map-snapshot', (req, res) => {
   }
 });
 
-app.get('/api/sessions/:sessionId/map-snapshot', (req, res) => {
-  const sessionId = requireSessionId(req, res);
-  if (!sessionId) return;
-  const projectId =
-    typeof req.query.projectId === 'string' && req.query.projectId.trim()
-      ? req.query.projectId.trim()
-      : undefined;
-  const snap = getSessionMapSnapshot(sessionId, projectId);
+app.get('/api/projects/:projectId/session/map-snapshot', (req, res) => {
+  const session = requireSession(res);
+  if (!session) return;
+  const snap = getSessionMapSnapshot(session.sessionId);
   if (!snap) {
     return res.json({ snapshot: null });
   }
@@ -136,84 +212,48 @@ app.get('/api/sessions/:sessionId/map-snapshot', (req, res) => {
   res.json({ snapshot: snap });
 });
 
-// --- Projects (strictly session-scoped) ---
-app.get('/api/sessions/:sessionId/projects', (req, res) => {
-  const sessionId = requireSessionId(req, res);
-  if (!sessionId) return;
-  ensureSession(sessionId);
-  res.json(listProjects(sessionId));
-});
-
-app.post('/api/sessions/:sessionId/projects', (req, res) => {
-  const sessionId = requireSessionId(req, res);
-  if (!sessionId) return;
-  try {
-    ensureSession(sessionId);
-    const project = createProject(sessionId, req.body ?? {});
-    broadcastSessionUpdate(sessionId, 'ui:create_project');
-    res.status(201).json(project);
-  } catch (err) {
-    res.status(400).json({ error: (err as Error).message });
-  }
-});
-
-app.patch('/api/projects/:id', (req, res) => {
-  const sessionId = requireSessionId(req, res);
-  if (!sessionId) return;
-  const existing = getProject(req.params.id);
-  if (!existing || existing.sessionId !== sessionId) {
-    return res.status(404).json({ error: 'Project not found' });
-  }
+// --- Project data (capability = project id) ---
+app.patch('/api/projects/:projectId', (req, res) => {
+  const existing: Project = res.locals.project;
   try {
     ensureBaselineVersion(existing.id);
-    const updated = updateProject(req.params.id, req.body ?? {});
+    const updated = updateProject(existing.id, req.body ?? {});
     recordProjectVersion(existing.id, {
       actor: 'user',
       action: 'update_project',
     });
-    broadcastSessionUpdate(existing.sessionId, 'ui:update_project');
+    broadcastProjectUpdate(existing.id, 'ui:update_project');
     res.json(updated);
   } catch (err) {
     res.status(400).json({ error: (err as Error).message });
   }
 });
 
-app.delete('/api/sessions/:sessionId/projects/:id', (req, res) => {
-  const sessionId = requireSessionId(req, res);
-  if (!sessionId) return;
-  const ok = deleteProject(sessionId, req.params.id);
+app.delete('/api/projects/:projectId', (req, res) => {
+  const existing: Project = res.locals.project;
+  const ok = deleteProject(existing.id);
   if (!ok) return res.status(404).json({ error: 'Project not found' });
-  broadcastSessionUpdate(sessionId, 'ui:delete_project');
+  broadcastProjectDeleted(existing.id);
   res.json({ deleted: true });
 });
 
-app.post('/api/projects/:id/plan', (req, res) => {
-  const sessionId = requireSessionId(req, res);
-  if (!sessionId) return;
-  const existing = getProject(req.params.id);
-  if (!existing || existing.sessionId !== sessionId) {
-    return res.status(404).json({ error: 'Project not found' });
-  }
+app.post('/api/projects/:projectId/plan', (req, res) => {
+  const existing: Project = res.locals.project;
   try {
-    const result = replaceProjectPlan(req.params.id, {
+    const result = replaceProjectPlan(existing.id, {
       ...req.body,
       actor: 'user',
     });
-    broadcastSessionUpdate(existing.sessionId, 'ui:replace_plan');
+    broadcastProjectUpdate(existing.id, 'ui:replace_plan');
     res.json(result);
   } catch (err) {
     res.status(400).json({ error: (err as Error).message });
   }
 });
 
-// --- Blocks (Activity & Transition, strictly session-scoped) ---
-app.post('/api/projects/:id/blocks', (req, res) => {
-  const sessionId = requireSessionId(req, res);
-  if (!sessionId) return;
-  const proj = getProject(req.params.id);
-  if (!proj || proj.sessionId !== sessionId) {
-    return res.status(404).json({ error: 'Project not found' });
-  }
+// --- Blocks (Activity & Transition) ---
+app.post('/api/projects/:projectId/blocks', (req, res) => {
+  const proj: Project = res.locals.project;
   try {
     ensureBaselineVersion(proj.id);
     const block = createBlock({
@@ -225,25 +265,22 @@ app.post('/api/projects/:id/blocks', (req, res) => {
       actor: 'user',
       action: block.kind === 'transition' ? 'create_transition' : 'create_block',
     });
-    broadcastSessionUpdate(proj.sessionId, 'ui:create_block');
+    broadcastProjectUpdate(proj.id, 'ui:create_block');
     res.status(201).json(block);
   } catch (err) {
     res.status(400).json({ error: (err as Error).message });
   }
 });
 
-app.patch('/api/blocks/:id', (req, res) => {
-  const sessionId = requireSessionId(req, res);
-  if (!sessionId) return;
-  const existing = getBlock(req.params.id);
-  if (!existing) return res.status(404).json({ error: 'Block not found' });
-  const proj = getProject(existing.projectId);
-  if (!proj || proj.sessionId !== sessionId) {
+app.patch('/api/projects/:projectId/blocks/:blockId', (req, res) => {
+  const proj: Project = res.locals.project;
+  const existing = getBlock(req.params.blockId);
+  if (!existing || existing.projectId !== proj.id) {
     return res.status(404).json({ error: 'Block not found' });
   }
   try {
     ensureBaselineVersion(proj.id);
-    const updated = updateBlock(req.params.id, {
+    const updated = updateBlock(existing.id, {
       ...req.body,
       updatedBy: req.body?.updatedBy ?? 'user',
     });
@@ -256,42 +293,34 @@ app.patch('/api/blocks/:id', (req, res) => {
       actor: req.body?.updatedBy === 'agent' ? 'agent' : 'user',
       action,
     });
-    broadcastSessionUpdate(proj.sessionId, 'ui:update_block');
+    broadcastProjectUpdate(proj.id, 'ui:update_block');
     res.json(updated);
   } catch (err) {
     res.status(400).json({ error: (err as Error).message });
   }
 });
 
-app.delete('/api/blocks/:id', (req, res) => {
-  const sessionId = requireSessionId(req, res);
-  if (!sessionId) return;
-  const existing = getBlock(req.params.id);
-  if (!existing) return res.status(404).json({ error: 'Block not found' });
-  const proj = getProject(existing.projectId);
-  if (!proj || proj.sessionId !== sessionId) {
+app.delete('/api/projects/:projectId/blocks/:blockId', (req, res) => {
+  const proj: Project = res.locals.project;
+  const existing = getBlock(req.params.blockId);
+  if (!existing || existing.projectId !== proj.id) {
     return res.status(404).json({ error: 'Block not found' });
   }
   ensureBaselineVersion(proj.id);
-  const result = deleteBlock(req.params.id);
+  const result = deleteBlock(existing.id);
   if (result.deleted) {
     recordProjectVersion(proj.id, {
       actor: 'user',
       action: 'delete_block',
     });
   }
-  if (result.sessionId) broadcastSessionUpdate(result.sessionId, 'ui:delete_block');
+  broadcastProjectUpdate(proj.id, 'ui:delete_block');
   res.json({ deleted: true });
 });
 
-// --- Per-Day Start / End Hotels (strictly session-scoped) ---
-app.put('/api/projects/:id/hotels', (req, res) => {
-  const sessionId = requireSessionId(req, res);
-  if (!sessionId) return;
-  const proj = getProject(req.params.id);
-  if (!proj || proj.sessionId !== sessionId) {
-    return res.status(404).json({ error: 'Project not found' });
-  }
+// --- Per-Day Start / End Hotels ---
+app.put('/api/projects/:projectId/hotels', (req, res) => {
+  const proj: Project = res.locals.project;
   try {
     ensureBaselineVersion(proj.id);
     const hotel = upsertDayHotel({
@@ -302,42 +331,34 @@ app.put('/api/projects/:id/hotels', (req, res) => {
       actor: 'user',
       action: 'set_day_hotel',
     });
-    broadcastSessionUpdate(proj.sessionId, 'ui:upsert_hotel');
+    broadcastProjectUpdate(proj.id, 'ui:upsert_hotel');
     res.json(hotel);
   } catch (err) {
     res.status(400).json({ error: (err as Error).message });
   }
 });
 
-app.delete('/api/hotels/:id', (req, res) => {
-  const sessionId = requireSessionId(req, res);
-  if (!sessionId) return;
-  const existing = getHotel(req.params.id);
-  if (!existing) return res.status(404).json({ error: 'Hotel not found' });
-  const proj = getProject(existing.projectId);
-  if (!proj || proj.sessionId !== sessionId) {
+app.delete('/api/projects/:projectId/hotels/:hotelId', (req, res) => {
+  const proj: Project = res.locals.project;
+  const existing = getHotel(req.params.hotelId);
+  if (!existing || existing.projectId !== proj.id) {
     return res.status(404).json({ error: 'Hotel not found' });
   }
   ensureBaselineVersion(proj.id);
-  const resDel = deleteDayHotel(req.params.id);
+  const resDel = deleteDayHotel(existing.id);
   if (resDel.deleted) {
     recordProjectVersion(proj.id, {
       actor: 'user',
       action: 'delete_day_hotel',
     });
   }
-  if (resDel.sessionId) broadcastSessionUpdate(resDel.sessionId, 'ui:delete_hotel');
+  broadcastProjectUpdate(proj.id, 'ui:delete_hotel');
   res.json({ deleted: resDel.deleted });
 });
 
 // --- Project Version History, Checkpoints, Restore & Branching ---
-app.get('/api/projects/:id/versions', (req, res) => {
-  const sessionId = requireSessionId(req, res);
-  if (!sessionId) return;
-  const proj = getProject(req.params.id);
-  if (!proj || proj.sessionId !== sessionId) {
-    return res.status(404).json({ error: 'Project not found' });
-  }
+app.get('/api/projects/:projectId/versions', (req, res) => {
+  const proj: Project = res.locals.project;
   const actorRaw = typeof req.query.actor === 'string' ? req.query.actor : undefined;
   const actor: VersionActor | undefined =
     actorRaw === 'user' || actorRaw === 'agent' ? actorRaw : undefined;
@@ -349,25 +370,15 @@ app.get('/api/projects/:id/versions', (req, res) => {
   res.json(listProjectVersions(proj.id, { actor, blockId, checkpointsOnly }));
 });
 
-app.get('/api/projects/:id/versions/:versionId', (req, res) => {
-  const sessionId = requireSessionId(req, res);
-  if (!sessionId) return;
-  const proj = getProject(req.params.id);
-  if (!proj || proj.sessionId !== sessionId) {
-    return res.status(404).json({ error: 'Project not found' });
-  }
+app.get('/api/projects/:projectId/versions/:versionId', (req, res) => {
+  const proj: Project = res.locals.project;
   const detail = getProjectVersion(proj.id, req.params.versionId);
   if (!detail) return res.status(404).json({ error: 'Version not found' });
   res.json(detail);
 });
 
-app.post('/api/projects/:id/checkpoints', (req, res) => {
-  const sessionId = requireSessionId(req, res);
-  if (!sessionId) return;
-  const proj = getProject(req.params.id);
-  if (!proj || proj.sessionId !== sessionId) {
-    return res.status(404).json({ error: 'Project not found' });
-  }
+app.post('/api/projects/:projectId/checkpoints', (req, res) => {
+  const proj: Project = res.locals.project;
   try {
     const checkpointName =
       typeof req.body?.checkpointName === 'string' ? req.body.checkpointName : null;
@@ -380,20 +391,15 @@ app.post('/api/projects/:id/checkpoints', (req, res) => {
       versionId,
       actor: 'user',
     });
-    broadcastSessionUpdate(proj.sessionId, 'ui:checkpoint');
+    broadcastProjectUpdate(proj.id, 'ui:checkpoint');
     res.json(updated);
   } catch (err) {
     res.status(400).json({ error: (err as Error).message });
   }
 });
 
-app.post('/api/projects/:id/versions/:versionId/restore', (req, res) => {
-  const sessionId = requireSessionId(req, res);
-  if (!sessionId) return;
-  const proj = getProject(req.params.id);
-  if (!proj || proj.sessionId !== sessionId) {
-    return res.status(404).json({ error: 'Project not found' });
-  }
+app.post('/api/projects/:projectId/versions/:versionId/restore', (req, res) => {
+  const proj: Project = res.locals.project;
   try {
     const rawAction = req.body?.action;
     const actionOverride =
@@ -404,8 +410,8 @@ app.post('/api/projects/:id/versions/:versionId/restore', (req, res) => {
       'user',
       actionOverride
     );
-    broadcastSessionUpdate(
-      proj.sessionId,
+    broadcastProjectUpdate(
+      proj.id,
       actionOverride === 'undo'
         ? 'ui:undo'
         : actionOverride === 'redo'
@@ -418,17 +424,11 @@ app.post('/api/projects/:id/versions/:versionId/restore', (req, res) => {
   }
 });
 
-app.post('/api/projects/:id/versions/:versionId/branch', (req, res) => {
-  const sessionId = requireSessionId(req, res);
-  if (!sessionId) return;
-  const proj = getProject(req.params.id);
-  if (!proj || proj.sessionId !== sessionId) {
-    return res.status(404).json({ error: 'Project not found' });
-  }
+app.post('/api/projects/:projectId/versions/:versionId/branch', (req, res) => {
+  const proj: Project = res.locals.project;
   try {
     const name = typeof req.body?.name === 'string' ? req.body.name : undefined;
-    const created = branchProjectFromVersion(sessionId, proj.id, req.params.versionId, name);
-    broadcastSessionUpdate(sessionId, 'ui:branch_version');
+    const created = branchProjectFromVersion(proj.id, req.params.versionId, name);
     res.status(201).json(created);
   } catch (err) {
     res.status(400).json({ error: (err as Error).message });
@@ -481,7 +481,7 @@ app.post('/api/osrm-route', async (req, res) => {
 
 const STRICT_ID_RE = /^[a-zA-Z0-9_-]{1,64}$/;
 
-// --- MCP Streamable HTTP Endpoint (/mcp, /mcp?project=<id>, or /mcp?session=<key>) ---
+// --- MCP Streamable HTTP Endpoint (/mcp?project=<id> or /mcp?session=<id>) ---
 app.post('/mcp', async (req, res) => {
   const rawQuerySession =
     typeof req.query.session === 'string'

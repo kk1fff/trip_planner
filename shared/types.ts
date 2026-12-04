@@ -17,7 +17,6 @@ export type VersionActor = 'user' | 'agent';
 
 export interface Project {
   id: string;
-  sessionId: string;
   name: string;
   description: string;
   homeTimezone: string; // IANA timezone, e.g. 'Asia/Tokyo'
@@ -67,14 +66,20 @@ export interface DayHotel {
 
 export interface SessionState {
   sessionId: string;
-  activeProjectId: string;
+  /** The single project this session is bound to (for its whole life). */
+  projectId: string;
   displayTimezone: string;
   hotelTzPolicy: HotelTzPolicy;
   // Ordered node keys: 'blk:<blockId>' or 'hotel:<hotelId>'
   selectedNodes: string[];
   // Currently focused block in editor (activity or transition)
   activeBlockId: string | null;
+  createdAt: string;
   updatedAt: string;
+  /** Last time the human user (browser) was active; MCP calls never update this. */
+  lastUserSeenAt: string;
+  /** ISO time after which the session is purged. Only browser activity extends it. */
+  expiresAt: string;
 }
 
 export interface FieldChange {
@@ -146,8 +151,7 @@ export interface ProjectVersionDetail extends ProjectVersionSummary {
 
 export interface AppSnapshot {
   session: SessionState;
-  projects: Project[];
-  activeProject: Project;
+  project: Project;
   blocks: TripBlock[];
   hotels: DayHotel[];
   currentVersionNum: number;

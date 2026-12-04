@@ -5,7 +5,6 @@ import { COMMON_TIMEZONES, addDaysIso, formatNiceDate } from '../../shared/timez
 
 interface ProjectSettingsModalProps {
   project: Project;
-  projectsCount: number;
   onUpdateProject: (patch: {
     name?: string;
     description?: string;
@@ -18,7 +17,6 @@ interface ProjectSettingsModalProps {
 
 export const ProjectSettingsModal: React.FC<ProjectSettingsModalProps> = ({
   project,
-  projectsCount,
   onUpdateProject,
   onDeleteProject,
   onClose,
@@ -214,7 +212,7 @@ export const ProjectSettingsModal: React.FC<ProjectSettingsModalProps> = ({
           </div>
 
           <div className="flex flex-wrap items-center justify-between gap-2 pt-3 border-t border-slate-200">
-            {projectsCount > 1 ? (
+            {(
               confirmDelete ? (
                 <div className="inline-flex items-center gap-1.5">
                   <button
@@ -247,10 +245,6 @@ export const ProjectSettingsModal: React.FC<ProjectSettingsModalProps> = ({
                   Delete Project
                 </button>
               )
-            ) : (
-              <span className="text-[11px] text-slate-400">
-                Keep at least one project in this workspace.
-              </span>
             )}
             <div className="flex items-center gap-2">
               <button

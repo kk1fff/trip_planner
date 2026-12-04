@@ -1,88 +1,125 @@
 import type { Response } from 'express';
-import { getSnapshot, sanitizeSessionId } from './db.js';
+import { getSnapshot, touchSession } from './db.js';
 
-const sessionClients = new Map<string, Set<Response>>();
+interface SseClient {
+  res: Response;
+  sessionId: string;
+}
 
-export function registerSseClient(rawSessionId: string, res: Response, preferredTz?: string): void {
-  const sessionId = sanitizeSessionId(rawSessionId);
+// projectId -> connected browser clients (each bound to its own session)
+const projectClients = new Map<string, Set<SseClient>>();
+
+function send(client: SseClient, projectId: string, msg: string): void {
+  try {
+    client.res.write(`data: ${msg}\n\n`);
+  } catch {
+    removeClient(projectId, client);
+    try {
+      client.res.end();
+    } catch {
+      // ignore
+    }
+  }
+}
+
+function snapshotMessage(sessionId: string, reason: string): string | null {
+  try {
+    return JSON.stringify({ type: 'snapshot', reason, payload: getSnapshot(sessionId) });
+  } catch {
+    return null;
+  }
+}
+
+export function registerSseClient(projectId: string, sessionId: string, res: Response): void {
   res.setHeader('Content-Type', 'text/event-stream');
   res.setHeader('Cache-Control', 'no-cache');
   res.setHeader('Connection', 'keep-alive');
   res.setHeader('X-Accel-Buffering', 'no');
   res.flushHeaders?.();
 
-  let set = sessionClients.get(sessionId);
+  const client: SseClient = { res, sessionId };
+  let set = projectClients.get(projectId);
   if (!set) {
     set = new Set();
-    sessionClients.set(sessionId, set);
+    projectClients.set(projectId, set);
   }
-  set.add(res);
+  set.add(client);
 
-  const initial = JSON.stringify({
-    type: 'snapshot',
-    reason: 'init',
-    payload: getSnapshot(sessionId, preferredTz),
-  });
-  res.write(`data: ${initial}\n\n`);
+  const initial = snapshotMessage(sessionId, 'init');
+  if (initial) send(client, projectId, initial);
 
+  // An open browser stream means the user is present: keep their session alive.
   const heartbeat = setInterval(() => {
-    try {
-      res.write(': ping\n\n');
-    } catch {
+    if (!touchSession(sessionId)) {
+      send(client, projectId, JSON.stringify({ type: 'session_expired' }));
       clearInterval(heartbeat);
-      removeClient(sessionId, res);
+      removeClient(projectId, client);
       try {
         res.end();
       } catch {
         // ignore
       }
+      return;
+    }
+    try {
+      res.write(': ping\n\n');
+    } catch {
+      clearInterval(heartbeat);
+      removeClient(projectId, client);
     }
   }, 25000);
 
   res.on('close', () => {
     clearInterval(heartbeat);
-    removeClient(sessionId, res);
+    removeClient(projectId, client);
   });
 }
 
-function removeClient(sessionId: string, res: Response): void {
-  const set = sessionClients.get(sessionId);
+function removeClient(projectId: string, client: SseClient): void {
+  const set = projectClients.get(projectId);
   if (!set) return;
-  set.delete(res);
-  if (set.size === 0) {
-    sessionClients.delete(sessionId);
+  set.delete(client);
+  if (set.size === 0) projectClients.delete(projectId);
+}
+
+/** Pushes a fresh per-session snapshot to every browser connected to the project. */
+export function broadcastProjectUpdate(projectId: string, reason: string): void {
+  const set = projectClients.get(projectId);
+  if (!set || set.size === 0) return;
+  for (const client of [...set]) {
+    const msg = snapshotMessage(client.sessionId, reason);
+    if (msg) send(client, projectId, msg);
   }
 }
 
-export function broadcastSessionUpdate(rawSessionId: string, reason: string): void {
-  const sessionId = sanitizeSessionId(rawSessionId);
-  const set = sessionClients.get(sessionId);
-  if (!set || set.size === 0) return;
-
-  const msg = JSON.stringify({
-    type: 'snapshot',
-    reason,
-    payload: getSnapshot(sessionId),
-  });
-
-  for (const res of set) {
+/** Tells every browser on the project that it no longer exists, then closes their streams. */
+export function broadcastProjectDeleted(projectId: string): void {
+  const set = projectClients.get(projectId);
+  if (!set) return;
+  for (const client of [...set]) {
+    send(client, projectId, JSON.stringify({ type: 'project_deleted' }));
     try {
-      res.write(`data: ${msg}\n\n`);
+      client.res.end();
     } catch {
-      removeClient(sessionId, res);
-      try {
-        res.end();
-      } catch {
-        // ignore
-      }
+      // ignore
     }
   }
+  projectClients.delete(projectId);
 }
 
-export function getSseStats(): { totalClients: number; activeSessions: number } {
-  let totalClients = 0;
-  for (const set of sessionClients.values()) {
-    totalClients += set.size;
+/** Pushes a fresh snapshot only to the browser(s) of a single session. */
+export function broadcastSessionUpdate(projectId: string, sessionId: string, reason: string): void {
+  const set = projectClients.get(projectId);
+  if (!set) return;
+  for (const client of [...set]) {
+    if (client.sessionId !== sessionId) continue;
+    const msg = snapshotMessage(sessionId, reason);
+    if (msg) send(client, projectId, msg);
   }
-  return { totalClients, activeSessions: sessionClients.size };
+}
+
+export function getSseStats(): { totalClients: number; activeProjects: number } {
+  let totalClients = 0;
+  for (const set of projectClients.values()) totalClients += set.size;
+  return { totalClients, activeProjects: projectClients.size };
 }
