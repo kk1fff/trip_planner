@@ -372,7 +372,7 @@ function mapSession(row: Record<string, unknown>): SessionState {
       Number(row.display_tz_pinned) === 1
         ? String(row.display_timezone ?? '')
         : String(row.home_timezone ?? row.display_timezone ?? ''),
-      'Asia/Tokyo'
+      String(row.home_timezone ?? 'Asia/Tokyo')
     ),
     displayTimezonePinned: Number(row.display_tz_pinned) === 1,
     hotelTzPolicy: row.hotel_tz_policy === 'pin-local' ? 'pin-local' : 'follow-tz',
@@ -674,6 +674,13 @@ export function updateProject(
      SET name = ?, description = ?, home_timezone = ?, dates_json = ?, updated_at = ?
      WHERE id = ?`
   ).run(name, description, homeTimezone, JSON.stringify(dates), nowIso(), id);
+
+  // A session pinned to the zone the project just adopted is effectively following it again.
+  if (homeTimezone !== current.homeTimezone) {
+    db.prepare(
+      'UPDATE sessions SET display_tz_pinned = 0 WHERE project_id = ? AND display_timezone = ?'
+    ).run(id, homeTimezone);
+  }
 
   return getProject(id);
 }

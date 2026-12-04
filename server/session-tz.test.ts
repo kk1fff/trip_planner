@@ -58,6 +58,12 @@ test('Sessions view a project in the PROJECT timezone unless the user pins anoth
     assert.equal(dbMod.getSession(sess.sessionId)?.displayTimezone, 'Europe/Paris');
     assert.equal(dbMod.getSnapshot(other.sessionId).session.displayTimezone, 'Asia/Tokyo');
 
+    // a session pinned to a zone the project then adopts goes back to following the project
+    dbMod.updateProject('proj_seoul', { homeTimezone: 'Europe/Paris' });
+    assert.equal(dbMod.getSession(sess.sessionId)?.displayTimezonePinned, false);
+    dbMod.updateProject('proj_seoul', { homeTimezone: 'Asia/Tokyo' });
+    assert.equal(dbMod.getSession(sess.sessionId)?.displayTimezone, 'Asia/Tokyo');
+
     // other session fields still update independently
     const policy = dbMod.updateSessionState(other.sessionId, { hotelTzPolicy: 'pin-local' });
     assert.equal(policy.hotelTzPolicy, 'pin-local');

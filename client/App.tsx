@@ -885,7 +885,7 @@ function ProjectView({
       const created = await createProjectApi({
         name: `Untitled Trip #${recentProjects.length + 1}`,
         description: 'Blank trip plan — add blocks or let your MCP agent design it.',
-        homeTimezone: session.displayTimezone,
+        homeTimezone: activeProject.homeTimezone,
         numDays: 3,
       });
       rememberProject({ id: created.id, name: created.name }, true);
