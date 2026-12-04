@@ -97,3 +97,34 @@ export const jst = (date: string, hhmm: string) => {
   const [h, min] = hhmm.split(':').map(Number);
   return Date.UTC(y, m - 1, d, h - 9, min);
 };
+
+export interface SeedBlock {
+  topic: string;
+  date: string;
+  start: string;
+  end: string;
+  endDate?: string;
+  [k: string]: unknown;
+}
+
+/** Seeds blocks through the REST API (times are Asia/Tokyo wall-clock). */
+export async function seedBlocks(api: Api, projectId: string, blocks: SeedBlock[]) {
+  const out: Array<{ id: string; topic: string }> = [];
+  for (const { date, start, end, endDate, ...rest } of blocks) {
+    out.push(
+      await api.post(`/api/projects/${projectId}/blocks`, {
+        startUtc: jst(date, start),
+        endUtc: jst(endDate ?? date, end),
+        ...rest,
+      })
+    );
+  }
+  return out;
+}
+
+/** Waits for the grid, the map and the live (SSE) connection. */
+export async function openProject(page: Page, projectId: string) {
+  await page.goto(`/p/${projectId}`);
+  await expect(page.getByTestId('schedule-grid-body')).toBeVisible();
+  await expect(page.getByTitle('Live SSE connected')).toBeVisible();
+}
