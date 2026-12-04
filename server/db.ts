@@ -1439,10 +1439,7 @@ const SAFE_COLOR_RE = /^#[0-9a-fA-F]{3,8}$/;
 const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 const JPEG_MAGIC = Buffer.from([0xff, 0xd8, 0xff]);
 
-function detectSnapshotMimeType(b64: string): 'image/png' | 'image/jpeg' | null {
-  if (!b64 || b64.length > MAX_SNAPSHOT_BASE64_LEN || !/^[A-Za-z0-9+/=]+$/.test(b64)) {
-    return null;
-  }
+function sniffSnapshotMimeType(b64: string): 'image/png' | 'image/jpeg' | null {
   try {
     const header = Buffer.from(b64.slice(0, 16), 'base64');
     if (header.length >= 8 && header.subarray(0, 8).equals(PNG_MAGIC)) {
@@ -1455,6 +1452,13 @@ function detectSnapshotMimeType(b64: string): 'image/png' | 'image/jpeg' | null 
   } catch {
     return null;
   }
+}
+
+function detectSnapshotMimeType(b64: string): 'image/png' | 'image/jpeg' | null {
+  if (!b64 || b64.length > MAX_SNAPSHOT_BASE64_LEN || !/^[A-Za-z0-9+/=]+$/.test(b64)) {
+    return null;
+  }
+  return sniffSnapshotMimeType(b64);
 }
 
 function requireFiniteCoord(val: unknown, min: number, max: number, field: string): number {
@@ -1526,7 +1530,8 @@ export function upsertSessionMapSnapshot(
   }
 
   const rawB64 = String(input.imageBase64 ?? '')
-    .replace(/^data:image\/(png|jpeg|jpg);base64,/, '')
+    .trim()
+    .replace(/^data:image\/(png|jpeg|jpg);base64,/i, '')
     .trim();
   const mimeType = detectSnapshotMimeType(rawB64);
   if (!mimeType) {
@@ -1628,7 +1633,7 @@ export function getSessionMapSnapshot(
   }
 
   const imageBase64 = String(row.image_base64);
-  const mimeType = detectSnapshotMimeType(imageBase64) ?? 'image/png';
+  const mimeType = sniffSnapshotMimeType(imageBase64) ?? 'image/png';
 
   return {
     sessionId: String(row.session_id),

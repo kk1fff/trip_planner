@@ -401,7 +401,7 @@ test('Version diff engine tracks added, modified, and removed blocks/hotels accu
   );
 });
 
-test('Session map snapshots persist per-project drawings, enforce PNG/size validation, cascade on delete, and serve MCP get_map_snapshot', async () => {
+test('Session map snapshots persist per-project drawings, enforce PNG/JPEG/size validation, cascade on delete, and serve MCP get_map_snapshot', async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tripcanvas-snapshot-test-'));
   const prevDataDir = process.env.DATA_DIR;
   process.env.DATA_DIR = tmpDir;
@@ -760,6 +760,8 @@ test('Session map snapshots persist per-project drawings, enforce PNG/size valid
       assert.equal(directParts.length, 2);
       assert.equal(directParts[0].type, 'image');
       assert.equal(directParts[0].mimeType, 'image/jpeg');
+      const directMeta = JSON.parse(directParts[1].text ?? '{}') as { mimeType?: string };
+      assert.equal(directMeta.mimeType, 'image/jpeg');
       assert.match(directParts[1].text ?? '', /kyoto_stroke/);
 
       // Cannot target projA1 from projA2-scoped server

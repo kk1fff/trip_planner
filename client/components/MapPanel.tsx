@@ -305,6 +305,7 @@ export const MapPanel: React.FC<MapPanelProps> = ({
   const lastErasePxRef = useRef<{ x: number; y: number } | null>(null);
   const lastWheelZoomRef = useRef(0);
   const snapshotTimerRef = useRef<number | null>(null);
+  const snapshotUploadSeqRef = useRef(0);
   const restoreReqIdRef = useRef(0);
   const drawingsReadyRef = useRef(false);
 
@@ -543,6 +544,10 @@ export const MapPanel: React.FC<MapPanelProps> = ({
   // Composite live map viewport (basemap + curved arrows + pins + drawings) & sync to server for MCP
   const captureAndSyncSnapshot = useCallback(() => {
     if (readOnlyRef.current || !drawingsReadyRef.current) return;
+    if (snapshotTimerRef.current !== null) {
+      window.clearTimeout(snapshotTimerRef.current);
+      snapshotTimerRef.current = null;
+    }
     const map = mapRef.current;
     const container = mapContainerRef.current;
     if (!map || !container) return;
@@ -785,23 +790,31 @@ export const MapPanel: React.FC<MapPanelProps> = ({
       if (dataUrl.length > 620_000) {
         dataUrl = canvas.toDataURL('image/jpeg', 0.65);
       }
-      if (dataUrl.length > 680_000) {
+      if (dataUrl.length > 620_000) {
         const downScale = Math.min(1, 640 / outW, 640 / outH);
+        const nextW = Math.max(1, Math.round(outW * downScale));
+        const nextH = Math.max(1, Math.round(outH * downScale));
         const smallCanvas = document.createElement('canvas');
-        finalW = Math.max(1, Math.round(outW * downScale));
-        finalH = Math.max(1, Math.round(outH * downScale));
-        smallCanvas.width = finalW;
-        smallCanvas.height = finalH;
+        smallCanvas.width = nextW;
+        smallCanvas.height = nextH;
         const sCtx = smallCanvas.getContext('2d');
         if (sCtx) {
-          sCtx.drawImage(canvas, 0, 0, finalW, finalH);
+          sCtx.drawImage(canvas, 0, 0, nextW, nextH);
           dataUrl = smallCanvas.toDataURL('image/jpeg', 0.62);
+          finalW = nextW;
+          finalH = nextH;
         }
       }
-    } catch {
+    } catch (err) {
+      console.warn('TripCanvas map snapshot capture failed:', err);
+      setSnapshotSyncStatus('error');
       return;
     }
-    if (!dataUrl) return;
+    if (!dataUrl) {
+      console.warn('TripCanvas map snapshot capture returned empty payload.');
+      setSnapshotSyncStatus('error');
+      return;
+    }
 
     const bounds = map.getBounds();
     const wrappedCenter = map.getCenter().wrap();
@@ -810,6 +823,7 @@ export const MapPanel: React.FC<MapPanelProps> = ({
     const neWrapped = bounds.getNorthEast().wrap();
     const spansFullWorld = Math.abs(bounds.getEast() - bounds.getWest()) >= 360;
 
+    const uploadSeq = ++snapshotUploadSeqRef.current;
     setSnapshotSyncStatus('syncing');
     const targetSessionId = sessionIdRef.current;
     const targetProjectId = projectIdRef.current;
@@ -830,15 +844,13 @@ export const MapPanel: React.FC<MapPanelProps> = ({
       drawings: drawingsRef.current,
     })
       .then(() => {
-        if (sessionIdRef.current === targetSessionId && projectIdRef.current === targetProjectId) {
-          setSnapshotSyncStatus('synced');
-        }
+        if (uploadSeq !== snapshotUploadSeqRef.current) return;
+        setSnapshotSyncStatus('synced');
       })
       .catch((err) => {
         console.warn('TripCanvas map snapshot sync failed:', err);
-        if (sessionIdRef.current === targetSessionId && projectIdRef.current === targetProjectId) {
-          setSnapshotSyncStatus('error');
-        }
+        if (uploadSeq !== snapshotUploadSeqRef.current) return;
+        setSnapshotSyncStatus('error');
       });
   }, []);
 
@@ -859,6 +871,7 @@ export const MapPanel: React.FC<MapPanelProps> = ({
   // Restore saved drawings for the active project on reload / project switch
   useEffect(() => {
     const reqId = ++restoreReqIdRef.current;
+    snapshotUploadSeqRef.current += 1;
     drawingsReadyRef.current = false;
     if (snapshotTimerRef.current !== null) {
       window.clearTimeout(snapshotTimerRef.current);
@@ -997,6 +1010,7 @@ export const MapPanel: React.FC<MapPanelProps> = ({
     ro.observe(container);
 
     return () => {
+      snapshotUploadSeqRef.current += 1;
       if (snapshotTimerRef.current !== null) {
         window.clearTimeout(snapshotTimerRef.current);
         snapshotTimerRef.current = null;
@@ -1738,27 +1752,38 @@ export const MapPanel: React.FC<MapPanelProps> = ({
         </div>
 
         {/* Floating Bottom-Left Zoom Level & Snapshot Sync Status Badge */}
-        <div className="absolute bottom-2.5 left-2.5 z-20 flex items-center gap-1.5">
-          <span className="px-2 py-0.5 rounded bg-white/95 border border-slate-200 text-[11px] font-mono text-slate-700 shadow-xs pointer-events-none">
+        <div className="absolute bottom-2.5 left-2.5 z-20 flex items-center gap-1.5 pointer-events-none">
+          <span className="px-2 py-0.5 rounded bg-white/95 border border-slate-200 text-[11px] font-mono text-slate-700 shadow-xs">
             Zoom {zoomLevel}
           </span>
           {!readOnly && snapshotSyncStatus === 'error' && (
             <button
               type="button"
+              onPointerDown={(e) => e.stopPropagation()}
+              onWheel={(e) => e.stopPropagation()}
+              onDoubleClick={(e) => e.stopPropagation()}
               onClick={() => captureAndSyncSnapshot()}
               title="Map snapshot failed to sync to MCP — click to retry"
-              className="px-2 py-0.5 rounded bg-rose-50 border border-rose-300 text-[11px] font-medium text-rose-700 hover:bg-rose-100 shadow-xs cursor-pointer"
+              className="pointer-events-auto px-2 py-0.5 rounded bg-rose-50 border border-rose-300 text-[11px] font-medium text-rose-700 hover:bg-rose-100 shadow-xs cursor-pointer"
             >
               MCP sync failed · Retry
             </button>
           )}
           {!readOnly && drawings.length > 0 && snapshotSyncStatus === 'syncing' && (
-            <span className="px-2 py-0.5 rounded bg-blue-50/95 border border-blue-200 text-[11px] font-medium text-blue-700 shadow-xs pointer-events-none">
+            <span
+              role="status"
+              aria-live="polite"
+              className="px-2 py-0.5 rounded bg-blue-50/95 border border-blue-200 text-[11px] font-medium text-blue-700 shadow-xs"
+            >
               Syncing to MCP…
             </span>
           )}
           {!readOnly && drawings.length > 0 && snapshotSyncStatus === 'synced' && (
-            <span className="px-2 py-0.5 rounded bg-emerald-50/95 border border-emerald-200 text-[11px] font-medium text-emerald-700 shadow-xs pointer-events-none">
+            <span
+              role="status"
+              aria-live="polite"
+              className="px-2 py-0.5 rounded bg-emerald-50/95 border border-emerald-200 text-[11px] font-medium text-emerald-700 shadow-xs"
+            >
               Synced to MCP
             </span>
           )}
