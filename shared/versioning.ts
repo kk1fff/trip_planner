@@ -85,6 +85,16 @@ function diffBlockFields(prev: TripBlock, next: TripBlock, tz: string): FieldCha
       after: next.costEstimate || '(none)',
     });
   }
+  if (JSON.stringify(prev.places ?? []) !== JSON.stringify(next.places ?? [])) {
+    const p = prev.places ?? [];
+    const n = next.places ?? [];
+    const names = (l: typeof p) => l.map((x) => x.title || '(untitled)').join(', ') || '(none)';
+    changes.push({
+      field: 'places',
+      before: truncate(`${p.length}: ${names(p)}`),
+      after: truncate(`${n.length}: ${names(n)}`),
+    });
+  }
   if (prev.notes !== next.notes) {
     changes.push({
       field: 'notes',

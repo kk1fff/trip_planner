@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from 'react';
 import { ExternalLink, History, MapPin, Plus, Search, Trash2 } from 'lucide-react';
 import type {
   BlockCategory,
+  BlockPlace,
   DayHotel,
   HotelSlot,
   Project,
@@ -25,6 +26,7 @@ import {
 } from '../../shared/timezone';
 import { geocodeApi } from '../api';
 import type { EditorTarget } from './ScheduleGrid';
+import { BlockPlaces } from './BlockPlaces';
 
 interface EditPanelProps {
   project: Project;
@@ -65,6 +67,7 @@ interface EditPanelProps {
       durationText: string;
       costEstimate: string;
       notes: string;
+      places: BlockPlace[];
     }>
   ) => Promise<void>;
   onDeleteBlock: (blockId: string) => Promise<void>;
@@ -964,6 +967,13 @@ export const EditPanel: React.FC<EditPanelProps> = ({
           )}
         </div>
       </form>
+      {!isNew && activeBlock && activeBlock.kind === 'activity' && (
+        <BlockPlaces
+          places={activeBlock.places ?? []}
+          context={activeBlock.address || activeBlock.location}
+          onChange={(next) => onUpdateBlock(activeBlock.id, { places: next })}
+        />
+      )}
     </div>
   );
 };

@@ -35,6 +35,7 @@ import {
 import type {
   BlockCategory,
   BlockKind,
+  BlockPlace,
   DayHotel,
   HotelSlot,
   Project,
@@ -45,6 +46,16 @@ import type {
 
 const CATEGORY_ENUM = z.enum(['sightseeing', 'food', 'activity', 'hotel', 'other']);
 const TRAVEL_MODE_ENUM = z.enum(['transit', 'walking', 'driving', 'bicycling']);
+const PLACE_SCHEMA = z.object({
+  id: z.string().optional().describe('Existing place id (keep to preserve identity when replacing)'),
+  type: z.enum(['restaurant', 'cafe', 'shop', 'activity', 'sight', 'other']),
+  title: z.string().describe('Name of the store / restaurant / thing to do'),
+  address: z.string().optional(),
+  lat: z.number().min(-90).max(90).nullable().optional(),
+  lng: z.number().min(-180).max(180).nullable().optional(),
+});
+const PLACES_DESC =
+  'Mini-places to visit around this activity block (stores, restaurants, things to do), in visiting order. Rendered as a list in the editor and as small map markers when only this block is selected.';
 const BLOCK_KIND_ENUM = z.enum(['activity', 'transition']);
 const HOTEL_SLOT_ENUM = z.enum(['start', 'end']);
 const ISO_DATE_SCHEMA = z.string().regex(ISO_DATE_RE, 'Expected date in YYYY-MM-DD format');
@@ -149,6 +160,18 @@ function formatBlockForAgent(
     lng: block.lng,
     category: block.category,
     notes: block.notes,
+    places: block.places.map((pl) => ({
+      id: pl.id,
+      type: pl.type,
+      title: pl.title,
+      address: pl.address,
+      lat: pl.lat,
+      lng: pl.lng,
+      googleMapsUrl: buildGoogleMapsPlaceUrl(
+        [pl.title, pl.address].filter(Boolean).join(' ') ||
+          (pl.lat !== null && pl.lng !== null ? `${pl.lat},${pl.lng}` : '')
+      ),
+    })),
     googleMapsUrl: placeQuery ? buildGoogleMapsPlaceUrl(placeQuery) : null,
     updatedBy: block.updatedBy,
   };
@@ -709,6 +732,7 @@ export function createTripPlannerMcpServer(scope?: string | McpServerScope): Mcp
         .string()
         .optional()
         .describe('Tips, opening hours, or step-by-step transition instructions'),
+      places: z.array(PLACE_SCHEMA).optional().describe(PLACES_DESC),
     },
     async (args) => {
       const ctx = resolveTargetContext({ sessionId: args.sessionId, projectId: args.projectId });
@@ -743,6 +767,7 @@ export function createTripPlannerMcpServer(scope?: string | McpServerScope): Mcp
           durationText: args.durationText ?? '',
           costEstimate: args.costEstimate ?? '',
           notes: args.notes ?? '',
+          places: args.places as BlockPlace[] | undefined,
           updatedBy: 'agent',
         });
         recordProjectVersion(project.id, {
@@ -797,6 +822,14 @@ export function createTripPlannerMcpServer(scope?: string | McpServerScope): Mcp
         .string()
         .optional()
         .describe('Append researched info without erasing existing notes'),
+      places: z
+        .array(PLACE_SCHEMA)
+        .optional()
+        .describe(`REPLACE the whole ordered places list. ${PLACES_DESC}`),
+      addPlaces: z
+        .array(PLACE_SCHEMA)
+        .optional()
+        .describe('APPEND places to the end of the existing list without touching current ones'),
     },
     async (args) => {
       const ctx = resolveTargetContext({ sessionId: args.sessionId, projectId: args.projectId });
@@ -855,6 +888,8 @@ export function createTripPlannerMcpServer(scope?: string | McpServerScope): Mcp
           costEstimate: args.costEstimate,
           notes: args.notes,
           appendNotes: args.appendNotes,
+          places: args.places as BlockPlace[] | undefined,
+          addPlaces: args.addPlaces as BlockPlace[] | undefined,
           updatedBy: 'agent',
         });
 
@@ -1053,6 +1088,7 @@ export function createTripPlannerMcpServer(scope?: string | McpServerScope): Mcp
             durationText: z.string().optional(),
             costEstimate: z.string().optional(),
             notes: z.string().optional(),
+            places: z.array(PLACE_SCHEMA).optional().describe(PLACES_DESC),
           })
         )
         .min(1),
@@ -1103,6 +1139,7 @@ export function createTripPlannerMcpServer(scope?: string | McpServerScope): Mcp
               durationText: b.durationText ?? '',
               costEstimate: b.costEstimate ?? '',
               notes: b.notes ?? '',
+              places: b.places as BlockPlace[] | undefined,
             };
           }),
         });

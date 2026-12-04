@@ -6,6 +6,7 @@ import type {
   AppSnapshot,
   BlockCategory,
   BlockKind,
+  BlockPlace,
   DayHotel,
   HotelSlot,
   HotelTzPolicy,
@@ -31,6 +32,7 @@ import {
   parseTimeToMinutes,
   zonedLocalToUtcMs,
 } from '../shared/timezone.js';
+import { normalizePlaces, parsePlacesJson } from '../shared/places.js';
 import { computeVersionDiff, summarizeVersionDiff } from '../shared/versioning.js';
 
 const DATA_DIR = process.env.DATA_DIR || path.join(process.cwd(), 'data');
@@ -187,6 +189,7 @@ db.exec(`
     duration_text TEXT NOT NULL DEFAULT '',
     cost_estimate TEXT NOT NULL DEFAULT '',
     notes TEXT NOT NULL DEFAULT '',
+    places_json TEXT NOT NULL DEFAULT '[]',
     updated_by TEXT NOT NULL DEFAULT 'user',
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
@@ -269,6 +272,14 @@ db.exec(`
   }
 }
 
+/** Blocks gained an ordered `places_json` list; add the column to existing databases. */
+{
+  const blockCols = db.prepare('PRAGMA table_info(blocks)').all() as Array<{ name?: string }>;
+  if (!blockCols.some((c) => c.name === 'places_json')) {
+    db.exec("ALTER TABLE blocks ADD COLUMN places_json TEXT NOT NULL DEFAULT '[]'");
+  }
+}
+
 function nowIso(): string {
   return new Date().toISOString();
 }
@@ -327,6 +338,7 @@ function mapBlock(row: Record<string, unknown>): TripBlock {
     durationText: String(row.duration_text ?? ''),
     costEstimate: String(row.cost_estimate ?? ''),
     notes: String(row.notes ?? ''),
+    places: parsePlacesJson(row.places_json),
     updatedBy: row.updated_by === 'agent' ? 'agent' : 'user',
     createdAt: String(row.created_at),
     updatedAt: String(row.updated_at),
@@ -721,6 +733,7 @@ export function createBlock(input: {
   durationText?: string;
   costEstimate?: string;
   notes?: string;
+  places?: BlockPlace[];
   updatedBy?: 'user' | 'agent';
 }): TripBlock {
   const proj = getProject(input.projectId);
@@ -745,8 +758,8 @@ export function createBlock(input: {
        id, project_id, kind, start_utc, end_utc, topic,
        location, address, lat, lng, category,
        travel_mode, duration_text, cost_estimate,
-       notes, updated_by, created_at, updated_at
-     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+       notes, places_json, updated_by, created_at, updated_at
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
   ).run(
     id,
     input.projectId,
@@ -763,6 +776,7 @@ export function createBlock(input: {
     input.durationText?.trim() ?? '',
     input.costEstimate?.trim() ?? '',
     input.notes ?? '',
+    JSON.stringify(kind === 'activity' ? normalizePlaces(input.places) : []),
     input.updatedBy ?? 'user',
     now,
     now
@@ -789,6 +803,10 @@ export function updateBlock(
     costEstimate?: string;
     notes?: string;
     appendNotes?: string;
+    /** Replace the whole ordered places list. */
+    places?: BlockPlace[];
+    /** Append to the existing places list. */
+    addPlaces?: BlockPlace[];
     updatedBy?: 'user' | 'agent';
   }
 ): TripBlock | null {
@@ -815,13 +833,25 @@ export function updateBlock(
       : patch.appendNotes.trim();
   }
 
+  let places = current.places;
+  if (patch.places !== undefined) {
+    if (!Array.isArray(patch.places)) throw new Error('places must be an array.');
+    places = normalizePlaces(patch.places);
+  }
+  if (patch.addPlaces !== undefined) {
+    if (!Array.isArray(patch.addPlaces)) throw new Error('addPlaces must be an array.');
+    places = normalizePlaces([...places, ...patch.addPlaces]);
+  }
+  const finalKind = patch.kind ?? current.kind;
+  if (finalKind !== 'activity') places = [];
+
   const now = nowIso();
   db.prepare(
     `UPDATE blocks
      SET kind = ?, start_utc = ?, end_utc = ?, topic = ?,
          location = ?, address = ?, lat = ?, lng = ?, category = ?,
          travel_mode = ?, duration_text = ?, cost_estimate = ?,
-         notes = ?, updated_by = ?, updated_at = ?
+         notes = ?, places_json = ?, updated_by = ?, updated_at = ?
      WHERE id = ?`
   ).run(
     patch.kind ?? current.kind,
@@ -837,6 +867,7 @@ export function updateBlock(
     patch.durationText !== undefined ? patch.durationText.trim() : current.durationText,
     patch.costEstimate !== undefined ? patch.costEstimate.trim() : current.costEstimate,
     notes,
+    JSON.stringify(places),
     patch.updatedBy ?? current.updatedBy,
     now,
     id
@@ -994,6 +1025,7 @@ export function replaceProjectPlan(
       durationText?: string;
       costEstimate?: string;
       notes?: string;
+      places?: BlockPlace[];
     }>;
   }
 ): { project: Project; blocks: TripBlock[]; hotels: DayHotel[] } {
@@ -1327,8 +1359,8 @@ export function restoreProjectVersion(
          id, project_id, kind, start_utc, end_utc, topic,
          location, address, lat, lng, category,
          travel_mode, duration_text, cost_estimate,
-         notes, updated_by, created_at, updated_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+         notes, places_json, updated_by, created_at, updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     );
     for (const b of snap.blocks) {
       insertBlock.run(
@@ -1347,6 +1379,7 @@ export function restoreProjectVersion(
         b.durationText,
         b.costEstimate,
         b.notes,
+        JSON.stringify(normalizePlaces(b.places)),
         b.updatedBy,
         b.createdAt,
         b.updatedAt
@@ -1457,6 +1490,7 @@ export function branchProjectFromVersion(
         durationText: b.durationText,
         costEstimate: b.costEstimate,
         notes: b.notes,
+        places: b.places,
         updatedBy: b.updatedBy,
       });
     }

@@ -1,5 +1,8 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import L from 'leaflet';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { useHoveredPlace } from '../placesStore';
+import { PLACE_ICONS } from './BlockPlaces';
 import { setWorkerUrl } from 'maplibre-gl';
 import maplibreWorkerUrl from 'maplibre-gl/dist/maplibre-gl-worker.mjs?url';
 import { maplibreGL } from '@maplibre/maplibre-gl-leaflet';
@@ -1070,6 +1073,52 @@ export const MapPanel: React.FC<MapPanelProps> = ({
       scheduleSnapshotSync(250);
     }
   }, [drawings, scheduleSnapshotSync]);
+
+  // Places only show when exactly one block is selected (never in multi-select / route view).
+  const focusedBlock = useMemo(() => {
+    if (isTransitionHighlight || selectedNodes.length !== 1) return null;
+    const k = selectedNodes[0];
+    if (!k.startsWith('blk:')) return null;
+    const b = blocks.find((x) => x.id === k.slice(4));
+    return b && b.kind === 'activity' ? b : null;
+  }, [selectedNodes, blocks, isTransitionHighlight]);
+  const focusedPlaces = focusedBlock?.places;
+  const hoveredPlaceId = useHoveredPlace();
+  const placesGroupRef = useRef<L.LayerGroup | null>(null);
+
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map) return;
+    // The map can be torn down and rebuilt (StrictMode), so re-attach if our group is stale.
+    if (!placesGroupRef.current || !map.hasLayer(placesGroupRef.current)) {
+      placesGroupRef.current = L.layerGroup().addTo(map);
+    }
+    const g = placesGroupRef.current;
+    g.clearLayers();
+    if (!focusedBlock) return;
+    (focusedPlaces ?? []).forEach((pl, i) => {
+      if (pl.lat === null || pl.lng === null) return;
+      const hot = pl.id === hoveredPlaceId;
+      const size = hot ? 28 : 20;
+      const Icon = PLACE_ICONS[pl.type];
+      const svg = renderToStaticMarkup(
+        <Icon className={hot ? 'w-4 h-4' : 'w-3 h-3'} />
+      );
+      const icon = L.divIcon({
+        className: 'trip-pin-icon',
+        html: `<div style="width:${size}px;height:${size}px;border-radius:${hot ? 9 : 6}px;background:${hot ? '#d97706' : '#f59e0b'};color:#fff;display:flex;align-items:center;justify-content:center;border:2px solid #fff;box-shadow:${hot ? '0 0 0 4px rgba(245,158,11,0.35),0 2px 8px rgba(0,0,0,0.4)' : '0 1px 4px rgba(0,0,0,0.3)'};opacity:${hot ? 1 : 0.88};">${svg}</div>`,
+        iconSize: [size, size],
+        iconAnchor: [size / 2, size / 2],
+      });
+      const marker = L.marker([pl.lat, pl.lng], { icon, zIndexOffset: hot ? 400 : 100 + i })
+        .bindTooltip(safeTooltipEl(`${i + 1}. ${pl.title || 'Untitled place'}`), {
+          direction: 'top',
+          offset: [0, hot ? -10 : -4],
+        })
+        .addTo(g);
+      if (hot) marker.openTooltip();
+    });
+  }, [focusedBlock, focusedPlaces, hoveredPlaceId]);
 
   // Render curved directional stop connectors and markers on Leaflet (no road routing)
   useEffect(() => {
