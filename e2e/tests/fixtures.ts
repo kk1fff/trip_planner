@@ -43,7 +43,7 @@ const TILE = solidPng(0xe5, 0xe7, 0xeb);
  * Makes the browser hermetic: the vector style host is refused (the app then falls back to its
  * raster layer), raster tiles are a flat colour, and any other off-origin request fails the test.
  */
-async function isolateNetwork(page: Page, offOrigin: string[]) {
+export async function isolateNetwork(page: Page, offOrigin: string[]) {
   const appOrigin = new URL(process.env.BASE_URL ?? 'http://web:3001').origin;
   // One handler, exact hostname matching, no ordering dependencies.
   await page.route(
@@ -166,4 +166,32 @@ export async function readSessionId(page: Page): Promise<string> {
   const id = (await page.getByTestId('session-key-value').textContent())!.trim();
   await page.keyboard.press('Escape');
   return id;
+}
+
+import type { Browser, BrowserContext } from '@playwright/test';
+
+/**
+ * A fresh browser profile (own cookies => own sessions) with the same network isolation as the `page`
+ * fixture. Call `done()` at the end: it closes the context and fails on any third-party request.
+ */
+export async function newIsolatedContext(browser: Browser, opts: { storageState?: string } = {}): Promise<{ ctx: BrowserContext; page: Page; done: () => Promise<void> }> {
+  const ctx = await browser.newContext({
+    baseURL: process.env.BASE_URL ?? 'http://web:3001',
+    viewport: { width: 1440, height: 900 },
+    timezoneId: 'UTC',
+    locale: 'en-US',
+    colorScheme: 'light',
+    ...opts,
+  });
+  const page = await ctx.newPage();
+  const offOrigin: string[] = [];
+  await isolateNetwork(page, offOrigin);
+  return {
+    ctx,
+    page,
+    done: async () => {
+      await ctx.close();
+      expect(offOrigin, 'the app must not call third-party hosts directly').toEqual([]);
+    },
+  };
 }

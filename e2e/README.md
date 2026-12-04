@@ -42,3 +42,4 @@ Reports and traces land in `e2e/out/` (`out/report/index.html`).
 ## Known product observations
 - The client never calls `/api/osrm-route` (`fetchOsrmRouteApi` is unused), so the in-app route is a straight dashed line; the endpoint is covered by `server/api.test.ts` only.
 - `map-route › day selector focuses the map…` is `test.fixme`: under parallel load the day-2 pin sometimes isn't centred after switching days (suspected map/day-focus race, see the comment in the spec).
+- `--update` / `--update-missing` (like any extra args) skip the persistence phases.

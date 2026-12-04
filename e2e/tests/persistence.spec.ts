@@ -1,11 +1,12 @@
 import fs from 'node:fs';
-import { test, expect, openProject, seedBlocks, readSessionId, connectMcp } from './fixtures';
+import { test, expect, openProject, seedBlocks, readSessionId, connectMcp, newIsolatedContext } from './fixtures';
 
 // Phase "before": write state. run.sh then restarts the `web` container (same data volume).
 // Phase "after": the same browser profile must still see everything, with the same session.
 const STATE = '/work/out/persist.json';
 const STORAGE = '/work/out/persist-storage.json';
 const phase = process.env.E2E_PHASE;
+if (!phase) throw new Error('persistence.spec.ts is two-phase: run it through e2e/run.sh (E2E_PHASE=before|after)');
 
 test('before restart: create a project, blocks, an MCP edit and a checkpoint', async ({ page, api }) => {
   test.skip(phase !== 'before');
@@ -27,10 +28,8 @@ test('before restart: create a project, blocks, an MCP edit and a checkpoint', a
 test('after restart: data, version history, session cookie and MCP scope all survive', async ({ browser, api }) => {
   test.skip(phase !== 'after');
   const { projectId, sessionId, versionCount } = JSON.parse(fs.readFileSync(STATE, 'utf8'));
-  const ctx = await browser.newContext({ baseURL: process.env.BASE_URL ?? 'http://web:3001', storageState: STORAGE, viewport: { width: 1440, height: 900 } });
-  const page = await ctx.newPage();
+  const { page, done } = await newIsolatedContext(browser, { storageState: STORAGE });
   try {
-    await page.route((u) => u.origin !== (process.env.BASE_URL ?? 'http://web:3001'), (r) => r.abort());
     await openProject(page, projectId);
     await expect(page.getByLabel('Temple, 10:00–11:00').first()).toBeVisible();
     await expect(page.getByLabel('Agent lunch, 13:00–14:00').first()).toBeVisible();
@@ -52,6 +51,6 @@ test('after restart: data, version history, session cookie and MCP scope all sur
       await mcp.close();
     }
   } finally {
-    await ctx.close();
+    await done();
   }
 });

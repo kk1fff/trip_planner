@@ -21,13 +21,14 @@ test('ordered multi-select: numbered badges, route line, reverse, clear, and the
   const order = async () => (await dock.innerText()).replace(/\s+/g, ' ');
   expect(await order()).toMatch(/Shibuya Crossing.*Senso-ji.*Tokyo Tower/);
 
-  // numbered badges on the schedule reflect that order
-  await expect(page.getByLabel('Shibuya Crossing, 15:00–16:00').first()).toContainText('1');
-  await expect(page.getByLabel('Senso-ji, 09:00–10:00').first()).toContainText('2');
-  await expect(page.getByLabel('Tokyo Tower, 12:00–13:00').first()).toContainText('3');
+  // numbered badges on the schedule reflect that order (and only selected blocks have one)
+  const badge = (label: string) => page.getByLabel(label).first().getByTestId('order-badge');
+  await expect(badge('Shibuya Crossing, 15:00–16:00')).toHaveText('1');
+  await expect(badge('Senso-ji, 09:00–10:00')).toHaveText('2');
+  await expect(badge('Tokyo Tower, 12:00–13:00')).toHaveText('3');
 
   // the ordered route is drawn on the map (note: the client does not call /api/osrm-route today, so the line is a straight dashed one)
-  await expect(page.locator('.leaflet-overlay-pane path').first()).toBeAttached();
+  await expect(page.locator('.leaflet-overlay-pane path[stroke-dasharray]')).not.toHaveCount(0);
 
   // reverse flips the order
   await page.getByRole('button', { name: 'Reverse visit order' }).click();
@@ -46,13 +47,18 @@ test('ordered multi-select: numbered badges, route line, reverse, clear, and the
 
   // clearing empties the selection
   await page.getByRole('button', { name: 'Clear selected stops' }).click();
-  await expect(page.getByLabel('Senso-ji, 09:00–10:00').first()).not.toContainText('2');
+  await expect(page.getByTestId('order-badge')).toHaveCount(0);
 });
 
-// FIXME(flaky, suspected product race): when the suite runs in parallel (CPU contention), switching from
-// day 1 to day 2 sometimes leaves the map zoomed at the right level but with the day-2 pin nowhere near the
-// viewport centre for >10s (seen ~50% of full-suite runs, never when run alone or with a settle delay).
-// Un-fixme once the day-focus / marker-layer interaction is investigated.
+// FIXME(product race, root cause identified by code reading, not yet reproduced in isolation):
+// client/components/MapPanel.tsx ~1335-1360: picking a day changes the selection -> fitBounds() -> with a single
+// stop, map.setView(pt, 14, { animate: true }). Day 1 starts an animated zoom (11 -> 14); Leaflet keeps
+// `_animatingZoom` set until transitionend / a 250 ms fallback. Clicking day 2 meanwhile is a 14 -> 14 setView,
+// which takes the animated *pan* path (that path does not check `_animatingZoom`); when the stale zoom animation
+// finishes, `_onZoomTransitionEnd` snaps the view back to day 1's centre. Result: right zoom, wrong centre,
+// seen ~50% of the time when the suite runs in parallel (CPU contention), never with a settle delay.
+// Fix options: setView(..., { animate: false }) in the day-focus effect, or defer to map.once('zoomend') while
+// an animation runs. Un-fixme once fixed. (The test also should then filter to the day-2 pin specifically.)
 test.fixme('day selector focuses the map on that day\'s stops', async ({ page, api }) => {
   const p = await api.createProject({ name: 'Pins' });
   await seedBlocks(api, p.id, [
