@@ -11,11 +11,13 @@ export async function getSnapshot(store: Store, sessionId: string): Promise<AppS
   if (!session) throw new Error('Session not found or expired.');
   const project = await store.getProject(session.projectId);
   if (!project) throw new Error('Project not found.');
-  const [blocks, hotels, latest, version] = await Promise.all([
+  // The version is read BEFORE the content: if a write lands in between, the token is older than
+  // the content (at worst a spurious conflict), never newer (which would let a stale edit through).
+  const version = await store.getCurrentVersion(project.id);
+  const [blocks, hotels, latest] = await Promise.all([
     store.listBlocks(project.id),
     store.listHotels(project.id),
     store.getLatestVersion(project.id),
-    store.getCurrentVersion(project.id),
   ]);
   const current = version ?? latest?.versionNum ?? 1;
   return {

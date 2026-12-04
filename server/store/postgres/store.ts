@@ -1,4 +1,5 @@
 import type pg from 'pg';
+import { toJson } from './json.js';
 import type {
   DayHotel,
   MapSnapshotRecord,
@@ -251,7 +252,7 @@ export class PostgresStore implements Store {
         const now = nowIso();
         await tx.query(
           'UPDATE blocks SET start_utc = $2, end_utc = $3, updated_at = $4, data = $5::jsonb WHERE id = $1',
-          [blockId, f.startUtc, f.endUtc, now, JSON.stringify(blockBag(f))]
+          [blockId, f.startUtc, f.endUtc, now, toJson(blockBag(f))]
         );
         await touchProject(tx, projectId, now);
         const { rows } = await tx.query('SELECT * FROM blocks WHERE id = $1', [blockId]);
@@ -295,7 +296,7 @@ export class PostgresStore implements Store {
       id = String(found.rows[0].id);
       await tx.query(
         'UPDATE day_hotels SET instant_utc = $2, updated_at = $3, data = $4::jsonb WHERE id = $1',
-        [id, f.instantUtc, now, JSON.stringify(hotelBag(f))]
+        [id, f.instantUtc, now, toJson(hotelBag(f))]
       );
     } else {
       id = await insertHotelRow(tx, projectId, f, { updatedAt: now });
@@ -551,7 +552,7 @@ export class PostgresStore implements Store {
     const now = nowIso();
     await tx.query(
       'INSERT INTO projects (id, current_version, created_at, updated_at, data) VALUES ($1, 1, $2, $2, $3::jsonb)',
-      [id, now, JSON.stringify({ v: 1, name: f.name, description: f.description, homeTimezone: f.homeTimezone, dates: f.dates })]
+      [id, now, toJson({ v: 1, name: f.name, description: f.description, homeTimezone: f.homeTimezone, dates: f.dates })]
     );
   }
 
@@ -621,7 +622,7 @@ export class PostgresStore implements Store {
     const { rows } = await this.pool.query(
       `UPDATE project_versions
           SET is_checkpoint = $2::boolean,
-              data = jsonb_set(data, '{checkpointName}', to_jsonb($3::text))
+              data = jsonb_set(data, '{checkpointName}', COALESCE(to_jsonb($3::text), 'null'::jsonb))
         WHERE id = $1 RETURNING *`,
       [target.rows[0].id, cleaned !== null, cleaned]
     );
@@ -651,7 +652,7 @@ export class PostgresStore implements Store {
         proj.id,
         Date.now() + SESSION_TTL_MS,
         now,
-        JSON.stringify(
+        toJson(
           sessionBag({
             displayTimezone: proj.homeTimezone,
             displayTimezonePinned: false,
@@ -722,7 +723,7 @@ export class PostgresStore implements Store {
       `UPDATE sessions SET data = data || $2::jsonb, updated_at = $3 WHERE session_id = $1`,
       [
         current.sessionId,
-        JSON.stringify({
+        toJson({
           displayTimezone: f.displayTimezone,
           displayTimezonePinned: f.displayTimezonePinned,
           hotelTzPolicy: f.hotelTzPolicy,
@@ -767,7 +768,7 @@ export class PostgresStore implements Store {
         proj.id,
         n.imageBase64,
         now,
-        JSON.stringify(mapBag({ width: n.width, height: n.height, zoom: n.zoom, center: n.center, bounds: n.bounds, drawings: n.drawings })),
+        toJson(mapBag({ width: n.width, height: n.height, zoom: n.zoom, center: n.center, bounds: n.bounds, drawings: n.drawings })),
       ]
     );
     return {

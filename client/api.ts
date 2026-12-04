@@ -16,7 +16,7 @@ import type {
   TripBlock,
   VersionActor,
 } from '../shared/types';
-import { projectIdForVersionedWrite, SerialQueue, VersionTracker } from './versionSync';
+import { projectIdForVersionedWrite, SerialQueue, tokenNumber, VersionTracker } from './versionSync';
 
 const RECENT_KEY = 'tripcanvas_recent_projects';
 const PROJECT_PATH_RE = /^\/p\/([a-zA-Z0-9_-]{1,64})\/?$/;
@@ -155,16 +155,25 @@ async function apiRequest<T>(url: string, init?: RequestInit, retried = false): 
   }
 
   const projectForVersion = PROJECT_API_RE.exec(url)?.[1];
-  if (projectForVersion) versions.note(decodeURIComponent(projectForVersion), res.headers.get('X-Project-Version'));
+  // Only our own successful write moves the token on its own, and only when nobody else wrote in
+  // between (it is exactly one ahead of what we based it on). Anything else must come with fresh
+  // content (snapshot load or SSE), otherwise we would claim to have seen changes we have not.
+  const sentBase = (init?.headers as Record<string, string> | undefined)?.['If-Match'];
+  if (projectForVersion && res.ok && sentBase) {
+    const next = tokenNumber(res.headers.get('X-Project-Version'));
+    const base = tokenNumber(sentBase);
+    if (next !== null && base !== null && next === base + 1) {
+      versions.note(decodeURIComponent(projectForVersion), res.headers.get('X-Project-Version'));
+    }
+  }
 
   if (!res.ok) {
     let msg = `Request failed (${res.status})`;
     let code: string | undefined;
     try {
-      const body = (await res.json()) as { error?: string; code?: string; versionToken?: string };
+      const body = (await res.json()) as { error?: string; code?: string };
       if (body.error) msg = body.error;
       code = body.code;
-      if (projectForVersion) versions.note(decodeURIComponent(projectForVersion), body.versionToken);
     } catch {
       // ignore
     }

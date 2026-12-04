@@ -112,22 +112,107 @@ test('Import: legacy SQLite is copied into Postgres once, faithfully, without to
   }
 });
 
-test('Import: no legacy file means a fresh install; a later-appearing file is never imported', async () => {
+test('Import: content that changed without a history entry is recorded as its own version', async () => {
+  const dir = tmp();
+  const file = buildLegacySqlite(dir);
+  try {
+    const legacy = new DatabaseSync(file);
+    legacy.exec("UPDATE blocks SET topic = 'Edited without history' WHERE id = 'blk_a2'");
+    legacy.close();
+    await withDb(async (url) => {
+      const { store } = await openStore({ config: testStoreConfig(url), sqliteImportDir: dir });
+      try {
+        const v = await store.listVersions('proj_a');
+        assert.deepEqual(v.map((x) => [x.versionNum, x.action]).slice(0, 2), [[3, 'import_sync'], [2, 'create_block']]);
+        assert.equal(await store.getCurrentVersion('proj_a'), 3);
+        // untouched projects get no extra version
+        assert.equal((await store.listVersions('proj_b')).length, 1);
+      } finally {
+        await store.close();
+      }
+    });
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Import: no legacy file starts empty without recording a decision; a file that appears later is still imported while the database is empty', async () => {
   const dir = tmp();
   try {
     await withDb(async (url) => {
       const first = await openStore({ config: testStoreConfig(url), sqliteImportDir: dir });
       assert.equal(first.startup.import.status, 'fresh_install');
       await first.store.close();
+      const pool = new pg.Pool({ connectionString: url, max: 1 });
+      assert.equal((await pool.query("SELECT 1 FROM app_meta WHERE key = 'sqlite_import'")).rowCount, 0, 'no marker for a missing file');
+      await pool.end();
 
       buildLegacySqlite(dir);
       const second = await openStore({ config: testStoreConfig(url), sqliteImportDir: dir });
       try {
-        assert.equal(second.startup.import.status, 'already_decided');
-        assert.equal((await counts(url)).projects, 0);
+        assert.equal(second.startup.import.status, 'imported');
+        assert.equal((await counts(url)).projects, 2);
       } finally {
         await second.store.close();
       }
+    });
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Import: once the app has data of its own, a legacy file that shows up later is never imported', async () => {
+  const dir = tmp();
+  try {
+    await withDb(async (url) => {
+      const first = await openStore({ config: testStoreConfig(url), sqliteImportDir: dir });
+      await first.store.createProject({ name: 'Created after a misconfigured start', actor: 'user' });
+      await first.store.close();
+      buildLegacySqlite(dir);
+      const second = await openStore({ config: testStoreConfig(url), sqliteImportDir: dir });
+      try {
+        assert.equal(second.startup.import.status, 'skipped_nonempty');
+        assert.equal((await counts(url)).projects, 1);
+      } finally {
+        await second.store.close();
+      }
+    });
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Import: text Postgres cannot store (NUL, lone surrogates) is cleaned instead of aborting the import', async () => {
+  const dir = tmp();
+  const file = buildLegacySqlite(dir);
+  try {
+    const legacy = new DatabaseSync(file);
+    const bad = JSON.stringify({ addedCount: 0, modifiedCount: 0, removedCount: 0, projectChanges: [{ field: 'notes', before: 'a\u0000b', after: 'x\ud83d' }], blocks: [], hotels: [] });
+    legacy.prepare("UPDATE project_versions SET diff_json = ? WHERE id = 'ver_a2'").run(bad);
+    legacy.prepare("UPDATE blocks SET notes = ? WHERE id = 'blk_a1'").run('go \ud83d early');
+    legacy.close();
+    await withDb(async (url) => {
+      const { store, startup } = await openStore({ config: testStoreConfig(url), sqliteImportDir: dir });
+      try {
+        assert.equal(startup.import.status, 'imported');
+        const d = (await store.getVersion('proj_a', 'ver_a2'))!.diff.projectChanges[0];
+        assert.deepEqual([d.before, d.after], ['ab', 'x\ufffd']);
+      } finally {
+        await store.close();
+      }
+    });
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Import: a corrupt legacy file stops startup and leaves nothing behind', async () => {
+  const dir = tmp();
+  fs.writeFileSync(path.join(dir, 'trip_planner.db'), 'this is not a database');
+  try {
+    await withDb(async (url) => {
+      await assert.rejects(openStore({ config: testStoreConfig(url), sqliteImportDir: dir }));
+      assert.equal((await counts(url)).projects, 0);
     });
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });

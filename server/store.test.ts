@@ -222,3 +222,25 @@ test('Store: health reports ok and the server version', async () => {
     assert.match(h.serverVersion, /^17/);
   });
 });
+
+test('Store: a checkpoint name can be set and cleared', async () => {
+  await withDb(async (db) => {
+    const p = await db.store.createProject({ name: 'T', actor: 'user' });
+    const named = await db.store.saveCheckpoint(p.id, { checkpointName: 'Before cleanup' });
+    assert.equal(named.checkpointName, 'Before cleanup');
+    const cleared = await db.store.saveCheckpoint(p.id, { checkpointName: '  ', versionId: named.id });
+    assert.equal(cleared.checkpointName, null);
+    assert.equal((await db.store.listVersions(p.id, { checkpointsOnly: true })).length, 0);
+  });
+});
+
+test('Store: text Postgres cannot hold (NUL, lone surrogates, emoji at a truncation point) never blocks a save', async () => {
+  await withDb(async (db) => {
+    const p = await db.store.createProject({ name: 'T', actor: 'user' });
+    const notes = `${'x'.repeat(88)}😀😀 tail \u0000 \ud83d`;
+    const b = await db.store.createBlock({ baseVersion: 1 }, p.id, { ...newBlock('emoji'), notes, address: `${'日'.repeat(58)}🗼🗼` }, meta);
+    const u = await db.store.updateBlock({ baseVersion: b.newVersion }, b.block.id, { notes: `${notes} more` }, meta);
+    assert.equal(u!.newVersion, 3);
+    assert.ok(!(await db.store.getBlock(b.block.id))!.notes.includes('\u0000'));
+  });
+});

@@ -11,6 +11,8 @@ import { createTripPlannerMcpServer } from './mcp.js';
 import { getSnapshot } from './snapshot.js';
 import {
   ConflictError,
+  NotFoundError,
+  StoreUnavailableError,
   type ImportReport,
   type Precondition,
   type Store,
@@ -115,6 +117,18 @@ export function createApp(rt: AppRuntime): express.Express {
         code: 'conflict',
         versionToken: projectId ? mintVersionToken(projectId, err.currentVersion) : undefined,
       });
+      return;
+    }
+    if (err instanceof NotFoundError) {
+      res.status(404).json({ error: err.message });
+      return;
+    }
+    // Database trouble (outage, constraint violation we did not anticipate) is the server's problem,
+    // not bad input, and its message (host, SQL) is not for the client.
+    const e = err as { code?: unknown; severity?: unknown };
+    if (err instanceof StoreUnavailableError || (typeof e.code === 'string' && /^[0-9A-Z]{5}$/.test(e.code) && e.severity)) {
+      console.error('Database error:', err);
+      res.status(503).json({ error: 'The database could not complete this request. Try again shortly.' });
       return;
     }
     res.status(400).json({ error: (err as Error).message });

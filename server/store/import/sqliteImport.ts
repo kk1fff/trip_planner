@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import { toJson } from '../postgres/json.js';
 import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -9,7 +10,8 @@ import { parsePlacesJson } from '../../../shared/places.js';
 import { summarizeVersionDiff } from '../../../shared/versioning.js';
 import { nowIso } from '../../domain/common.js';
 import { SHAPE_VERSION, sessionBag, versionBag } from '../postgres/rows.js';
-import { buildSnapshot, insertVersion, touchedKeysFromDiff } from '../postgres/tx.js';
+import { buildSnapshot, insertVersion, latestSnapshot, touchedKeysFromDiff } from '../postgres/tx.js';
+import { computeVersionDiff } from '../../../shared/versioning.js';
 
 /**
  * One-time import of the legacy SQLite database (design doc, section 10).
@@ -59,17 +61,27 @@ async function writeMarker(client: pg.PoolClient, value: Record<string, unknown>
   await client.query(
     `INSERT INTO app_meta (key, value, written_at) VALUES ($1, $2::jsonb, $3)
      ON CONFLICT (key) DO NOTHING`,
-    [IMPORT_MARKER_KEY, JSON.stringify(value), nowIso()]
+    [IMPORT_MARKER_KEY, toJson(value), nowIso()]
   );
 }
 
 function copyLegacyDb(dir: string): { path: string; cleanup: () => void } {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'tripcanvas-import-'));
-  for (const suffix of ['', '-wal', '-shm']) {
+  for (const suffix of ['', '-wal']) {
     const src = path.join(dir, LEGACY_DB_FILE + suffix);
     if (fs.existsSync(src)) fs.copyFileSync(src, path.join(tmp, LEGACY_DB_FILE + suffix));
   }
   return { path: path.join(tmp, LEGACY_DB_FILE), cleanup: () => fs.rmSync(tmp, { recursive: true, force: true }) };
+}
+
+/** Only "does not exist" means absent; permission problems and the like must stop startup. */
+function legacyFileExists(file: string): boolean {
+  try {
+    return fs.statSync(file).isFile();
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return false;
+    throw new Error(`SQLite import aborted: cannot access ${file}: ${(err as Error).message}`);
+  }
 }
 
 /** Caller holds the startup advisory lock. `dir` is where `trip_planner.db` would live. */
@@ -81,8 +93,14 @@ export async function runSqliteImport(
   if (marker) return { status: 'already_decided', earlier: marker.status };
 
   const legacyFile = dir ? path.join(dir, LEGACY_DB_FILE) : null;
-  if (!legacyFile || !fs.existsSync(legacyFile)) {
-    await writeMarker(client, { status: 'fresh_install' });
+  if (!legacyFile || !legacyFileExists(legacyFile)) {
+    // No marker is written: a wrong path or a late mount must not turn into a permanent decision.
+    // Data created in the meantime is protected by the "Postgres already has projects" check below.
+    console.warn(
+      legacyFile
+        ? `No legacy SQLite database at ${legacyFile}; starting empty.`
+        : 'SQLITE_IMPORT_DIR is not set; starting without a SQLite import.'
+    );
     return { status: 'fresh_install' };
   }
 
@@ -97,11 +115,16 @@ export async function runSqliteImport(
   }
 
   const copy = copyLegacyDb(dir!);
-  const src = new DatabaseSync(copy.path);
+  let src: DatabaseSync | undefined;
   try {
+    src = new DatabaseSync(copy.path);
+    const check = src.prepare('PRAGMA quick_check').all() as Array<Record<string, unknown>>;
+    if (check.length !== 1 || Object.values(check[0])[0] !== 'ok') {
+      throw new Error(`SQLite import aborted: the legacy database failed its integrity check (${JSON.stringify(check).slice(0, 300)}).`);
+    }
     await client.query('BEGIN');
     try {
-      const counts = await importAll(client, src);
+      const counts = await importAll(client, src!);
       await writeMarker(client, { status: 'imported', counts, at: nowIso() });
       await client.query('COMMIT');
       return { status: 'imported', counts };
@@ -110,7 +133,7 @@ export async function runSqliteImport(
       throw err;
     }
   } finally {
-    src.close();
+    src?.close();
     copy.cleanup();
   }
 }
@@ -144,7 +167,7 @@ async function importAll(client: pg.PoolClient, src: DatabaseSync): Promise<Reco
         p.id,
         p.created_at,
         p.updated_at,
-        JSON.stringify({
+        toJson({
           v: SHAPE_VERSION,
           name: String(p.name),
           description: String(p.description ?? ''),
@@ -168,7 +191,7 @@ async function importAll(client: pg.PoolClient, src: DatabaseSync): Promise<Reco
         Number(b.end_utc),
         b.created_at,
         b.updated_at,
-        JSON.stringify({
+        toJson({
           v: SHAPE_VERSION,
           kind: b.kind === 'transition' ? 'transition' : 'activity',
           topic: String(b.topic),
@@ -201,7 +224,7 @@ async function importAll(client: pg.PoolClient, src: DatabaseSync): Promise<Reco
         h.local_date,
         num(h.instant_utc),
         h.updated_at,
-        JSON.stringify({
+        toJson({
           v: SHAPE_VERSION,
           localTimezone: normalizeTimezone(String(h.local_timezone ?? 'Asia/Tokyo'), 'Asia/Tokyo'),
           localTime: String(h.local_time ?? ''),
@@ -232,7 +255,7 @@ async function importAll(client: pg.PoolClient, src: DatabaseSync): Promise<Reco
         Number(v.version_num),
         checkpoint !== null,
         v.created_at,
-        JSON.stringify(
+        toJson(
           versionBag({
             actor: v.actor === 'agent' ? 'agent' : 'user',
             action: String(v.action),
@@ -250,13 +273,14 @@ async function importAll(client: pg.PoolClient, src: DatabaseSync): Promise<Reco
     );
     await client.query(
       'INSERT INTO project_version_payloads (version_id, snapshot, diff) VALUES ($1, $2::jsonb, $3::jsonb)',
-      [v.id, JSON.stringify(snapshot), JSON.stringify(diff)]
+      [v.id, toJson(snapshot), toJson(diff)]
     );
   }
   counts.project_versions = versions.length;
 
   // Version counter per project: highest history number; projects without history get a baseline.
   let baselines = 0;
+  let syncs = 0;
   for (const p of projects) {
     const { rows } = await client.query(
       'SELECT count(*)::int AS n, coalesce(max(version_num), 0)::int AS max FROM project_versions WHERE project_id = $1',
@@ -286,10 +310,33 @@ async function importAll(client: pg.PoolClient, src: DatabaseSync): Promise<Reco
       });
       current = 1;
       baselines++;
+    } else {
+      // History is only trustworthy if its newest snapshot equals the live rows. If the legacy app
+      // ever changed content without recording a version, record that drift now, so the first
+      // new edit does not absorb it and an undo does not silently lose it.
+      const prev = await latestSnapshot(client, String(p.id));
+      const live = await buildSnapshot(client, String(p.id));
+      const d = prev ? computeVersionDiff(prev.snapshot, live) : null;
+      if (prev && d && (d.addedCount || d.modifiedCount || d.removedCount || d.projectChanges.length)) {
+        await insertVersion(client, {
+          projectId: String(p.id),
+          versionNum: max + 1,
+          baseVersion: null,
+          actor: 'user',
+          action: 'import_sync',
+          summary: 'Changes made before the database migration that had no history entry',
+          prevSnapshot: prev.snapshot,
+          snapshot: live,
+          summarize: summarizeVersionDiff,
+        });
+        current = max + 1;
+        syncs++;
+      }
     }
     await client.query('UPDATE projects SET current_version = $2 WHERE id = $1', [p.id, current]);
   }
   counts.baseline_versions_created = baselines;
+  counts.sync_versions_created = syncs;
 
   const sessions = hasTable(src, 'sessions') ? all(src, 'SELECT * FROM sessions ORDER BY created_at, session_id') : [];
   for (const s of sessions) {
@@ -302,7 +349,7 @@ async function importAll(client: pg.PoolClient, src: DatabaseSync): Promise<Reco
         Number(s.expires_at),
         s.created_at,
         s.updated_at,
-        JSON.stringify(
+        toJson(
           sessionBag({
             displayTimezone: String(s.display_timezone ?? 'Asia/Tokyo'),
             displayTimezonePinned: Number(s.display_tz_pinned) === 1,
@@ -327,7 +374,7 @@ async function importAll(client: pg.PoolClient, src: DatabaseSync): Promise<Reco
         m.project_id,
         String(m.image_base64),
         m.updated_at,
-        JSON.stringify({
+        toJson({
           v: SHAPE_VERSION,
           width: Number(m.width),
           height: Number(m.height),
@@ -349,7 +396,7 @@ async function importAll(client: pg.PoolClient, src: DatabaseSync): Promise<Reco
         l.old_key,
         l.active_project_id,
         l.created_at,
-        JSON.stringify({
+        toJson({
           v: SHAPE_VERSION,
           projectIds: parseJson<unknown[]>(l.project_ids_json, `legacy_session_keys.project_ids_json (${l.old_key})`, []).map(String),
         }),
@@ -373,8 +420,8 @@ async function importAll(client: pg.PoolClient, src: DatabaseSync): Promise<Reco
     }
   }
   const versionRows = (await client.query('SELECT count(*)::int AS n FROM project_versions')).rows[0].n;
-  if (versionRows !== versions.length + baselines) {
-    throw new Error(`SQLite import aborted: project_versions has ${versionRows} rows, expected ${versions.length + baselines}.`);
+  if (versionRows !== versions.length + baselines + syncs) {
+    throw new Error(`SQLite import aborted: project_versions has ${versionRows} rows, expected ${versions.length + baselines + syncs}.`);
   }
   return counts;
 }

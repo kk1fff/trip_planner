@@ -10,15 +10,19 @@ export async function withStartupLock<T>(
   fn: (client: pg.PoolClient) => Promise<T>
 ): Promise<T> {
   const client = await directPool.connect();
+  let unlockFailed = false;
   try {
     await client.query('SELECT pg_advisory_lock($1)', [STARTUP_LOCK_KEY]);
     try {
       return await fn(client);
     } finally {
-      await client.query('SELECT pg_advisory_unlock($1)', [STARTUP_LOCK_KEY]).catch(() => {});
+      await client.query('SELECT pg_advisory_unlock($1)', [STARTUP_LOCK_KEY]).catch(() => {
+        unlockFailed = true;
+      });
     }
   } finally {
-    client.release();
+    // A connection that may still hold the session lock must not go back into the pool.
+    client.release(unlockFailed ? new Error('advisory unlock failed') : undefined);
   }
 }
 

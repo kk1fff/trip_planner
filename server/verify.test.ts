@@ -738,3 +738,21 @@ test('Project-first model: sessions are bound to one project; MCP works with or 
     await dbMod.close();
   }
 });
+
+test('Version diff: key order inside places does not count as a change; truncation never splits an emoji', () => {
+  const mk = (places: unknown, notes = ''): TripBlock => ({
+    id: 'b', projectId: 'p', kind: 'activity', startUtc: 1, endUtc: 2, topic: 't', location: '', address: '', lat: null, lng: null,
+    category: 'activity', travelMode: 'transit', durationText: '', costEstimate: '', notes, places: places as TripBlock['places'],
+    updatedBy: 'user', createdAt: '', updatedAt: '',
+  });
+  const snap = (b: TripBlock): ProjectVersionSnapshot => ({ project: { name: 'n', description: '', homeTimezone: 'Asia/Tokyo', dates: [] }, blocks: [b], hotels: [] });
+  const a = { id: 'x', type: 'cafe', title: 'Coffee', address: '', lat: null, lng: null };
+  const reordered = { lng: null, lat: null, address: '', title: 'Coffee', type: 'cafe', id: 'x' }; // what JSONB hands back
+  const same = computeVersionDiff(snap(mk([a])), snap(mk([reordered])));
+  assert.equal(same.modifiedCount, 0);
+
+  // 89 characters then an emoji: a UTF-16 cut would leave half of it behind
+  const diff = computeVersionDiff(snap(mk([], '')), snap(mk([], `${'a'.repeat(89)}😀 more text`)));
+  const after = JSON.stringify(diff);
+  assert.ok(!/\\ud[89ab][0-9a-f]{2}(?!\\ud[c-f])/i.test(after), 'no lone surrogate in the stored diff');
+});

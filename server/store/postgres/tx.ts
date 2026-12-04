@@ -5,6 +5,7 @@ import type {
   TripBlock,
   VersionDiff,
 } from '../../../shared/types.js';
+import { toJson } from './json.js';
 import { computeVersionDiff } from '../../../shared/versioning.js';
 import { genId, nowIso } from '../../domain/common.js';
 import type { BlockFields } from '../../domain/blocks.js';
@@ -67,7 +68,7 @@ export async function updateProjectRow(
 ): Promise<void> {
   await q.query('UPDATE projects SET data = $2::jsonb, updated_at = $3 WHERE id = $1', [
     projectId,
-    JSON.stringify(projectBag(f)),
+    toJson(projectBag(f)),
     now,
   ]);
 }
@@ -94,7 +95,7 @@ export async function insertBlockRow(
       f.endUtc,
       opts?.createdAt ?? now,
       opts?.updatedAt ?? now,
-      JSON.stringify(blockBag(f)),
+      toJson(blockBag(f)),
     ]
   );
   return id;
@@ -110,7 +111,7 @@ export async function insertHotelRow(
   await q.query(
     `INSERT INTO day_hotels (id, project_id, slot, local_date, instant_utc, updated_at, data)
      VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb)`,
-    [id, projectId, f.slot, f.localDate, f.instantUtc, opts?.updatedAt ?? nowIso(), JSON.stringify(hotelBag(f))]
+    [id, projectId, f.slot, f.localDate, f.instantUtc, opts?.updatedAt ?? nowIso(), toJson(hotelBag(f))]
   );
   return id;
 }
@@ -137,7 +138,7 @@ export async function pruneSessionSelections(
          SET data = jsonb_set(jsonb_set(data, '{selectedNodes}', $2::jsonb), '{activeBlockId}', $3::jsonb),
              updated_at = $4
          WHERE session_id = $1`,
-        [r.session_id, JSON.stringify(filtered), JSON.stringify(nextActive), nowIso()]
+        [r.session_id, toJson(filtered), toJson(nextActive), nowIso()]
       );
     }
   }
@@ -195,7 +196,7 @@ export async function insertVersion(q: Queryable, o: RecordVersionOpts): Promise
       o.baseVersion,
       checkpoint !== null,
       nowIso(),
-      JSON.stringify(
+      toJson(
         versionBag({
           actor: o.actor,
           action: o.action,
@@ -213,7 +214,7 @@ export async function insertVersion(q: Queryable, o: RecordVersionOpts): Promise
   );
   await q.query(
     'INSERT INTO project_version_payloads (version_id, snapshot, diff) VALUES ($1, $2::jsonb, $3::jsonb)',
-    [id, JSON.stringify(o.snapshot), JSON.stringify(diff)]
+    [id, toJson(o.snapshot), toJson(diff)]
   );
   return id;
 }

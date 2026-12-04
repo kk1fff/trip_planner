@@ -67,8 +67,18 @@ export function buildLegacySqlite(dir: string): string {
     location: 'Asakusa', address: '', lat: 35.71, lng: 139.79, category: 'sightseeing', travelMode: 'transit',
     durationText: '', costEstimate: '', notes: 'Go early', places: JSON.parse(places), updatedBy: 'user', createdAt: ts, updatedAt: ts,
   };
-  const snapshotV1 = { project: { name: 'Trip A', description: '', homeTimezone: 'Asia/Tokyo', dates: ['2026-04-01'] }, blocks: [], hotels: [] };
-  const snapshotV2 = { ...snapshotV1, blocks: [blockA1] };
+  const snapshotV1 = { project: { name: 'Trip A', description: 'first trip', homeTimezone: 'Asia/Tokyo', dates: ['2026-04-01'] }, blocks: [], hotels: [] };
+  const blockA2 = {
+    id: 'blk_a2', projectId: 'proj_a', kind: 'transition', startUtc: LEGACY_T0 + 3600_000, endUtc: LEGACY_T0 + 7200_000, topic: 'Metro',
+    location: '', address: '', lat: null, lng: null, category: 'activity', travelMode: 'transit',
+    durationText: '30 min', costEstimate: '¥210', notes: '', places: [], updatedBy: 'agent', createdAt: ts, updatedAt: ts,
+  };
+  const hotelA1 = {
+    id: 'hot_a1', projectId: 'proj_a', slot: 'start', localDate: '2026-04-01', localTimezone: 'Asia/Tokyo', localTime: '08:00',
+    instantUtc: Date.UTC(2026, 2, 31, 23, 0), name: 'Hotel A', location: '', address: '', lat: 35.6, lng: 139.7, notes: '', updatedAt: ts,
+  };
+  // the newest snapshot equals the live rows (a consistent legacy database)
+  const snapshotV2 = { ...snapshotV1, blocks: [blockA1, blockA2], hotels: [hotelA1] };
   const emptyDiff = { addedCount: 0, modifiedCount: 0, removedCount: 0, projectChanges: [], blocks: [], hotels: [] };
   const addDiff = { ...emptyDiff, addedCount: 1, blocks: [{ id: 'blk_a1', kind: 'activity', topic: 'Senso-ji', status: 'added', afterBlock: blockA1 }] };
 

@@ -112,7 +112,7 @@ test('REST: blocks, hotels, plan, project patch/delete, versions, checkpoints, r
     const cps = (await api.get(`${root}/versions?checkpointsOnly=true`)).json as any as J[];
     assert.equal(cps.length, 1);
     assert.equal(cps[0].checkpointName, 'Before cleanup');
-    assert.equal((await api.post(`${root}/checkpoints`, { versionId: 'missing' })).status, 400);
+    assert.equal((await api.post(`${root}/checkpoints`, { versionId: 'missing' })).status, 404);
 
     // delete a block, then restore the checkpoint brings it back
     assert.equal((await api.del(`${root}/blocks/${b2.json.id}`)).json.deleted, true);
@@ -128,7 +128,7 @@ test('REST: blocks, hotels, plan, project patch/delete, versions, checkpoints, r
     const afterRestore = (await api.get(`${root}/versions`)).json as any as J[];
     assert.equal(afterRestore[0].action, 'restore_version', 'restore is non-destructive and recorded');
     assert.equal(snap.currentVersionNum, afterRestore[0].versionNum);
-    assert.equal((await api.post(`${root}/versions/missing/restore`, {})).status, 400);
+    assert.equal((await api.post(`${root}/versions/missing/restore`, {})).status, 404);
 
     // undo/redo action labels pass through
     await api.post(`${root}/versions/${cps[0].id}/restore`, { action: 'undo' });
@@ -139,7 +139,7 @@ test('REST: blocks, hotels, plan, project patch/delete, versions, checkpoints, r
     assert.equal(branch.status, 201);
     assert.notEqual(branch.json.id, pid);
     assert.equal(branch.json.name, 'Alt plan');
-    assert.equal((await api.post(`${root}/versions/missing/branch`, {})).status, 400);
+    assert.equal((await api.post(`${root}/versions/missing/branch`, {})).status, 404);
 
     // --- project patch ---
     const upd = await api.patch(root, { name: 'Renamed', description: 'desc' });

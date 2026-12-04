@@ -32,6 +32,9 @@ function makePool(url: string, cfg: StoreConfig, max: number): pg.Pool {
   });
   // An idle client erroring (e.g. server restart) must not crash the process.
   pool.on('error', (err) => console.error('Postgres pool error:', err.message));
+  // A checked-out client can error between queries too (the pool stops listening while it is lent
+  // out); without a listener that is an uncaught exception that kills the process.
+  pool.on('connect', (client) => client.on('error', (err) => console.error('Postgres client error:', err.message)));
   return pool;
 }
 

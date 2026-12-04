@@ -404,6 +404,7 @@ export function createTripPlannerMcpServer(
       if ('error' in ctx) return jsonText({ error: ctx.error });
 
       const { session: sess, project } = ctx;
+      const versionAtRead = await versionToken(project.id); // before the content: never newer than it
       const blocks = await store.listBlocks(project.id);
       const hotels = await store.listHotels(project.id);
       const displayTz = sess ? sess.displayTimezone : project.homeTimezone;
@@ -479,7 +480,7 @@ export function createTripPlannerMcpServer(
           : {
               note: 'Project mode: no user session attached, so selection, focused block and map drawings are unavailable. Use get_project_plan for the full plan, or connect with a sessionId to see what the user is doing.',
             }),
-        projectVersion: await versionToken(project.id),
+        projectVersion: versionAtRead,
         displayTimezone: displayTz,
         hotelTzPolicy: sess ? sess.hotelTzPolicy : null,
         activeProject: project,
@@ -710,12 +711,13 @@ export function createTripPlannerMcpServer(
 
       const { session: sess, project } = ctx;
       const displayTz = sess ? sess.displayTimezone : project.homeTimezone;
+      const versionAtRead = await versionToken(project.id); // before the content: never newer than it
       const blocks = await store.listBlocks(project.id);
       const hotels = await store.listHotels(project.id);
       const mapSnap = sess ? await store.getMapSnapshot(sess.sessionId) : null;
       return jsonText({
         ...contextMeta(ctx),
-        projectVersion: await versionToken(project.id),
+        projectVersion: versionAtRead,
         displayTimezone: displayTz,
         project,
         hotels,
