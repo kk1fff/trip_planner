@@ -243,6 +243,7 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
     },
     onFocus: (e: React.FocusEvent<HTMLElement>) => {
       if (e.target !== e.currentTarget) return;
+      cancelHoverClose();
       setHover({ blockId, rect: e.currentTarget.getBoundingClientRect() });
     },
     onBlur: () => setHover((h) => (h?.blockId === blockId ? null : h)),
@@ -1779,9 +1780,21 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
         if (!hb) return null;
         const W = 280;
         const r = hover.rect;
-        const placeRight = r.right + 6 + W <= window.innerWidth;
-        const left = placeRight ? r.right + 6 : Math.max(8, r.left - 6 - W);
-        const top = Math.min(Math.max(8, r.top), Math.max(8, window.innerHeight - 336));
+        const fitsRight = r.right + 6 + W <= window.innerWidth - 8;
+        const fitsLeft = r.left - 6 - W >= 8;
+        // Beside the block when there is room; otherwise above/below so it never covers its own block.
+        let left: number;
+        let posStyle: React.CSSProperties;
+        if (fitsRight || fitsLeft) {
+          left = fitsRight ? r.right + 6 : r.left - 6 - W;
+          posStyle = { top: Math.min(Math.max(8, r.top), Math.max(8, window.innerHeight - 336)) };
+        } else {
+          left = Math.min(Math.max(8, r.left), Math.max(8, window.innerWidth - W - 8));
+          const below = window.innerHeight - r.bottom >= r.top;
+          posStyle = below
+            ? { top: r.bottom + 6, maxHeight: Math.max(120, Math.min(320, window.innerHeight - r.bottom - 14)) }
+            : { bottom: window.innerHeight - r.top + 6, maxHeight: Math.max(120, Math.min(320, r.top - 14)) };
+        }
         const sp = utcMsToZonedParts(hb.startUtc, displayTimezone);
         const ep = utcMsToZonedParts(hb.endUtc, displayTimezone);
         const mins = Math.max(1, Math.round((hb.endUtc - hb.startUtc) / 60000));
@@ -1801,7 +1814,7 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
             role="tooltip"
             onPointerEnter={cancelHoverClose}
             onPointerLeave={() => scheduleHoverClose()}
-            style={{ position: 'fixed', left, top, width: W }}
+            style={{ position: 'fixed', left, width: W, ...posStyle }}
             className="z-50 max-h-[320px] overflow-y-auto overscroll-contain rounded-lg border border-slate-200 bg-white shadow-lg p-3 text-xs break-words"
           >
             <div className="font-semibold text-sm text-slate-900 break-words">
