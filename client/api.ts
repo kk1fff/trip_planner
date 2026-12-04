@@ -96,12 +96,31 @@ export class ApiError extends Error {
   }
 }
 
-async function apiJson<T>(url: string, init?: RequestInit): Promise<T> {
+const PROJECT_API_RE = /^\/api\/projects\/([a-zA-Z0-9_-]{1,64})(?:\/|$|\?)/;
+
+async function apiJson<T>(url: string, init?: RequestInit, retried = false): Promise<T> {
   const res = await fetch(url, {
     credentials: 'same-origin',
     ...init,
     headers: { 'Content-Type': 'application/json', ...(init?.headers ?? {}) },
   });
+
+  // Cookie lapsed (e.g. laptop slept past the TTL): mint a fresh session once and retry.
+  if (res.status === 401 && !retried) {
+    const m = PROJECT_API_RE.exec(url);
+    if (m && !url.endsWith('/session')) {
+      let code: string | undefined;
+      try {
+        code = ((await res.clone().json()) as { code?: string }).code;
+      } catch {
+        // ignore
+      }
+      if (code === 'no_session') {
+        await bootstrapSession(m[1]);
+        return apiJson<T>(url, init, true);
+      }
+    }
+  }
 
   if (!res.ok) {
     let msg = `Request failed (${res.status})`;
@@ -121,25 +140,38 @@ async function apiJson<T>(url: string, init?: RequestInit): Promise<T> {
 const proj = (projectId: string) => `/api/projects/${encodeURIComponent(projectId)}`;
 
 /** Reuses the signed session cookie when valid, otherwise the server mints a new session. */
+const bootstrapInFlight = new Map<string, Promise<{ session: AppSnapshot['session']; created: boolean }>>();
+
 export function bootstrapSession(
   projectId: string,
   tz?: string
 ): Promise<{ session: AppSnapshot['session']; created: boolean }> {
-  return apiJson(`${proj(projectId)}/session`, {
+  // De-dupe concurrent bootstraps (tabs/StrictMode/retries) so we don't mint orphan sessions.
+  const existing = bootstrapInFlight.get(projectId);
+  if (existing) return existing;
+  const p = apiJson<{ session: AppSnapshot['session']; created: boolean }>(`${proj(projectId)}/session`, {
     method: 'POST',
     body: JSON.stringify(tz ? { tz } : {}),
-  });
+  }).finally(() => bootstrapInFlight.delete(projectId));
+  bootstrapInFlight.set(projectId, p);
+  return p;
 }
 
 /** Old `?session=<key>` URL: server mints a new session for the old key's project and deletes the key. */
-export function claimLegacySession(
-  oldKey: string,
-  tz?: string
-): Promise<{ projectId: string; projectIds: string[]; projects: Array<{ id: string; name: string }> }> {
-  return apiJson(`/api/legacy/sessions/${encodeURIComponent(oldKey)}/claim`, {
+type LegacyClaim = { projectId: string; projectIds: string[]; projects: Array<{ id: string; name: string }> };
+const legacyClaims = new Map<string, Promise<LegacyClaim>>();
+
+export function claimLegacySession(oldKey: string, tz?: string): Promise<LegacyClaim> {
+  // The server deletes the key on the first claim, so the request must be sent exactly once
+  // per page load (React StrictMode runs effects twice in dev).
+  const existing = legacyClaims.get(oldKey);
+  if (existing) return existing;
+  const p = apiJson<LegacyClaim>(`/api/legacy/sessions/${encodeURIComponent(oldKey)}/claim`, {
     method: 'POST',
     body: JSON.stringify(tz ? { tz } : {}),
   });
+  legacyClaims.set(oldKey, p);
+  return p;
 }
 
 export function fetchSnapshot(projectId: string): Promise<AppSnapshot> {
@@ -409,7 +441,13 @@ export function subscribeProjectEvents(
   const es = new EventSource(`${proj(projectId)}/events`);
 
   es.onopen = () => handlers.onStatus(true);
-  es.onerror = () => handlers.onStatus(false);
+  es.onerror = () => {
+    handlers.onStatus(false);
+    // A non-200 (e.g. 401 after the cookie lapsed) closes the stream for good: re-bootstrap.
+    if (es.readyState === EventSource.CLOSED) {
+      handlers.onSessionExpired();
+    }
+  };
   es.onmessage = (ev) => {
     try {
       const msg = JSON.parse(ev.data) as {

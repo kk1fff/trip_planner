@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import net from 'node:net';
 import { spawn, type ChildProcess } from 'node:child_process';
+import { DatabaseSync } from 'node:sqlite';
 
 function freePort(): Promise<number> {
   return new Promise((resolve, reject) => {
@@ -120,6 +121,31 @@ test('HTTP: project-first URLs, signed HttpOnly session cookie, reuse/renew, iso
     });
     assert.equal(state.status, 200);
     assert.deepEqual((await json(state)).selectedNodes, [`blk:${blk.id}`]);
+
+    // browser activity renews the session AND slides the cookie; an expired one is 401 and re-bootstraps
+    {
+      const raw = new DatabaseSync(path.join(tmpDir, 'trip_planner.db'));
+      try {
+        const aged = Date.now() + 60_000;
+        raw.prepare('UPDATE sessions SET expires_at = ? WHERE session_id = ?').run(aged, b1.session.sessionId);
+        const r = await fetch(`${base}/api/projects/${pA.id}/snapshot`, { headers: { Cookie: cookieA } });
+        assert.equal(r.status, 200);
+        assert.equal(r.headers.getSetCookie().length, 1, 'cookie is re-issued when the session is renewed');
+        const row = raw.prepare('SELECT expires_at FROM sessions WHERE session_id = ?').get(b1.session.sessionId) as { expires_at: number };
+        assert.ok(Number(row.expires_at) > aged + 24 * 3600 * 1000);
+
+        raw.prepare('UPDATE sessions SET expires_at = ? WHERE session_id = ?').run(Date.now() - 1000, b1.session.sessionId);
+        const expired = await fetch(`${base}/api/projects/${pA.id}/snapshot`, { headers: { Cookie: cookieA } });
+        assert.equal(expired.status, 401);
+        assert.equal((await json(expired)).code, 'no_session');
+        const reboot = await post(`/api/projects/${pA.id}/session`, {}, cookieA);
+        const rb = await json(reboot);
+        assert.equal(rb.created, true);
+        assert.notEqual(rb.session.sessionId, b1.session.sessionId);
+      } finally {
+        raw.close();
+      }
+    }
 
     // old-style session routes are gone
     assert.equal((await fetch(`${base}/api/sessions/anything/snapshot`)).status, 404);

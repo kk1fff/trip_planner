@@ -305,7 +305,10 @@ function ProjectView({
           },
           // Session purged while open: transparently mint a new one and reconnect
           onSessionExpired: () => {
-            if (!cancelled) setBootNonce((n) => n + 1);
+            // small delay avoids a hot loop if the server keeps refusing
+            window.setTimeout(() => {
+              if (!cancelled) setBootNonce((n) => n + 1);
+            }, 1500);
           },
           onProjectDeleted: () => {
             if (cancelled) return;

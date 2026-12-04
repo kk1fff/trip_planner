@@ -29,7 +29,7 @@ import {
   replaceProjectPlan,
   restoreProjectVersion,
   saveProjectCheckpoint,
-  touchSession,
+  renewSession,
   updateBlock,
   updateProject,
   updateSessionState,
@@ -118,7 +118,11 @@ app.use('/api/projects/:projectId', (req, res, next) => {
   if (!project) return res.status(404).json({ error: 'Project not found' });
   res.locals.project = project;
   const session = sessionFromCookie(req, projectId);
-  if (session) touchSession(session.sessionId);
+  // Browser activity renews the session AND slides the cookie, so a long-lived tab never
+  // outlives its cookie. (MCP never reaches this path.)
+  if (session && renewSession(session.sessionId) === 'renewed') {
+    setSessionCookie(req, res, projectId, session.sessionId);
+  }
   res.locals.session = session;
   next();
 });

@@ -63,7 +63,10 @@ function migrateToProjectFirst(): void {
     const backup = path.join(DATA_DIR, `trip_planner.pre-project-first.${Date.now()}.db`);
     db.exec(`VACUUM INTO '${backup.replace(/'/g, "''")}'`);
   } catch (err) {
-    console.warn('Could not write pre-migration DB backup:', (err as Error).message);
+    // Never rebuild tables without a restore point.
+    throw new Error(
+      `Aborting project-first migration: could not write a pre-migration backup (${(err as Error).message})`
+    );
   }
 
   db.exec('PRAGMA foreign_keys = OFF');
@@ -119,6 +122,10 @@ function migrateToProjectFirst(): void {
       DROP TABLE IF EXISTS session_map_snapshots;
       DROP TABLE IF EXISTS sessions;
     `);
+    const violations = db.prepare('PRAGMA foreign_key_check').all();
+    if (violations.length > 0) {
+      throw new Error(`Aborting project-first migration: ${violations.length} foreign key violation(s).`);
+    }
     db.exec('COMMIT');
   } catch (err) {
     db.exec('ROLLBACK');
@@ -381,13 +388,26 @@ export function createSession(projectId: string, preferredTz?: string): SessionS
  * activity, never for MCP-only access. Returns false if the session is gone/expired.
  */
 export function touchSession(sessionId: string): boolean {
-  const res = db
-    .prepare(
-      `UPDATE sessions SET last_user_seen_at = ?, expires_at = ?
-       WHERE session_id = ? AND expires_at > ?`
-    )
-    .run(nowIso(), Date.now() + SESSION_TTL_MS, sessionId, Date.now());
-  return Number(res.changes) > 0;
+  return renewSession(sessionId) !== 'gone';
+}
+
+/**
+ * Like touchSession but tells the caller whether the lifetime was actually extended.
+ * Writes are throttled: nothing is written unless at least a minute has been used up.
+ */
+export function renewSession(sessionId: string): 'renewed' | 'fresh' | 'gone' {
+  const row = db
+    .prepare('SELECT expires_at FROM sessions WHERE session_id = ?')
+    .get(sessionId) as { expires_at: number } | undefined;
+  const now = Date.now();
+  if (!row || Number(row.expires_at) <= now) return 'gone';
+  if (Number(row.expires_at) > now + SESSION_TTL_MS - 60_000) return 'fresh';
+  db.prepare('UPDATE sessions SET last_user_seen_at = ?, expires_at = ? WHERE session_id = ?').run(
+    nowIso(),
+    now + SESSION_TTL_MS,
+    sessionId
+  );
+  return 'renewed';
 }
 
 export function deleteSession(sessionId: string): void {
