@@ -76,7 +76,6 @@ interface ScheduleGridProps {
 
 const BLOCK_INSET_PX = 6;
 const LANE_GAP_PX = 3;
-const MIN_BLOCK_PX = 20;
 
 interface LaneInfo {
   lane: number;
@@ -86,15 +85,13 @@ interface LaneInfo {
 
 /** Side-by-side lane layout for time-overlapping segments of one day column. */
 function computeLanes(
-  segs: Array<{ block: { id: string }; part: string; dateStr: string; startMin: number; endMin: number }>,
-  rowHeight: number
+  segs: Array<{ block: { id: string }; part: string; dateStr: string; startMin: number; endMin: number }>
 ): { info: Map<string, LaneInfo>; bands: Array<{ top: number; bottom: number }> } {
-  const minMin = (MIN_BLOCK_PX / rowHeight) * 60;
   const items = segs.map((s) => ({
     key: `${s.block.id}_${s.part}_${s.dateStr}`,
     start: s.startMin,
     end: s.endMin,
-    visEnd: Math.max(s.endMin, s.startMin + minMin),
+    visEnd: s.endMin,
   }));
   items.sort((a, b) => a.start - b.start || b.visEnd - a.visEnd);
   const info = new Map<string, LaneInfo>();
@@ -1348,7 +1345,7 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
               const segs = segmentsByDate.get(dateStr) ?? [];
               const remSegs = removedSegmentsByDate.get(dateStr) ?? [];
               const shadeSegs = shadeByDate.get(dateStr) ?? [];
-              const laneLayout = computeLanes(segs, rowHeight);
+              const laneLayout = computeLanes(segs);
 
               return (
                 <div
