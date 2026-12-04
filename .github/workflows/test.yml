@@ -7,7 +7,8 @@ on:
 
 concurrency:
   group: test-${{ github.ref }}
-  cancel-in-progress: true
+  # cancel superseded PR runs, but never a run on main (every commit keeps a recorded result)
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 permissions:
   contents: read
@@ -43,9 +44,12 @@ jobs:
       - name: Run e2e (main suite + restart/persistence phases)
         run: ./e2e/run.sh
       - name: Upload reports, traces and screenshot diffs
-        if: failure()
+        if: ${{ !cancelled() && failure() || cancelled() }}
         uses: actions/upload-artifact@v4
         with:
           name: e2e-out
-          path: e2e/out
+          path: |
+            e2e/out/report*
+            e2e/out/results*
+          if-no-files-found: ignore
           retention-days: 7
