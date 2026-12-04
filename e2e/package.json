@@ -1,0 +1,16 @@
+{
+  "name": "trip-planner-e2e",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "playwright test",
+    "test:update": "playwright test --update-snapshots"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.65.2",
+    "@types/node": "^22.15.0",
+    "@modelcontextprotocol/sdk": "^1.12.0",
+    "typescript": "^5.8.3"
+  }
+}
