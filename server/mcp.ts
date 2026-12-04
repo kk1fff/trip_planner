@@ -2,7 +2,6 @@ import { McpServer, ResourceTemplate } from '@modelcontextprotocol/sdk/server/mc
 import { z } from 'zod';
 import {
   createBlock,
-  createProject,
   deleteBlock,
   deleteDayHotel,
   ensureBaselineVersion,
@@ -14,13 +13,11 @@ import {
   listBlocks,
   listHotels,
   listProjectVersions,
-  listProjects,
   recordProjectVersion,
   replaceProjectPlan,
   restoreProjectVersion,
   sanitizeSessionId,
   updateBlock,
-  updateSessionState,
   upsertDayHotel,
 } from './db.js';
 import { broadcastSessionUpdate } from './events.js';
@@ -42,6 +39,7 @@ import type {
   DayHotel,
   HotelSlot,
   Project,
+  SessionState,
   TravelMode,
   TripBlock,
 } from '../shared/types.js';
@@ -52,42 +50,42 @@ const BLOCK_KIND_ENUM = z.enum(['activity', 'transition']);
 const HOTEL_SLOT_ENUM = z.enum(['start', 'end']);
 const ISO_DATE_SCHEMA = z.string().regex(ISO_DATE_RE, 'Expected date in YYYY-MM-DD format');
 
+export interface McpServerScope {
+  sessionId?: string;
+  projectId?: string;
+}
+
+type AccessMode = 'project-direct' | 'session-active-project';
+
+interface ResolvedMcpContext {
+  mode: AccessMode;
+  sessionId: string;
+  session: SessionState;
+  project: Project;
+  /** True only in session-scoped mode; Project-Direct mode hides the raw sessionId. */
+  exposeSessionId: boolean;
+}
+
+const STRICT_ID_RE = /^[a-zA-Z0-9_-]{1,64}$/;
+
+function parseStrictId(raw?: string | null): { value: string | null; invalid: boolean } {
+  if (raw === undefined || raw === null) return { value: null, invalid: false };
+  const trimmed = raw.trim();
+  if (!trimmed) return { value: null, invalid: false };
+  if (!STRICT_ID_RE.test(trimmed)) return { value: null, invalid: true };
+  return { value: trimmed, invalid: false };
+}
+
 function jsonText(data: unknown): { content: Array<{ type: 'text'; text: string }> } {
   return {
     content: [{ type: 'text', text: JSON.stringify(data, null, 2) }],
   };
 }
 
-/**
- * Enforces strict multi-user session isolation:
- * - If the MCP connection is pinned to a scoped `defaultSessionId` (via `/mcp?session=<key>` or `X-Session-Id`),
- *   reject any attempt to target a different session.
- * - If unscoped, require an explicit `sessionId` parameter (never silently fall back to another user's session).
- */
-function resolveTargetSessionId(
-  explicitSessionId?: string,
-  defaultSessionId?: string
-): { sessionId: string } | { error: string } {
-  const scoped = defaultSessionId?.trim() ? sanitizeSessionId(defaultSessionId) : null;
-  const explicit = explicitSessionId?.trim() ? sanitizeSessionId(explicitSessionId) : null;
-
-  if (scoped) {
-    if (explicit && explicit !== scoped) {
-      return {
-        error: `This MCP connection is scoped to session "${scoped}" and cannot access session "${explicit}".`,
-      };
-    }
-    return { sessionId: scoped };
-  }
-
-  if (explicit) {
-    return { sessionId: explicit };
-  }
-
-  return {
-    error:
-      'Missing sessionId. Ask the user to copy their Session Key from the TripCanvas header and pass it as `sessionId` (or connect using `/mcp?session=<key>`).',
-  };
+function sanitizeProjectForMode(project: Project, exposeSessionId: boolean) {
+  if (exposeSessionId) return project;
+  const { sessionId: _omit, ...rest } = project;
+  return rest;
 }
 
 function formatBlockForAgent(
@@ -179,22 +177,157 @@ function parseBlockTimingToUtc(args: {
   return { startUtc, endUtc };
 }
 
-export function createTripPlannerMcpServer(defaultSessionId?: string): McpServer {
-  const scopedSessionId = defaultSessionId?.trim()
-    ? sanitizeSessionId(defaultSessionId)
+export function createTripPlannerMcpServer(scope?: string | McpServerScope): McpServer {
+  const normalizedScope: McpServerScope =
+    typeof scope === 'string' ? { sessionId: scope } : (scope ?? {});
+
+  const parsedScopeSession = parseStrictId(normalizedScope.sessionId);
+  const parsedScopeProject = parseStrictId(normalizedScope.projectId);
+  const invalidScopeError = parsedScopeSession.invalid
+    ? 'Invalid session scope parameter format.'
+    : parsedScopeProject.invalid
+      ? 'Invalid project scope parameter format.'
+      : null;
+
+  const scopedSessionId = parsedScopeSession.value
+    ? sanitizeSessionId(parsedScopeSession.value)
     : undefined;
+  const scopedProjectId = parsedScopeProject.value ?? undefined;
+
+  /**
+   * Unified access resolver supporting two isolated modes:
+   * 1. Project-Direct Mode (`/mcp?project=<id>` or `projectId` without `sessionId`):
+   *    Works directly on a single project with NO sessionId required, resolving the owning
+   *    session internally for live SSE sync while never exposing the session key or other projects.
+   * 2. Session-Scoped Mode (`/mcp?session=<key>` or `sessionId` provided):
+   *    Strictly limits the agent to the user's currently active project (`sess.activeProjectId`),
+   *    hiding all other projects in the session.
+   */
+  function resolveTargetContext(args: {
+    sessionId?: string;
+    projectId?: string;
+  }): ResolvedMcpContext | { error: string } {
+    if (invalidScopeError) {
+      return { error: invalidScopeError };
+    }
+
+    const parsedExplicitSession = parseStrictId(args.sessionId);
+    if (parsedExplicitSession.invalid) {
+      return { error: 'Invalid sessionId format.' };
+    }
+    const parsedExplicitProject = parseStrictId(args.projectId);
+    if (parsedExplicitProject.invalid) {
+      return { error: 'Invalid projectId format.' };
+    }
+
+    const explicitSession = parsedExplicitSession.value
+      ? sanitizeSessionId(parsedExplicitSession.value)
+      : null;
+    const explicitProject = parsedExplicitProject.value;
+
+    // Mode 1: Connection pinned to a specific project (Project-Direct Mode)
+    if (scopedProjectId) {
+      if (!scopedSessionId && explicitSession) {
+        return {
+          error:
+            'sessionId parameter is not accepted in Project-Direct mode. Omit sessionId when connected to a direct project endpoint.',
+        };
+      }
+      if (scopedSessionId && explicitSession && explicitSession !== scopedSessionId) {
+        return {
+          error: `This MCP connection is scoped to session "${scopedSessionId}" and cannot access session "${explicitSession}".`,
+        };
+      }
+      if (explicitProject && explicitProject !== scopedProjectId) {
+        return {
+          error: `This MCP connection is scoped to project "${scopedProjectId}" and cannot access project "${explicitProject}".`,
+        };
+      }
+      const project = getProject(scopedProjectId);
+      if (!project) {
+        return { error: `Project "${scopedProjectId}" not found.` };
+      }
+      if (scopedSessionId && project.sessionId !== scopedSessionId) {
+        return { error: `Project "${scopedProjectId}" does not belong to session "${scopedSessionId}".` };
+      }
+      const session = ensureSession(project.sessionId);
+      return {
+        mode: 'project-direct',
+        sessionId: project.sessionId,
+        session,
+        project,
+        exposeSessionId: Boolean(scopedSessionId),
+      };
+    }
+
+    // Mode 2: Connection pinned to a session OR caller provided sessionId (Active-Project-Only Mode)
+    if (scopedSessionId || explicitSession) {
+      if (scopedSessionId && explicitSession && explicitSession !== scopedSessionId) {
+        return {
+          error: `This MCP connection is scoped to session "${scopedSessionId}" and cannot access session "${explicitSession}".`,
+        };
+      }
+      const sid = scopedSessionId ?? explicitSession!;
+      const session = ensureSession(sid);
+      const activeProject = getProject(session.activeProjectId);
+      if (!activeProject) {
+        return { error: 'No active project found for this session.' };
+      }
+      if (explicitProject && explicitProject !== activeProject.id) {
+        return {
+          error: `Session-scoped MCP access is limited to the project the user is currently working on ("${activeProject.id}"). Ask the user to switch projects in TripCanvas or connect via Project-Direct mode (/mcp?project=<projectId>).`,
+        };
+      }
+      return {
+        mode: 'session-active-project',
+        sessionId: sid,
+        session,
+        project: activeProject,
+        exposeSessionId: true,
+      };
+    }
+
+    // Mode 3: Unscoped connection where caller passes projectId directly (Project-Direct Mode)
+    if (explicitProject) {
+      const project = getProject(explicitProject);
+      if (!project) {
+        return { error: `Project "${explicitProject}" not found.` };
+      }
+      const session = ensureSession(project.sessionId);
+      return {
+        mode: 'project-direct',
+        sessionId: project.sessionId,
+        session,
+        project,
+        exposeSessionId: false,
+      };
+    }
+
+    return {
+      error:
+        'Missing projectId or sessionId. Connect using Project-Direct mode (`/mcp?project=<projectId>`, no sessionId needed) or Session-Scoped active-project mode (`/mcp?session=<sessionKey>`), or pass `projectId` / `sessionId` as a tool parameter.',
+    };
+  }
+
+  function contextMeta(ctx: ResolvedMcpContext) {
+    return ctx.exposeSessionId
+      ? { mode: ctx.mode, sessionId: ctx.sessionId, projectId: ctx.project.id }
+      : { mode: ctx.mode, projectId: ctx.project.id };
+  }
 
   const server = new McpServer(
     {
       name: 'trip-planner-mcp',
-      version: '2.0.0',
+      version: '2.1.0',
     },
     {
       instructions: [
         'You are connected to TripCanvas, a multi-user web-based Trip Planner.',
         'Workflow guidelines:',
-        '1. Multi-user sessions: Each browser user has a unique Session Key (e.g., "sess_..."). Pass that `sessionId` to tools whenever the user gives it to you (or connect via `/mcp?session=<key>`).',
-        '2. Always call `get_active_context` first when the user refers to "my selected block", "these selected places", "this transition", or "my current trip".',
+        '1. Two connection modes:',
+        '   - Project-Direct mode (`/mcp?project=<projectId>` or passing `projectId` without `sessionId`): targets one specific project directly with no sessionId required.',
+        '   - Session-Scoped mode (`/mcp?session=<key>` or passing `sessionId`): strictly limited to the single project the user is currently working on in TripCanvas (other projects in the session are hidden).',
+        '2. Always call `get_active_context` (or `get_project_plan`) first when the user refers to "my selected block", "these selected places", "this transition", or "my current trip".',
         '3. YOU (the AI agent) are responsible for searching the web to research real places, exact addresses, accurate lat/lng coordinates, opening hours, and detailed transit/driving/walking transition instructions.',
         '4. Ordered multi-node selection: `orderedSelectedNodes` reflects the exact order in which the user clicked blocks/hotels on the UI & map (1 -> 2 -> 3). Use that order when evaluating routes or optimizing a sequence.',
         '5. Dedicated Transition blocks (`kind: "transition"`): Transition blocks automatically pull `from` and `to` from the previous and next activity blocks (or the day Start/End hotel). Write clear, actionable transit lines, station exits, durations, and costs in transition blocks.',
@@ -205,71 +338,86 @@ export function createTripPlannerMcpServer(defaultSessionId?: string): McpServer
     }
   );
 
-  // --- Session Info & Active Context ---
+  // --- Session / Scope Info & Active Context ---
 
   server.tool(
     'get_session_info',
-    'Inspect whether this MCP connection is pinned to a specific Session Key.',
+    'Inspect whether this MCP connection is pinned to Project-Direct mode (no sessionId needed), Session-Scoped active-project mode, or unscoped.',
     {},
     async () => {
+      if (invalidScopeError) {
+        return jsonText({ error: invalidScopeError });
+      }
+      const mode = scopedProjectId
+        ? 'project-direct'
+        : scopedSessionId
+          ? 'session-active-project'
+          : 'unscoped';
       return jsonText({
+        mode,
+        scopedProjectId: scopedProjectId ?? null,
         scopedSessionId: scopedSessionId ?? null,
-        requiresSessionIdParam: !scopedSessionId,
+        requiresSessionIdParam: mode === 'unscoped',
+        supportsProjectDirectMode: true,
       });
     }
   );
 
   server.tool(
     'get_active_context',
-    'Read the user’s live UI state for a session: active project, active timezone, hotel timezone policy, currently focused block in editor (activity or transition), and the exact ordered list of multi-selected map nodes.',
+    'Read the live context for the target project (active project in Session-Scoped mode, or the pinned project in Project-Direct mode): project details, display timezone, focused block, ordered selected map nodes, and map drawing snapshot status.',
     {
       sessionId: z
         .string()
         .optional()
-        .describe('User Session Key copied from the TripCanvas UI'),
+        .describe('Optional User Session Key (omitted in Project-Direct mode)'),
+      projectId: z
+        .string()
+        .optional()
+        .describe('Optional Project ID for Project-Direct mode without a sessionId'),
     },
-    async ({ sessionId }) => {
-      const resolved = resolveTargetSessionId(sessionId, scopedSessionId);
-      if ('error' in resolved) return jsonText({ error: resolved.error });
-      const sid = resolved.sessionId;
+    async ({ sessionId, projectId }) => {
+      const ctx = resolveTargetContext({ sessionId, projectId });
+      if ('error' in ctx) return jsonText({ error: ctx.error });
 
-      const sess = ensureSession(sid);
-      const project = getProject(sess.activeProjectId);
-      if (!project) {
-        return jsonText({ error: 'No active project found.', sessionId: sid });
-      }
+      const { session: sess, project } = ctx;
       const blocks = listBlocks(project.id);
       const hotels = listHotels(project.id);
-      // Strictly resolve activeBlock within the session's active project
-      const activeBlock = sess.activeBlockId
-        ? blocks.find((b) => b.id === sess.activeBlockId) ?? null
-        : null;
+      const isLiveActiveInUi = sess.activeProjectId === project.id;
+      const displayTz = isLiveActiveInUi ? sess.displayTimezone : project.homeTimezone;
 
-      const orderedSelectedNodes = sess.selectedNodes
-        .map((key, idx) => {
-          if (key.startsWith('blk:')) {
-            const b = blocks.find((x) => x.id === key.slice(4));
-            if (!b) return null;
-            return {
-              order: idx + 1,
-              nodeKey: key,
-              type: 'block',
-              block: formatBlockForAgent(project, blocks, hotels, b, sess.displayTimezone),
-            };
-          }
-          if (key.startsWith('hotel:')) {
-            const h = hotels.find((x) => x.id === key.slice(6));
-            if (!h) return null;
-            return {
-              order: idx + 1,
-              nodeKey: key,
-              type: h.slot === 'start' ? 'startHotel' : 'endHotel',
-              hotel: h,
-            };
-          }
-          return null;
-        })
-        .filter(Boolean);
+      const activeBlock =
+        isLiveActiveInUi && sess.activeBlockId
+          ? blocks.find((b) => b.id === sess.activeBlockId) ?? null
+          : null;
+
+      const orderedSelectedNodes = isLiveActiveInUi
+        ? sess.selectedNodes
+            .map((key, idx) => {
+              if (key.startsWith('blk:')) {
+                const b = blocks.find((x) => x.id === key.slice(4));
+                if (!b) return null;
+                return {
+                  order: idx + 1,
+                  nodeKey: key,
+                  type: 'block',
+                  block: formatBlockForAgent(project, blocks, hotels, b, displayTz),
+                };
+              }
+              if (key.startsWith('hotel:')) {
+                const h = hotels.find((x) => x.id === key.slice(6));
+                if (!h) return null;
+                return {
+                  order: idx + 1,
+                  nodeKey: key,
+                  type: h.slot === 'start' ? 'startHotel' : 'endHotel',
+                  hotel: h,
+                };
+              }
+              return null;
+            })
+            .filter(Boolean)
+        : [];
 
       const locationsForGoogleMaps = orderedSelectedNodes
         .map((n) => {
@@ -300,17 +448,17 @@ export function createTripPlannerMcpServer(defaultSessionId?: string): McpServer
             ? buildGoogleMapsPlaceUrl(locationsForGoogleMaps[0])
             : null;
 
-      const mapSnap = getSessionMapSnapshot(sid, project.id);
+      const mapSnap = getSessionMapSnapshot(ctx.sessionId, project.id);
 
       return jsonText({
-        sessionId: sess.sessionId,
-        displayTimezone: sess.displayTimezone,
+        ...contextMeta(ctx),
+        displayTimezone: displayTz,
         hotelTzPolicy: sess.hotelTzPolicy,
-        activeProject: project,
+        activeProject: sanitizeProjectForMode(project, ctx.exposeSessionId),
         totalBlocks: blocks.length,
         totalHotels: hotels.length,
         activeBlock: activeBlock
-          ? formatBlockForAgent(project, blocks, hotels, activeBlock, sess.displayTimezone)
+          ? formatBlockForAgent(project, blocks, hotels, activeBlock, displayTz)
           : null,
         orderedSelectedNodes,
         multiStopGoogleMapsUrl,
@@ -332,34 +480,35 @@ export function createTripPlannerMcpServer(defaultSessionId?: string): McpServer
               drawingCount: 0,
               hint: 'No map viewport snapshot uploaded yet. Map drawing is an interactive way to collaborate with the user — invite them to open or draw on the map.',
             },
-        updatedAt: sess.updatedAt,
+        updatedAt: isLiveActiveInUi ? sess.updatedAt : project.updatedAt,
       });
     }
   );
 
   server.tool(
     'get_map_snapshot',
-    'Download the user’s live map viewport as a PNG image (including visible basemap, pins, curved arrows, and any freehand drawings the user sketched on the map) plus geographic bounds, visible stops, and geo-anchored drawing coordinates. Use map drawings as an interactive way to collaborate visually with the user (e.g., understanding circled neighborhoods, sketched paths, or zones to include/avoid).',
+    'Download the live map viewport for the target project as a PNG image (including visible basemap, pins, curved arrows, and any freehand drawings the user sketched on the map) plus geographic bounds, visible stops, and geo-anchored drawing coordinates. Use map drawings as an interactive way to collaborate visually with the user.',
     {
       sessionId: z
         .string()
         .optional()
-        .describe('User Session Key copied from the TripCanvas UI'),
+        .describe('Optional User Session Key (omitted in Project-Direct mode)'),
+      projectId: z
+        .string()
+        .optional()
+        .describe('Optional Project ID for Project-Direct mode without a sessionId'),
     },
-    async ({ sessionId }) => {
-      const resolved = resolveTargetSessionId(sessionId, scopedSessionId);
-      if ('error' in resolved) return jsonText({ error: resolved.error });
-      const sid = resolved.sessionId;
+    async ({ sessionId, projectId }) => {
+      const ctx = resolveTargetContext({ sessionId, projectId });
+      if ('error' in ctx) return jsonText({ error: ctx.error });
 
-      const sess = ensureSession(sid);
-      const project = getProject(sess.activeProjectId);
-      const snap = project ? getSessionMapSnapshot(sid, project.id) : null;
-      if (!snap || !project) {
+      const { project } = ctx;
+      const snap = getSessionMapSnapshot(ctx.sessionId, project.id);
+      if (!snap) {
         return jsonText({
           error:
-            'No live map snapshot has been uploaded for the active project yet. Ask the user to view or draw on the TripCanvas map, then call get_map_snapshot again.',
-          sessionId: sid,
-          activeProjectId: project?.id ?? null,
+            'No live map snapshot has been uploaded for this project yet. Ask the user to view or draw on the TripCanvas map, then call get_map_snapshot again.',
+          ...contextMeta(ctx),
         });
       }
 
@@ -372,8 +521,8 @@ export function createTripPlannerMcpServer(defaultSessionId?: string): McpServer
         return latOk && lngOk;
       };
 
-      const blocks = project ? listBlocks(project.id) : [];
-      const hotels = project ? listHotels(project.id) : [];
+      const blocks = listBlocks(project.id);
+      const hotels = listHotels(project.id);
 
       const visibleStopsInViewport = [
         ...blocks
@@ -461,9 +610,8 @@ export function createTripPlannerMcpServer(defaultSessionId?: string): McpServer
             type: 'text' as const,
             text: JSON.stringify(
               {
-                sessionId: sid,
-                projectId: snap.projectId,
-                projectName: project?.name ?? null,
+                ...contextMeta(ctx),
+                projectName: project.name,
                 width: snap.width,
                 height: snap.height,
                 zoom: snap.zoom,
@@ -492,110 +640,93 @@ export function createTripPlannerMcpServer(defaultSessionId?: string): McpServer
 
   server.tool(
     'list_projects',
-    'List all trip projects inside a user session.',
+    'List the accessible trip project (strictly limited to the active project in Session-Scoped mode, or the single target project in Project-Direct mode).',
     {
-      sessionId: z.string().optional().describe('User Session Key'),
+      sessionId: z.string().optional().describe('Optional User Session Key'),
+      projectId: z.string().optional().describe('Optional Project ID for Project-Direct mode'),
     },
-    async ({ sessionId }) => {
-      const resolved = resolveTargetSessionId(sessionId, scopedSessionId);
-      if ('error' in resolved) return jsonText({ error: resolved.error });
-      const sid = resolved.sessionId;
+    async ({ sessionId, projectId }) => {
+      const ctx = resolveTargetContext({ sessionId, projectId });
+      if ('error' in ctx) return jsonText({ error: ctx.error });
 
-      const sess = ensureSession(sid);
-      const projects = listProjects(sid).map((p) => ({
-        ...p,
-        isActive: p.id === sess.activeProjectId,
-        blockCount: listBlocks(p.id).length,
-      }));
-      return jsonText({ sessionId: sid, activeProjectId: sess.activeProjectId, projects });
+      const visibleProject = {
+        ...sanitizeProjectForMode(ctx.project, ctx.exposeSessionId),
+        isActive: ctx.project.id === ctx.session.activeProjectId,
+        blockCount: listBlocks(ctx.project.id).length,
+      };
+      return jsonText({
+        ...contextMeta(ctx),
+        activeProjectId: ctx.project.id,
+        projects: [visibleProject],
+        scopeNote:
+          ctx.mode === 'project-direct'
+            ? 'Connected in Project-Direct mode: only this project is accessible.'
+            : 'Connected in Session-Scoped mode: access is limited strictly to the project the user is currently working on.',
+      });
     }
   );
 
   server.tool(
     'create_project',
-    'Create a new blank trip project in the session and optionally switch the UI to it.',
+    'Disabled in single-project and active-project-only MCP modes; ask the user to create a new project in TripCanvas.',
     {
-      sessionId: z.string().optional().describe('User Session Key'),
+      sessionId: z.string().optional().describe('Optional User Session Key'),
+      projectId: z.string().optional().describe('Optional Project ID'),
       name: z.string().min(1).describe('Trip title'),
       description: z.string().optional().describe('Short trip summary'),
-      homeTimezone: z
-        .string()
-        .optional()
-        .describe('IANA timezone for trip destination, e.g. "Asia/Tokyo"'),
+      homeTimezone: z.string().optional().describe('IANA timezone for trip destination'),
       startDate: ISO_DATE_SCHEMA.optional().describe('Start date YYYY-MM-DD'),
       numDays: z.number().int().min(1).max(30).optional().describe('Number of days (default 3)'),
       switchTo: z.boolean().optional().describe('Switch UI to this project (default true)'),
     },
-    async (args) => {
-      const resolved = resolveTargetSessionId(args.sessionId, scopedSessionId);
-      if ('error' in resolved) return jsonText({ error: resolved.error });
-      const sid = resolved.sessionId;
-
-      ensureSession(sid);
-      const project = createProject(sid, {
-        name: args.name,
-        description: args.description,
-        homeTimezone: args.homeTimezone,
-        startDate: args.startDate,
-        numDays: args.numDays ?? 3,
-        switchTo: args.switchTo ?? true,
-        actor: 'agent',
+    async () => {
+      return jsonText({
+        error:
+          'Creating new projects is disabled for MCP agents so access remains limited to the user’s active/target project. Ask the user to click "+ New" in TripCanvas to create a project.',
       });
-      broadcastSessionUpdate(sid, 'mcp:create_project');
-      return jsonText({ sessionId: sid, created: project });
     }
   );
 
   server.tool(
     'switch_project',
-    'Switch the active project shown in the user’s browser session.',
+    'Disabled in single-project and active-project-only MCP modes; ask the user to switch projects in TripCanvas.',
     {
-      sessionId: z.string().optional().describe('User Session Key'),
+      sessionId: z.string().optional().describe('Optional User Session Key'),
       projectId: z.string().describe('Project ID to activate'),
     },
-    async ({ sessionId, projectId }) => {
-      const resolved = resolveTargetSessionId(sessionId, scopedSessionId);
-      if ('error' in resolved) return jsonText({ error: resolved.error });
-      const sid = resolved.sessionId;
-
-      try {
-        const sess = updateSessionState(sid, { activeProjectId: projectId });
-        broadcastSessionUpdate(sid, 'mcp:switch_project');
-        return jsonText({ session: sess, project: getProject(projectId) });
-      } catch (err) {
-        return jsonText({ error: (err as Error).message });
-      }
+    async () => {
+      return jsonText({
+        error:
+          'Switching projects is disabled for MCP agents so access remains limited to the project the user is currently working on. Ask the user to switch projects in TripCanvas.',
+      });
     }
   );
 
   server.tool(
     'get_project_plan',
-    'Get the complete trip plan (dates, daily Start/End hotels, activity blocks, and transition blocks with resolved From/To).',
+    'Get the complete trip plan (dates, daily Start/End hotels, activity blocks, and transition blocks with resolved From/To) for the active or direct-pinned project.',
     {
-      sessionId: z.string().optional().describe('User Session Key'),
-      projectId: z.string().optional().describe('Optional project ID; defaults to active project'),
+      sessionId: z.string().optional().describe('Optional User Session Key'),
+      projectId: z
+        .string()
+        .optional()
+        .describe('Optional Project ID (works directly without sessionId in Project-Direct mode)'),
     },
     async ({ sessionId, projectId }) => {
-      const resolved = resolveTargetSessionId(sessionId, scopedSessionId);
-      if ('error' in resolved) return jsonText({ error: resolved.error });
-      const sid = resolved.sessionId;
+      const ctx = resolveTargetContext({ sessionId, projectId });
+      if ('error' in ctx) return jsonText({ error: ctx.error });
 
-      const sess = ensureSession(sid);
-      const targetId = projectId ?? sess.activeProjectId;
-      const project = getProject(targetId);
-      if (!project || project.sessionId !== sid) {
-        return jsonText({ error: `Project "${targetId}" not found in session "${sid}".` });
-      }
+      const { session: sess, project } = ctx;
+      const displayTz =
+        sess.activeProjectId === project.id ? sess.displayTimezone : project.homeTimezone;
       const blocks = listBlocks(project.id);
       const hotels = listHotels(project.id);
       return jsonText({
-        sessionId: sid,
-        displayTimezone: sess.displayTimezone,
-        project,
+        ...contextMeta(ctx),
+        displayTimezone: displayTz,
+        project: sanitizeProjectForMode(project, ctx.exposeSessionId),
         hotels,
-        blocks: blocks.map((b) =>
-          formatBlockForAgent(project, blocks, hotels, b, sess.displayTimezone)
-        ),
+        blocks: blocks.map((b) => formatBlockForAgent(project, blocks, hotels, b, displayTz)),
       });
     }
   );
@@ -604,10 +735,13 @@ export function createTripPlannerMcpServer(defaultSessionId?: string): McpServer
 
   server.tool(
     'create_block',
-    'Add a single Activity block or Transition block to the schedule.',
+    'Add a single Activity block or Transition block to the target project schedule.',
     {
-      sessionId: z.string().optional().describe('User Session Key'),
-      projectId: z.string().optional().describe('Optional project ID; defaults to active project'),
+      sessionId: z.string().optional().describe('Optional User Session Key'),
+      projectId: z
+        .string()
+        .optional()
+        .describe('Optional Project ID (works directly without sessionId in Project-Direct mode)'),
       kind: BLOCK_KIND_ENUM.optional().describe('"activity" (default) or "transition"'),
       date: ISO_DATE_SCHEMA.describe('Date in YYYY-MM-DD'),
       endDate: ISO_DATE_SCHEMA.optional().describe('Optional end date YYYY-MM-DD if crossing midnight'),
@@ -638,16 +772,13 @@ export function createTripPlannerMcpServer(defaultSessionId?: string): McpServer
         .describe('Tips, opening hours, or step-by-step transition instructions'),
     },
     async (args) => {
-      const resolved = resolveTargetSessionId(args.sessionId, scopedSessionId);
-      if ('error' in resolved) return jsonText({ error: resolved.error });
-      const sid = resolved.sessionId;
+      const ctx = resolveTargetContext({ sessionId: args.sessionId, projectId: args.projectId });
+      if ('error' in ctx) return jsonText({ error: ctx.error });
 
-      const sess = ensureSession(sid);
-      const targetId = args.projectId ?? sess.activeProjectId;
-      const project = getProject(targetId);
-      if (!project || project.sessionId !== sid) {
-        return jsonText({ error: `Project "${targetId}" not found in session "${sid}".` });
-      }
+      const { session: sess, project } = ctx;
+      const displayTz =
+        sess.activeProjectId === project.id ? sess.displayTimezone : project.homeTimezone;
+
       try {
         const tz = normalizeTimezone(args.timezone, project.homeTimezone);
         const { startUtc, endUtc } = parseBlockTimingToUtc({
@@ -680,12 +811,12 @@ export function createTripPlannerMcpServer(defaultSessionId?: string): McpServer
           actor: 'agent',
           action: 'mcp:create_block',
         });
-        broadcastSessionUpdate(sid, 'mcp:create_block');
+        broadcastSessionUpdate(ctx.sessionId, 'mcp:create_block');
         const blocks = listBlocks(project.id);
         const hotels = listHotels(project.id);
         return jsonText({
-          sessionId: sid,
-          created: formatBlockForAgent(project, blocks, hotels, created, sess.displayTimezone),
+          ...contextMeta(ctx),
+          created: formatBlockForAgent(project, blocks, hotels, created, displayTz),
         });
       } catch (err) {
         return jsonText({ error: (err as Error).message });
@@ -695,9 +826,13 @@ export function createTripPlannerMcpServer(defaultSessionId?: string): McpServer
 
   server.tool(
     'augment_block',
-    'Update or enrich an existing Activity or Transition block. If blockId is omitted, automatically targets the user’s currently focused block in the UI.',
+    'Update or enrich an existing Activity or Transition block in the target project. If blockId is omitted, targets the user’s currently focused block in the UI when it belongs to this project.',
     {
-      sessionId: z.string().optional().describe('User Session Key'),
+      sessionId: z.string().optional().describe('Optional User Session Key'),
+      projectId: z
+        .string()
+        .optional()
+        .describe('Optional Project ID (works directly without sessionId in Project-Direct mode)'),
       blockId: z
         .string()
         .optional()
@@ -726,33 +861,36 @@ export function createTripPlannerMcpServer(defaultSessionId?: string): McpServer
         .describe('Append researched info without erasing existing notes'),
     },
     async (args) => {
-      const resolved = resolveTargetSessionId(args.sessionId, scopedSessionId);
-      if ('error' in resolved) return jsonText({ error: resolved.error });
-      const sid = resolved.sessionId;
+      const ctx = resolveTargetContext({ sessionId: args.sessionId, projectId: args.projectId });
+      if ('error' in ctx) return jsonText({ error: ctx.error });
 
-      const sess = ensureSession(sid);
-      const fallbackBlockFromSelection = sess.selectedNodes
-        .find((k) => k.startsWith('blk:'))
-        ?.slice(4);
-      const targetId = args.blockId ?? sess.activeBlockId ?? fallbackBlockFromSelection;
+      const { session: sess, project } = ctx;
+      const isLiveActive = sess.activeProjectId === project.id;
+      const displayTz = isLiveActive ? sess.displayTimezone : project.homeTimezone;
+
+      const fallbackBlockFromSelection = isLiveActive
+        ? sess.selectedNodes.find((k) => k.startsWith('blk:'))?.slice(4)
+        : undefined;
+      const targetId =
+        args.blockId ?? (isLiveActive ? sess.activeBlockId : null) ?? fallbackBlockFromSelection;
       if (!targetId) {
         return jsonText({
-          error: 'No blockId provided and no block is currently selected in this session.',
-          sessionId: sid,
+          error: 'No blockId provided and no block is currently selected in this project.',
+          ...contextMeta(ctx),
         });
       }
       const current = getBlock(targetId);
-      if (!current) return jsonText({ error: `Block "${targetId}" not found.` });
-      const project = getProject(current.projectId);
-      if (!project || project.sessionId !== sid) {
-        return jsonText({ error: `Block "${targetId}" does not belong to session "${sid}".` });
+      if (!current || current.projectId !== project.id) {
+        return jsonText({
+          error: `Block "${targetId}" does not belong to the accessible project "${project.id}".`,
+        });
       }
 
       try {
         let startUtc: number | undefined;
         let endUtc: number | undefined;
         if (args.date || args.startTime || args.endTime || args.endDate) {
-          const tz = normalizeTimezone(args.timezone, sess.displayTimezone);
+          const tz = normalizeTimezone(args.timezone, displayTz);
           const curStart = utcMsToZonedParts(current.startUtc, tz);
           const curEnd = utcMsToZonedParts(current.endUtc, tz);
           const computed = parseBlockTimingToUtc({
@@ -788,13 +926,13 @@ export function createTripPlannerMcpServer(defaultSessionId?: string): McpServer
           actor: 'agent',
           action: 'mcp:augment_block',
         });
-        broadcastSessionUpdate(sid, 'mcp:augment_block');
+        broadcastSessionUpdate(ctx.sessionId, 'mcp:augment_block');
         const blocks = listBlocks(project.id);
         const hotels = listHotels(project.id);
         return jsonText({
-          sessionId: sid,
+          ...contextMeta(ctx),
           updated: updated
-            ? formatBlockForAgent(project, blocks, hotels, updated, sess.displayTimezone)
+            ? formatBlockForAgent(project, blocks, hotels, updated, displayTz)
             : null,
         });
       } catch (err) {
@@ -805,32 +943,33 @@ export function createTripPlannerMcpServer(defaultSessionId?: string): McpServer
 
   server.tool(
     'delete_block',
-    'Delete an Activity or Transition block by ID.',
+    'Delete an Activity or Transition block by ID inside the accessible project.',
     {
-      sessionId: z.string().optional().describe('User Session Key'),
+      sessionId: z.string().optional().describe('Optional User Session Key'),
+      projectId: z.string().optional().describe('Optional Project ID for Project-Direct mode'),
       blockId: z.string().describe('Block ID to delete'),
     },
-    async ({ sessionId, blockId }) => {
-      const resolved = resolveTargetSessionId(sessionId, scopedSessionId);
-      if ('error' in resolved) return jsonText({ error: resolved.error });
-      const sid = resolved.sessionId;
+    async ({ sessionId, projectId, blockId }) => {
+      const ctx = resolveTargetContext({ sessionId, projectId });
+      if ('error' in ctx) return jsonText({ error: ctx.error });
 
       const blk = getBlock(blockId);
-      if (!blk) return jsonText({ deleted: false, error: 'Block not found' });
-      const proj = getProject(blk.projectId);
-      if (!proj || proj.sessionId !== sid) {
-        return jsonText({ deleted: false, error: 'Block does not belong to this session' });
+      if (!blk || blk.projectId !== ctx.project.id) {
+        return jsonText({
+          deleted: false,
+          error: `Block "${blockId}" not found in project "${ctx.project.id}".`,
+        });
       }
-      ensureBaselineVersion(proj.id);
+      ensureBaselineVersion(ctx.project.id);
       const res = deleteBlock(blockId);
       if (res.deleted) {
-        recordProjectVersion(proj.id, {
+        recordProjectVersion(ctx.project.id, {
           actor: 'agent',
           action: 'mcp:delete_block',
         });
-        broadcastSessionUpdate(sid, 'mcp:delete_block');
+        broadcastSessionUpdate(ctx.sessionId, 'mcp:delete_block');
       }
-      return jsonText({ sessionId: sid, deleted: res.deleted, blockId });
+      return jsonText({ ...contextMeta(ctx), deleted: res.deleted, blockId });
     }
   );
 
@@ -840,8 +979,11 @@ export function createTripPlannerMcpServer(defaultSessionId?: string): McpServer
     'set_day_hotel',
     'Set or update an optional morning Start or evening End hotel location (with optional flexible departure/arrival time) for a specific date.',
     {
-      sessionId: z.string().optional().describe('User Session Key'),
-      projectId: z.string().optional().describe('Optional project ID; defaults to active project'),
+      sessionId: z.string().optional().describe('Optional User Session Key'),
+      projectId: z
+        .string()
+        .optional()
+        .describe('Optional Project ID (works directly without sessionId in Project-Direct mode)'),
       slot: HOTEL_SLOT_ENUM.describe(
         '"start" (morning departure hotel) or "end" (evening arrival hotel)'
       ),
@@ -862,16 +1004,10 @@ export function createTripPlannerMcpServer(defaultSessionId?: string): McpServer
       notes: z.string().optional(),
     },
     async (args) => {
-      const resolved = resolveTargetSessionId(args.sessionId, scopedSessionId);
-      if ('error' in resolved) return jsonText({ error: resolved.error });
-      const sid = resolved.sessionId;
+      const ctx = resolveTargetContext({ sessionId: args.sessionId, projectId: args.projectId });
+      if ('error' in ctx) return jsonText({ error: ctx.error });
 
-      const sess = ensureSession(sid);
-      const targetId = args.projectId ?? sess.activeProjectId;
-      const project = getProject(targetId);
-      if (!project || project.sessionId !== sid) {
-        return jsonText({ error: `Project "${targetId}" not found in session "${sid}".` });
-      }
+      const { project } = ctx;
       try {
         ensureBaselineVersion(project.id);
         const hotel = upsertDayHotel({
@@ -891,8 +1027,8 @@ export function createTripPlannerMcpServer(defaultSessionId?: string): McpServer
           actor: 'agent',
           action: 'mcp:set_day_hotel',
         });
-        broadcastSessionUpdate(sid, 'mcp:set_day_hotel');
-        return jsonText({ sessionId: sid, hotel });
+        broadcastSessionUpdate(ctx.sessionId, 'mcp:set_day_hotel');
+        return jsonText({ ...contextMeta(ctx), hotel });
       } catch (err) {
         return jsonText({ error: (err as Error).message });
       }
@@ -901,32 +1037,33 @@ export function createTripPlannerMcpServer(defaultSessionId?: string): McpServer
 
   server.tool(
     'remove_day_hotel',
-    'Remove a Start or End hotel entry by hotelId.',
+    'Remove a Start or End hotel entry by hotelId inside the accessible project.',
     {
-      sessionId: z.string().optional().describe('User Session Key'),
+      sessionId: z.string().optional().describe('Optional User Session Key'),
+      projectId: z.string().optional().describe('Optional Project ID for Project-Direct mode'),
       hotelId: z.string().describe('Hotel ID to remove'),
     },
-    async ({ sessionId, hotelId }) => {
-      const resolved = resolveTargetSessionId(sessionId, scopedSessionId);
-      if ('error' in resolved) return jsonText({ error: resolved.error });
-      const sid = resolved.sessionId;
+    async ({ sessionId, projectId, hotelId }) => {
+      const ctx = resolveTargetContext({ sessionId, projectId });
+      if ('error' in ctx) return jsonText({ error: ctx.error });
 
       const h = getHotel(hotelId);
-      if (!h) return jsonText({ deleted: false, error: 'Hotel not found' });
-      const proj = getProject(h.projectId);
-      if (!proj || proj.sessionId !== sid) {
-        return jsonText({ deleted: false, error: 'Hotel does not belong to this session' });
+      if (!h || h.projectId !== ctx.project.id) {
+        return jsonText({
+          deleted: false,
+          error: `Hotel "${hotelId}" not found in project "${ctx.project.id}".`,
+        });
       }
-      ensureBaselineVersion(proj.id);
+      ensureBaselineVersion(ctx.project.id);
       const res = deleteDayHotel(hotelId);
       if (res.deleted) {
-        recordProjectVersion(proj.id, {
+        recordProjectVersion(ctx.project.id, {
           actor: 'agent',
           action: 'mcp:remove_day_hotel',
         });
-        broadcastSessionUpdate(sid, 'mcp:remove_day_hotel');
+        broadcastSessionUpdate(ctx.sessionId, 'mcp:remove_day_hotel');
       }
-      return jsonText({ sessionId: sid, deleted: res.deleted, hotelId });
+      return jsonText({ ...contextMeta(ctx), deleted: res.deleted, hotelId });
     }
   );
 
@@ -934,10 +1071,13 @@ export function createTripPlannerMcpServer(defaultSessionId?: string): McpServer
 
   server.tool(
     'build_full_plan',
-    'Construct a full multi-day itinerary (dates, daily optional hotels, activity blocks, and transition blocks) from a blank project or replace an existing plan atomically.',
+    'Construct a full multi-day itinerary (dates, daily optional hotels, activity blocks, and transition blocks) for the target project atomically.',
     {
-      sessionId: z.string().optional().describe('User Session Key'),
-      projectId: z.string().optional().describe('Optional project ID; defaults to active project'),
+      sessionId: z.string().optional().describe('Optional User Session Key'),
+      projectId: z
+        .string()
+        .optional()
+        .describe('Optional Project ID (works directly without sessionId in Project-Direct mode)'),
       name: z.string().optional().describe('Trip title'),
       description: z.string().optional().describe('Trip overview'),
       homeTimezone: z.string().optional().describe('Destination IANA timezone, e.g. "Asia/Tokyo"'),
@@ -982,16 +1122,10 @@ export function createTripPlannerMcpServer(defaultSessionId?: string): McpServer
         .min(1),
     },
     async (args) => {
-      const resolved = resolveTargetSessionId(args.sessionId, scopedSessionId);
-      if ('error' in resolved) return jsonText({ error: resolved.error });
-      const sid = resolved.sessionId;
+      const ctx = resolveTargetContext({ sessionId: args.sessionId, projectId: args.projectId });
+      if ('error' in ctx) return jsonText({ error: ctx.error });
 
-      const sess = ensureSession(sid);
-      const targetId = args.projectId ?? sess.activeProjectId;
-      const existing = getProject(targetId);
-      if (!existing || existing.sessionId !== sid) {
-        return jsonText({ error: `Project "${targetId}" not found in session "${sid}".` });
-      }
+      const existing = ctx.project;
       try {
         const tz = normalizeTimezone(args.homeTimezone, existing.homeTimezone);
         const derivedDates = Array.from(
@@ -1037,10 +1171,10 @@ export function createTripPlannerMcpServer(defaultSessionId?: string): McpServer
           }),
         });
 
-        broadcastSessionUpdate(sid, 'mcp:build_full_plan');
+        broadcastSessionUpdate(ctx.sessionId, 'mcp:build_full_plan');
         return jsonText({
-          sessionId: sid,
-          project: result.project,
+          ...contextMeta(ctx),
+          project: sanitizeProjectForMode(result.project, ctx.exposeSessionId),
           hotelsCreated: result.hotels.length,
           blocksCreated: result.blocks.length,
         });
@@ -1054,56 +1188,41 @@ export function createTripPlannerMcpServer(defaultSessionId?: string): McpServer
 
   server.tool(
     'list_project_versions',
-    'List the edit history / versions of a project, showing whether each edit was made by the human user or an MCP agent.',
+    'List the edit history / versions of the accessible project, showing whether each edit was made by the human user or an MCP agent.',
     {
-      sessionId: z.string().optional().describe('User Session Key'),
-      projectId: z.string().optional().describe('Optional project ID; defaults to active project'),
+      sessionId: z.string().optional().describe('Optional User Session Key'),
+      projectId: z.string().optional().describe('Optional Project ID for Project-Direct mode'),
       actor: z.enum(['user', 'agent']).optional().describe('Optional filter by actor'),
       limit: z.number().int().min(1).max(100).optional().describe('Max versions to return (default 25)'),
     },
     async (args) => {
-      const resolved = resolveTargetSessionId(args.sessionId, scopedSessionId);
-      if ('error' in resolved) return jsonText({ error: resolved.error });
-      const sid = resolved.sessionId;
+      const ctx = resolveTargetContext({ sessionId: args.sessionId, projectId: args.projectId });
+      if ('error' in ctx) return jsonText({ error: ctx.error });
 
-      const sess = ensureSession(sid);
-      const targetId = args.projectId ?? sess.activeProjectId;
-      const project = getProject(targetId);
-      if (!project || project.sessionId !== sid) {
-        return jsonText({ error: `Project "${targetId}" not found in session "${sid}".` });
-      }
-
-      const versions = listProjectVersions(project.id, {
+      const versions = listProjectVersions(ctx.project.id, {
         actor: args.actor,
         limit: args.limit ?? 25,
       });
-      return jsonText({ sessionId: sid, projectId: project.id, versions });
+      return jsonText({ ...contextMeta(ctx), versions });
     }
   );
 
   server.tool(
     'restore_project_version',
-    'Non-destructively restore a project to a prior versionId (creates a new version preserving full history).',
+    'Non-destructively restore the accessible project to a prior versionId (creates a new version preserving full history).',
     {
-      sessionId: z.string().optional().describe('User Session Key'),
-      projectId: z.string().optional().describe('Optional project ID; defaults to active project'),
+      sessionId: z.string().optional().describe('Optional User Session Key'),
+      projectId: z.string().optional().describe('Optional Project ID for Project-Direct mode'),
       versionId: z.string().describe('Version ID from list_project_versions'),
     },
     async (args) => {
-      const resolved = resolveTargetSessionId(args.sessionId, scopedSessionId);
-      if ('error' in resolved) return jsonText({ error: resolved.error });
-      const sid = resolved.sessionId;
+      const ctx = resolveTargetContext({ sessionId: args.sessionId, projectId: args.projectId });
+      if ('error' in ctx) return jsonText({ error: ctx.error });
 
-      const sess = ensureSession(sid);
-      const targetId = args.projectId ?? sess.activeProjectId;
-      const project = getProject(targetId);
-      if (!project || project.sessionId !== sid) {
-        return jsonText({ error: `Project "${targetId}" not found in session "${sid}".` });
-      }
       try {
-        const res = restoreProjectVersion(project.id, args.versionId, 'agent');
-        broadcastSessionUpdate(sid, 'mcp:restore_version');
-        return jsonText({ sessionId: sid, ...res });
+        const res = restoreProjectVersion(ctx.project.id, args.versionId, 'agent');
+        broadcastSessionUpdate(ctx.sessionId, 'mcp:restore_version');
+        return jsonText({ ...contextMeta(ctx), ...res });
       } catch (err) {
         return jsonText({ error: (err as Error).message });
       }
@@ -1115,28 +1234,49 @@ export function createTripPlannerMcpServer(defaultSessionId?: string): McpServer
   server.resource(
     'session-active-context',
     new ResourceTemplate('trip://sessions/{sessionId}/context', { list: undefined }),
-    { description: 'Live UI context for a specific TripCanvas session key.' },
+    { description: 'Live active-project context for a specific TripCanvas session key.' },
     async (uri, { sessionId }) => {
-      const resolved = resolveTargetSessionId(String(sessionId), scopedSessionId);
-      if ('error' in resolved) {
+      if (scopedProjectId && !scopedSessionId) {
         return {
           contents: [
             {
               uri: uri.href,
               mimeType: 'application/json',
-              text: JSON.stringify({ error: resolved.error }, null, 2),
+              text: JSON.stringify(
+                { error: 'Session context resource is disabled in Project-Direct mode.' },
+                null,
+                2
+              ),
             },
           ],
         };
       }
-      const sess = ensureSession(resolved.sessionId);
-      const project = getProject(sess.activeProjectId);
+      const ctx = resolveTargetContext({ sessionId: String(sessionId) });
+      if ('error' in ctx) {
+        return {
+          contents: [
+            {
+              uri: uri.href,
+              mimeType: 'application/json',
+              text: JSON.stringify({ error: ctx.error }, null, 2),
+            },
+          ],
+        };
+      }
       return {
         contents: [
           {
             uri: uri.href,
             mimeType: 'application/json',
-            text: JSON.stringify({ session: sess, activeProject: project }, null, 2),
+            text: JSON.stringify(
+              {
+                mode: ctx.mode,
+                session: ctx.exposeSessionId ? ctx.session : undefined,
+                activeProject: sanitizeProjectForMode(ctx.project, ctx.exposeSessionId),
+              },
+              null,
+              2
+            ),
           },
         ],
       };

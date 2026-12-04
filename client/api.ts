@@ -278,7 +278,7 @@ export function updateBlockApi(
     durationText: string;
     costEstimate: string;
     notes: string;
-    action: 'update_block' | 'move_block';
+    action: 'update_block' | 'move_block' | 'resize_block';
   }>
 ): Promise<TripBlock> {
   return apiJson<TripBlock>(
@@ -382,11 +382,12 @@ export function saveCheckpointApi(
 export function restoreVersionApi(
   sessionId: string,
   projectId: string,
-  versionId: string
+  versionId: string,
+  action: 'restore_version' | 'undo' | 'redo' = 'restore_version'
 ): Promise<{ restoredVersion: ProjectVersionSummary; newVersion: ProjectVersionSummary }> {
   return apiJson(
     `/api/projects/${encodeURIComponent(projectId)}/versions/${encodeURIComponent(versionId)}/restore`,
-    { method: 'POST', body: JSON.stringify({}) },
+    { method: 'POST', body: JSON.stringify({ action }) },
     sessionId
   );
 }

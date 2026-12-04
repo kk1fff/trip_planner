@@ -247,7 +247,7 @@ app.patch('/api/blocks/:id', (req, res) => {
       ...req.body,
       updatedBy: req.body?.updatedBy ?? 'user',
     });
-    const allowedBlockActions = new Set(['update_block', 'move_block']);
+    const allowedBlockActions = new Set(['update_block', 'move_block', 'resize_block']);
     const action =
       typeof req.body?.action === 'string' && allowedBlockActions.has(req.body.action)
         ? req.body.action
@@ -395,8 +395,23 @@ app.post('/api/projects/:id/versions/:versionId/restore', (req, res) => {
     return res.status(404).json({ error: 'Project not found' });
   }
   try {
-    const result = restoreProjectVersion(proj.id, req.params.versionId, 'user');
-    broadcastSessionUpdate(proj.sessionId, 'ui:restore_version');
+    const rawAction = req.body?.action;
+    const actionOverride =
+      rawAction === 'undo' || rawAction === 'redo' ? rawAction : 'restore_version';
+    const result = restoreProjectVersion(
+      proj.id,
+      req.params.versionId,
+      'user',
+      actionOverride
+    );
+    broadcastSessionUpdate(
+      proj.sessionId,
+      actionOverride === 'undo'
+        ? 'ui:undo'
+        : actionOverride === 'redo'
+          ? 'ui:redo'
+          : 'ui:restore_version'
+    );
     res.json(result);
   } catch (err) {
     res.status(400).json({ error: (err as Error).message });
@@ -464,16 +479,44 @@ app.post('/api/osrm-route', async (req, res) => {
   res.json(result);
 });
 
-// --- MCP Streamable HTTP Endpoint (/mcp or /mcp?session=<key>) ---
+const STRICT_ID_RE = /^[a-zA-Z0-9_-]{1,64}$/;
+
+// --- MCP Streamable HTTP Endpoint (/mcp, /mcp?project=<id>, or /mcp?session=<key>) ---
 app.post('/mcp', async (req, res) => {
   const rawQuerySession =
     typeof req.query.session === 'string'
-      ? req.query.session
+      ? req.query.session.trim()
       : typeof req.headers['x-session-id'] === 'string'
-        ? req.headers['x-session-id']
+        ? req.headers['x-session-id'].trim()
+        : undefined;
+  const rawQueryProject =
+    typeof req.query.project === 'string'
+      ? req.query.project.trim()
+      : typeof req.headers['x-project-id'] === 'string'
+        ? req.headers['x-project-id'].trim()
         : undefined;
 
-  const mcpServer = createTripPlannerMcpServer(rawQuerySession);
+  if (rawQuerySession !== undefined && rawQuerySession !== '' && !STRICT_ID_RE.test(rawQuerySession)) {
+    res.status(400).json({
+      jsonrpc: '2.0',
+      error: { code: -32602, message: 'Invalid session parameter format.' },
+      id: null,
+    });
+    return;
+  }
+  if (rawQueryProject !== undefined && rawQueryProject !== '' && !STRICT_ID_RE.test(rawQueryProject)) {
+    res.status(400).json({
+      jsonrpc: '2.0',
+      error: { code: -32602, message: 'Invalid project parameter format.' },
+      id: null,
+    });
+    return;
+  }
+
+  const mcpServer = createTripPlannerMcpServer({
+    sessionId: rawQuerySession || undefined,
+    projectId: rawQueryProject || undefined,
+  });
   const transport = new StreamableHTTPServerTransport({
     sessionIdGenerator: undefined,
   });

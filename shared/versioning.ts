@@ -304,7 +304,9 @@ export function summarizeVersionDiff(action: string, diff: VersionDiff): string 
   }
   if (modBlocks.length === 1 && addedBlocks.length === 0 && remBlocks.length === 0 && diff.hotels.length === 0) {
     const fields = modBlocks[0].changes?.map((c) => c.field).join(', ') || 'details';
-    return `Updated "${modBlocks[0].topic}" (${fields})`;
+    const verb =
+      action === 'resize_block' ? 'Resized' : action === 'move_block' ? 'Moved' : 'Updated';
+    return `${verb} "${modBlocks[0].topic}" (${fields})`;
   }
   if (remBlocks.length === 1 && addedBlocks.length === 0 && modBlocks.length === 0 && diff.hotels.length === 0) {
     return `Removed "${remBlocks[0].topic}"`;

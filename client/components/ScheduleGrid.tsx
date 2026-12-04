@@ -39,7 +39,6 @@ export type EditorTarget =
   | { type: 'hotel'; id: string }
   | { type: 'new-hotel'; slot: HotelSlot; localDate: string }
   | { type: 'new-block'; kind: 'activity' | 'transition'; dateStr: string; startMin: number }
-  | { type: 'project' }
   | null;
 
 interface ScheduleGridProps {
@@ -62,6 +61,7 @@ interface ScheduleGridProps {
   onAddHotelClick: (slot: HotelSlot, localDate: string) => void;
   onEmptySlotClick: (dateStr: string, hour: number) => void;
   onMoveBlock: (blockId: string, newStartUtc: number, newEndUtc: number) => void;
+  onResizeBlock?: (blockId: string, newStartUtc: number, newEndUtc: number) => void;
   onDeleteBlock: (blockId: string) => void;
   onDeleteDate: (dateStr: string) => void;
 }
@@ -73,6 +73,7 @@ const BASE_ROW_HEIGHT = 60;
 const DAY_COL_WIDTH = 236;
 const TIME_COL_WIDTH = 68;
 const SNAP_MINUTES = 15;
+const MIN_BLOCK_DURATION_MS = SNAP_MINUTES * 60_000;
 const DRAG_THRESHOLD_PX = 6;
 
 // Pointer-only tight adaptive edge auto-scroll constants
@@ -125,18 +126,32 @@ function computeEdgeSpeed(distInside: number, edgeZone: number): number {
   return SLOW_MAX_PX + t * (FAST_MAX_PX - SLOW_MAX_PX);
 }
 
+function formatDurationShort(mins: number): string {
+  const h = Math.floor(mins / 60);
+  const m = mins % 60;
+  if (h > 0 && m > 0) return `${h}h ${m}m`;
+  if (h > 0) return `${h}h`;
+  return `${m}m`;
+}
+
+type DragMode = 'move' | 'resize-start' | 'resize-end';
+
 interface ActiveDragState {
+  mode: DragMode;
   blockId: string;
   block: TripBlock;
   durationMin: number;
+  deltaMin: number;
   targetStartUtc: number;
   targetEndUtc: number;
   ghostWidth: number;
 }
 
 interface DragSession {
+  mode: DragMode;
   pointerId: number;
   block: TripBlock;
+  anchorDateStr: string;
   durationMs: number;
   durationMin: number;
   grabOffsetMin: number;
@@ -172,6 +187,7 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
   onAddHotelClick,
   onEmptySlotClick,
   onMoveBlock,
+  onResizeBlock,
   onDeleteBlock,
   onDeleteDate,
 }) => {
@@ -209,6 +225,8 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
   onSelectBlockRef.current = onSelectBlock;
   const onMoveBlockRef = useRef(onMoveBlock);
   onMoveBlockRef.current = onMoveBlock;
+  const onResizeBlockRef = useRef(onResizeBlock);
+  onResizeBlockRef.current = onResizeBlock;
   const onChangeZoomPctRef = useRef(onChangeZoomPct);
   onChangeZoomPctRef.current = onChangeZoomPct;
   const zoomPctRef = useRef(zoomPct);
@@ -396,8 +414,8 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
     const rowH = rowHeightRef.current;
     const tz = displayTzRef.current;
 
-    // Update floating ghost smoothly without React re-render
-    if (ghostRef.current) {
+    // Update floating ghost smoothly without React re-render (move mode only)
+    if (session.mode === 'move' && ghostRef.current) {
       ghostRef.current.style.left = `${clientX - Math.min(80, session.pointerOffsetX)}px`;
       ghostRef.current.style.top = `${clientY - 18}px`;
     }
@@ -434,37 +452,67 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
       }
     }
 
-    // Compute exact minute inside day, subtract grab offset, snap to 15-min ticks
     const bodyRect = gridBody.getBoundingClientRect();
     const pointerMinInDay = ((clientY - bodyRect.top) / rowH) * 60;
-    const rawStartMin = pointerMinInDay - session.grabOffsetMin;
-    const snappedMin = Math.round(rawStartMin / SNAP_MINUTES) * SNAP_MINUTES;
-
-    const dayDelta = Math.floor(snappedMin / 1440);
-    let minInDay = snappedMin - dayDelta * 1440;
-    let targetDateStr = dayDelta === 0 ? pointerDateStr : addDaysIso(pointerDateStr, dayDelta);
-
-    // Keep start within visible date columns (block tail may cleanly cross past 24:00!)
     const firstDate = curDates[0];
     const lastDate = curDates[curDates.length - 1];
-    if (targetDateStr < firstDate) {
-      targetDateStr = firstDate;
-      minInDay = 0;
-    } else if (targetDateStr > lastDate) {
-      targetDateStr = lastDate;
-      minInDay = 23 * 60 + 45;
+
+    let nextStartUtc = session.targetStartUtc;
+    let nextEndUtc = session.targetEndUtc;
+
+    if (session.mode === 'move') {
+      const rawStartMin = pointerMinInDay - session.grabOffsetMin;
+      const snappedMin = Math.round(rawStartMin / SNAP_MINUTES) * SNAP_MINUTES;
+      const dayDelta = Math.floor(snappedMin / 1440);
+      let minInDay = snappedMin - dayDelta * 1440;
+      let targetDateStr = dayDelta === 0 ? pointerDateStr : addDaysIso(pointerDateStr, dayDelta);
+
+      if (targetDateStr < firstDate) {
+        targetDateStr = firstDate;
+        minInDay = 0;
+      } else if (targetDateStr > lastDate) {
+        targetDateStr = lastDate;
+        minInDay = 23 * 60 + 45;
+      }
+
+      nextStartUtc = zonedLocalToUtcMs(targetDateStr, minInDay, tz);
+      nextEndUtc = nextStartUtc + session.durationMs;
+    } else {
+      // Anchor vertical edge resize to the resized segment's date column (supports cross-midnight vertical drag via dayDelta without horizontal jumps!)
+      const snappedMin = Math.round(pointerMinInDay / SNAP_MINUTES) * SNAP_MINUTES;
+      const dayDelta = Math.floor(snappedMin / 1440);
+      const minInDay = snappedMin - dayDelta * 1440;
+      const targetDateStr =
+        dayDelta === 0 ? session.anchorDateStr : addDaysIso(session.anchorDateStr, dayDelta);
+      const pointerUtc = zonedLocalToUtcMs(targetDateStr, minInDay, tz);
+      const minAllowedUtc = zonedLocalToUtcMs(firstDate, 0, tz);
+      const maxAllowedUtc = zonedLocalToUtcMs(addDaysIso(lastDate, 1), 0, tz);
+
+      if (session.mode === 'resize-start') {
+        nextStartUtc = Math.max(
+          minAllowedUtc,
+          Math.min(pointerUtc, session.block.endUtc - MIN_BLOCK_DURATION_MS)
+        );
+        nextEndUtc = session.block.endUtc;
+      } else {
+        nextStartUtc = session.block.startUtc;
+        nextEndUtc = Math.min(
+          maxAllowedUtc,
+          Math.max(pointerUtc, session.block.startUtc + MIN_BLOCK_DURATION_MS)
+        );
+      }
     }
 
-    const nextStartUtc = zonedLocalToUtcMs(targetDateStr, minInDay, tz);
-    const nextEndUtc = nextStartUtc + session.durationMs;
-
-    if (nextStartUtc !== session.targetStartUtc) {
+    if (nextStartUtc !== session.targetStartUtc || nextEndUtc !== session.targetEndUtc) {
       session.targetStartUtc = nextStartUtc;
       session.targetEndUtc = nextEndUtc;
+      const nextDurationMin = Math.max(1, Math.round((nextEndUtc - nextStartUtc) / 60000));
       setActiveDrag({
+        mode: session.mode,
         blockId: session.block.id,
         block: session.block,
-        durationMin: session.durationMin,
+        durationMin: nextDurationMin,
+        deltaMin: nextDurationMin - session.durationMin,
         targetStartUtc: nextStartUtc,
         targetEndUtc: nextEndUtc,
         ghostWidth: session.ghostWidth,
@@ -503,12 +551,14 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
     }
 
     let vx = 0;
-    const distLeft = x - effectiveLeft;
-    const distRight = effectiveRight - x;
-    if (distLeft < hEdgeZone && wrap.scrollLeft > 0) {
-      vx = -computeEdgeSpeed(distLeft, hEdgeZone);
-    } else if (distRight < hEdgeZone && wrap.scrollLeft < wrap.scrollWidth - wrap.clientWidth) {
-      vx = computeEdgeSpeed(distRight, hEdgeZone);
+    if (session.mode === 'move') {
+      const distLeft = x - effectiveLeft;
+      const distRight = effectiveRight - x;
+      if (distLeft < hEdgeZone && wrap.scrollLeft > 0) {
+        vx = -computeEdgeSpeed(distLeft, hEdgeZone);
+      } else if (distRight < hEdgeZone && wrap.scrollLeft < wrap.scrollWidth - wrap.clientWidth) {
+        vx = computeEdgeSpeed(distRight, hEdgeZone);
+      }
     }
 
     setEdgeGlows(vx, vy);
@@ -573,11 +623,13 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
         const dist = Math.hypot(e.clientX - session.downX, e.clientY - session.downY);
         if (dist < DRAG_THRESHOLD_PX) return;
         session.activated = true;
-        document.body.style.cursor = 'grabbing';
+        document.body.style.cursor = session.mode === 'move' ? 'grabbing' : 'ns-resize';
         setActiveDrag({
+          mode: session.mode,
           blockId: session.block.id,
           block: session.block,
           durationMin: session.durationMin,
+          deltaMin: 0,
           targetStartUtc: session.targetStartUtc,
           targetEndUtc: session.targetEndUtc,
           ghostWidth: session.ghostWidth,
@@ -598,13 +650,26 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
       setActiveDrag(null);
 
       if (!session.activated) {
-        // Short click -> select block normally
-        onSelectBlockRef.current(session.block, session.additive);
+        if (session.mode === 'move') {
+          // Short click -> select block normally
+          onSelectBlockRef.current(session.block, session.additive);
+        }
         return;
       }
 
-      if (session.targetStartUtc !== session.block.startUtc) {
-        onMoveBlockRef.current(session.block.id, session.targetStartUtc, session.targetEndUtc);
+      if (
+        session.targetStartUtc !== session.block.startUtc ||
+        session.targetEndUtc !== session.block.endUtc
+      ) {
+        if (session.mode === 'move') {
+          onMoveBlockRef.current(session.block.id, session.targetStartUtc, session.targetEndUtc);
+        } else {
+          (onResizeBlockRef.current ?? onMoveBlockRef.current)(
+            session.block.id,
+            session.targetStartUtc,
+            session.targetEndUtc
+          );
+        }
       }
     };
 
@@ -651,7 +716,7 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
     seg: ProjectedBlockSegment
   ) => {
     if (readOnly || e.button !== 0 || dragSessionRef.current) return;
-    if ((e.target as HTMLElement).closest('button')) return;
+    if ((e.target as HTMLElement).closest('button, [data-resize-handle]')) return;
 
     e.preventDefault();
     e.stopPropagation();
@@ -674,8 +739,10 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
     const additive = multiSelectMode || e.shiftKey || e.metaKey || e.ctrlKey;
 
     dragSessionRef.current = {
+      mode: 'move',
       pointerId: e.pointerId,
       block: blk,
+      anchorDateStr: seg.dateStr,
       durationMs,
       durationMin,
       grabOffsetMin,
@@ -686,6 +753,42 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
       lastX: e.clientX,
       lastY: e.clientY,
       additive,
+      activated: false,
+      targetStartUtc: blk.startUtc,
+      targetEndUtc: blk.endUtc,
+    };
+  };
+
+  const handleResizePointerDown = (
+    e: React.PointerEvent<HTMLDivElement>,
+    seg: ProjectedBlockSegment,
+    edge: 'start' | 'end'
+  ) => {
+    if (readOnly || e.button !== 0 || dragSessionRef.current) return;
+    e.preventDefault();
+    e.stopPropagation();
+    setPendingEmptySlot(null);
+
+    const blk = seg.block;
+    const durationMs = Math.max(60000, blk.endUtc - blk.startUtc);
+    const durationMin = Math.max(1, Math.round(durationMs / 60000));
+    const mode: DragMode = edge === 'start' ? 'resize-start' : 'resize-end';
+
+    dragSessionRef.current = {
+      mode,
+      pointerId: e.pointerId,
+      block: blk,
+      anchorDateStr: seg.dateStr,
+      durationMs,
+      durationMin,
+      grabOffsetMin: 0,
+      pointerOffsetX: 0,
+      ghostWidth: 200,
+      downX: e.clientX,
+      downY: e.clientY,
+      lastX: e.clientX,
+      lastY: e.clientY,
+      additive: false,
       activated: false,
       targetStartUtc: blk.startUtc,
       targetEndUtc: blk.endUtc,
@@ -769,6 +872,7 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
   }, [activeDrag, displayTimezone]);
 
   const isDragging = Boolean(activeDrag);
+  const showOrderBadges = multiSelectMode || selectedNodes.length >= 2;
 
   return (
     <div className="relative flex-1 min-h-0 flex flex-col bg-white overflow-hidden">
@@ -953,7 +1057,7 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
                               </div>
                             )}
                           </div>
-                          {orderIdx >= 0 && (
+                          {showOrderBadges && orderIdx >= 0 && (
                             <span className="w-5 h-5 rounded-full bg-emerald-600 text-white text-xs font-bold flex items-center justify-center shrink-0">
                               {orderIdx + 1}
                             </span>
@@ -1133,6 +1237,9 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
                         ? '↳ cont.'
                         : null;
 
+                    const canResizeStart = !readOnly && (seg.part === 'single' || isStartPart);
+                    const canResizeEnd = !readOnly && (seg.part === 'single' || isEndPart);
+
                     if (b.kind === 'transition') {
                       const { from, to } = resolveTransitionEndpoints(project, blocks, hotels, b);
                       const durationMins = Math.max(1, Math.round((b.endUtc - b.startUtc) / 60000));
@@ -1143,7 +1250,11 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
                           data-block-id={b.id}
                           onPointerDown={(e) => handleSegmentPointerDown(e, seg)}
                           onDoubleClick={(e) => {
-                            if (readOnly || (e.target as HTMLElement).closest('button')) return;
+                            if (
+                              readOnly ||
+                              (e.target as HTMLElement).closest('button, [data-resize-handle]')
+                            )
+                              return;
                             onDoubleClickBlock?.(b);
                           }}
                           style={{ top: top + topOffset, height }}
@@ -1161,6 +1272,15 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
                                     : 'border-indigo-400 hover:border-indigo-600'
                           }`}
                         >
+                          {canResizeStart && (
+                            <div
+                              data-resize-handle="start"
+                              data-testid={`block-resize-start-${b.id}`}
+                              title="Drag top edge to resize start time"
+                              onPointerDown={(e) => handleResizePointerDown(e, seg, 'start')}
+                              className="block-resize-handle block-resize-handle-top"
+                            />
+                          )}
                           <div className="flex items-center justify-between gap-1">
                             <div className="flex items-center gap-1 min-w-0">
                               <ModeIcon mode={b.travelMode} />
@@ -1217,6 +1337,15 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
                               {b.notes}
                             </div>
                           )}
+                          {canResizeEnd && (
+                            <div
+                              data-resize-handle="end"
+                              data-testid={`block-resize-end-${b.id}`}
+                              title="Drag bottom edge to resize end time"
+                              onPointerDown={(e) => handleResizePointerDown(e, seg, 'end')}
+                              className="block-resize-handle block-resize-handle-bottom"
+                            />
+                          )}
                         </div>
                       );
                     }
@@ -1235,7 +1364,11 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
                         data-block-id={b.id}
                         onPointerDown={(e) => handleSegmentPointerDown(e, seg)}
                         onDoubleClick={(e) => {
-                          if (readOnly || (e.target as HTMLElement).closest('button')) return;
+                          if (
+                            readOnly ||
+                            (e.target as HTMLElement).closest('button, [data-resize-handle]')
+                          )
+                            return;
                           onDoubleClickBlock?.(b);
                         }}
                         style={{ top: top + topOffset, height }}
@@ -1255,6 +1388,15 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
                                     : 'border-slate-200 hover:border-slate-400'
                         }`}
                       >
+                        {canResizeStart && (
+                          <div
+                            data-resize-handle="start"
+                            data-testid={`block-resize-start-${b.id}`}
+                            title="Drag top edge to resize start time"
+                            onPointerDown={(e) => handleResizePointerDown(e, seg, 'start')}
+                            className="block-resize-handle block-resize-handle-top"
+                          />
+                        )}
                         <div className="flex items-center justify-between gap-1">
                           <span className="text-[11px] font-mono text-slate-500 truncate">
                             {formatMinutes(seg.startMin)}–{formatMinutes(seg.endMin)} {dispShort}
@@ -1281,7 +1423,7 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
                                 MCP
                               </span>
                             )}
-                            {orderIdx >= 0 && (
+                            {showOrderBadges && orderIdx >= 0 && (
                               <span className="w-5 h-5 rounded-full bg-emerald-600 text-white text-xs font-bold flex items-center justify-center">
                                 {orderIdx + 1}
                               </span>
@@ -1317,6 +1459,15 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
                           <div className="text-[10px] text-blue-600/90 truncate mt-0.5">
                             Home TZ: {startHome.dateStr} {formatMinutes(startHome.minutes)}
                           </div>
+                        )}
+                        {canResizeEnd && (
+                          <div
+                            data-resize-handle="end"
+                            data-testid={`block-resize-end-${b.id}`}
+                            title="Drag bottom edge to resize end time"
+                            onPointerDown={(e) => handleResizePointerDown(e, seg, 'end')}
+                            className="block-resize-handle block-resize-handle-bottom"
+                          />
                         )}
                       </div>
                     );
@@ -1389,7 +1540,13 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
                                   ? `Ends on ${formatShortMonthDay(sh.dateStr)}`
                                   : isMid
                                     ? 'Full day'
-                                    : `Drop · ${activeDrag.durationMin}m`}
+                                    : activeDrag.mode === 'move'
+                                      ? `Drop · ${formatDurationShort(activeDrag.durationMin)}`
+                                      : `Resize · ${formatDurationShort(activeDrag.durationMin)}${
+                                          activeDrag.deltaMin !== 0
+                                            ? ` (${activeDrag.deltaMin > 0 ? `+${activeDrag.deltaMin}` : activeDrag.deltaMin}m)`
+                                            : ''
+                                        }`}
                             </div>
                           )}
 
@@ -1559,7 +1716,7 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
                               </div>
                             )}
                           </div>
-                          {orderIdx >= 0 && (
+                          {showOrderBadges && orderIdx >= 0 && (
                             <span className="w-5 h-5 rounded-full bg-emerald-600 text-white text-xs font-bold flex items-center justify-center shrink-0">
                               {orderIdx + 1}
                             </span>
@@ -1575,8 +1732,8 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
         </div>
       </div>
 
-      {/* Floating Drag Ghost */}
-      {activeDrag && (
+      {/* Floating Drag Ghost (move mode only; resize uses shaded preview directly) */}
+      {activeDrag && activeDrag.mode === 'move' && (
         <div
           ref={ghostRef}
           style={{ width: activeDrag.ghostWidth }}

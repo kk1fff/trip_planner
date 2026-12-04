@@ -28,7 +28,6 @@ import type { EditorTarget } from './ScheduleGrid';
 
 interface EditPanelProps {
   project: Project;
-  projectsCount: number;
   blocks: TripBlock[];
   hotels: DayHotel[];
   displayTimezone: string;
@@ -85,13 +84,6 @@ interface EditPanelProps {
     applyToAllDays?: boolean
   ) => Promise<void>;
   onDeleteHotel: (hotelId: string) => Promise<void>;
-  onUpdateProject: (patch: {
-    name?: string;
-    description?: string;
-    homeTimezone?: string;
-    dates?: string[];
-  }) => Promise<void>;
-  onDeleteProject: () => Promise<void>;
   onToggleMapNode: (nodeKey: string) => void;
   onOpenBlockHistory?: (block: TripBlock) => void;
   embedded?: boolean;
@@ -105,7 +97,6 @@ function buildTzOptions(currentTz: string) {
 
 export const EditPanel: React.FC<EditPanelProps> = ({
   project,
-  projectsCount,
   blocks,
   hotels,
   displayTimezone,
@@ -118,8 +109,6 @@ export const EditPanel: React.FC<EditPanelProps> = ({
   onDeleteBlock,
   onSaveHotel,
   onDeleteHotel,
-  onUpdateProject,
-  onDeleteProject,
   onToggleMapNode,
   onOpenBlockHistory,
   embedded = false,
@@ -128,12 +117,6 @@ export const EditPanel: React.FC<EditPanelProps> = ({
   const [geocoding, setGeocoding] = useState(false);
   const [geoMessage, setGeoMessage] = useState<string | null>(null);
   const [formError, setFormError] = useState<string | null>(null);
-
-  // Project form state
-  const [projName, setProjName] = useState(project.name);
-  const [projDesc, setProjDesc] = useState(project.description);
-  const [projTz, setProjTz] = useState(project.homeTimezone);
-  const [newDateVal, setNewDateVal] = useState('');
 
   // Block form state
   const [kind, setKind] = useState<'activity' | 'transition'>('activity');
@@ -176,9 +159,6 @@ export const EditPanel: React.FC<EditPanelProps> = ({
     if (target.type === 'hotel') {
       return `hotel:${target.id}:${activeHotel?.updatedAt ?? ''}`;
     }
-    if (target.type === 'project') {
-      return `project:${project.id}:${project.updatedAt}`;
-    }
     if (target.type === 'new-block') {
       return `new-block:${target.kind}:${target.dateStr}:${target.startMin}`;
     }
@@ -187,8 +167,6 @@ export const EditPanel: React.FC<EditPanelProps> = ({
     target,
     activeBlock?.updatedAt,
     activeHotel?.updatedAt,
-    project.id,
-    project.updatedAt,
     displayTimezone,
   ]);
 
@@ -196,15 +174,6 @@ export const EditPanel: React.FC<EditPanelProps> = ({
     setGeoMessage(null);
     setFormError(null);
     if (!target) return;
-
-    if (target.type === 'project') {
-      setProjName(project.name);
-      setProjDesc(project.description);
-      setProjTz(project.homeTimezone);
-      const last = project.dates[project.dates.length - 1];
-      setNewDateVal(last ? addDaysIso(last, 1) : '');
-      return;
-    }
 
     if (target.type === 'new-block') {
       const defaultDur = target.kind === 'transition' ? 45 : 90;
@@ -333,112 +302,7 @@ export const EditPanel: React.FC<EditPanelProps> = ({
     );
   }
 
-  // 1. Project Settings
-  if (target.type === 'project') {
-    const projTzOptions = buildTzOptions(projTz);
-    return (
-      <div className={cardShellClass}>
-        {!embedded && (
-          <div className="px-3.5 py-2.5 border-b border-slate-200 flex items-center justify-between">
-            <h3 className="text-sm font-semibold text-slate-900">Project Settings</h3>
-            <span className="text-[11px] font-mono text-slate-400">{project.id}</span>
-          </div>
-        )}
-        <form
-          className="p-3 space-y-2.5 text-xs"
-          onSubmit={async (e) => {
-            e.preventDefault();
-            setFormError(null);
-            await onUpdateProject({
-              name: projName,
-              description: projDesc,
-              homeTimezone: projTz,
-            });
-          }}
-        >
-          <div className="editor-grid-two">
-            <div>
-              <label className="block text-slate-500 mb-1">Trip Name</label>
-              <input
-                type="text"
-                required
-                value={projName}
-                onChange={(e) => setProjName(e.target.value)}
-                className="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 text-xs"
-              />
-            </div>
-            <div>
-              <label className="block text-slate-500 mb-1">Destination / Home Timezone</label>
-              <select
-                value={projTz}
-                onChange={(e) => setProjTz(e.target.value)}
-                className="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 text-xs bg-white"
-              >
-                {projTzOptions.map((t) => (
-                  <option key={t.id} value={t.id}>
-                    {t.label}
-                  </option>
-                ))}
-              </select>
-            </div>
-          </div>
-          <div className="editor-grid-two">
-            <div>
-              <label className="block text-slate-500 mb-1">Description</label>
-              <textarea
-                rows={2}
-                value={projDesc}
-                onChange={(e) => setProjDesc(e.target.value)}
-                className="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 text-xs"
-              />
-            </div>
-            <div>
-              <label className="block text-slate-500 mb-1">Add Specific Date Column</label>
-              <div className="flex gap-1.5">
-                <input
-                  type="date"
-                  value={newDateVal}
-                  onChange={(e) => setNewDateVal(e.target.value)}
-                  className="flex-1 min-w-0 px-2 py-1.5 rounded-lg border border-slate-300 text-xs"
-                />
-                <button
-                  type="button"
-                  onClick={async () => {
-                    if (newDateVal) {
-                      await onUpdateProject({ dates: [...project.dates, newDateVal] });
-                    }
-                  }}
-                  className="px-2.5 py-1.5 rounded-lg bg-slate-100 border border-slate-300 text-slate-700 font-medium hover:bg-slate-200 cursor-pointer shrink-0"
-                >
-                  + Add Date
-                </button>
-              </div>
-            </div>
-          </div>
-          <div className="flex items-center justify-between pt-1">
-            <button
-              type="submit"
-              className="px-3 py-1.5 rounded-lg bg-blue-600 text-white font-medium hover:bg-blue-700 cursor-pointer"
-            >
-              Save Settings
-            </button>
-            {projectsCount > 1 && (
-              <button
-                type="button"
-                onClick={() => onDeleteProject()}
-                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-rose-200 text-rose-600 hover:bg-rose-50 cursor-pointer"
-              >
-                <Trash2 className="w-3.5 h-3.5" />
-                Delete Project
-              </button>
-            )}
-          </div>
-        </form>
-      </div>
-    );
-  }
-
-  // 2. Day Start / End Hotel Editor
+  // 1. Day Start / End Hotel Editor
   if (target.type === 'new-hotel' || (target.type === 'hotel' && activeHotel)) {
     const slot: HotelSlot = activeHotel
       ? activeHotel.slot
