@@ -143,15 +143,14 @@ const proj = (projectId: string) => `/api/projects/${encodeURIComponent(projectI
 const bootstrapInFlight = new Map<string, Promise<{ session: AppSnapshot['session']; created: boolean }>>();
 
 export function bootstrapSession(
-  projectId: string,
-  tz?: string
+  projectId: string
 ): Promise<{ session: AppSnapshot['session']; created: boolean }> {
   // De-dupe concurrent bootstraps (tabs/StrictMode/retries) so we don't mint orphan sessions.
   const existing = bootstrapInFlight.get(projectId);
   if (existing) return existing;
   const p = apiJson<{ session: AppSnapshot['session']; created: boolean }>(`${proj(projectId)}/session`, {
     method: 'POST',
-    body: JSON.stringify(tz ? { tz } : {}),
+    body: '{}',
   }).finally(() => bootstrapInFlight.delete(projectId));
   bootstrapInFlight.set(projectId, p);
   return p;
@@ -161,14 +160,14 @@ export function bootstrapSession(
 type LegacyClaim = { projectId: string; projectIds: string[]; projects: Array<{ id: string; name: string }> };
 const legacyClaims = new Map<string, Promise<LegacyClaim>>();
 
-export function claimLegacySession(oldKey: string, tz?: string): Promise<LegacyClaim> {
+export function claimLegacySession(oldKey: string): Promise<LegacyClaim> {
   // The server deletes the key on the first claim, so the request must be sent exactly once
   // per page load (React StrictMode runs effects twice in dev).
   const existing = legacyClaims.get(oldKey);
   if (existing) return existing;
   const p = apiJson<LegacyClaim>(`/api/legacy/sessions/${encodeURIComponent(oldKey)}/claim`, {
     method: 'POST',
-    body: JSON.stringify(tz ? { tz } : {}),
+    body: '{}',
   });
   legacyClaims.set(oldKey, p);
   return p;

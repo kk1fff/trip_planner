@@ -85,8 +85,7 @@ setInterval(() => {
 app.post('/api/legacy/sessions/:oldKey/claim', (req, res) => {
   const claimed = claimLegacySessionKey(req.params.oldKey);
   if (!claimed) return res.status(404).json({ error: 'Unknown or already-migrated session key.' });
-  const tz = typeof req.body?.tz === 'string' ? req.body.tz : undefined;
-  const session = createSession(claimed.activeProjectId, tz);
+  const session = createSession(claimed.activeProjectId);
   setSessionCookie(req, res, claimed.activeProjectId, session.sessionId);
   res.json({
     projectId: claimed.activeProjectId,
@@ -145,8 +144,7 @@ app.post('/api/projects/:projectId/session', (req, res) => {
   const project: Project = res.locals.project;
   let session: SessionState | null = res.locals.session;
   if (!session) {
-    const tz = typeof req.body?.tz === 'string' ? req.body.tz : undefined;
-    session = createSession(project.id, tz);
+    session = createSession(project.id);
     setSessionCookie(req, res, project.id, session.sessionId);
   }
   res.json({ session, created: session !== res.locals.session });

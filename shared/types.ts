@@ -68,7 +68,10 @@ export interface SessionState {
   sessionId: string;
   /** The single project this session is bound to (for its whole life). */
   projectId: string;
+  /** Effective viewing zone: the project's timezone unless the user pinned another one. */
   displayTimezone: string;
+  /** True only when the user explicitly chose a viewing zone different from the project's. */
+  displayTimezonePinned: boolean;
   hotelTzPolicy: HotelTzPolicy;
   // Ordered node keys: 'blk:<blockId>' or 'hotel:<hotelId>'
   selectedNodes: string[];

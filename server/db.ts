@@ -154,6 +154,7 @@ db.exec(`
     session_id TEXT PRIMARY KEY,
     project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
     display_timezone TEXT NOT NULL DEFAULT 'Asia/Tokyo',
+    display_tz_pinned INTEGER NOT NULL DEFAULT 0,
     hotel_tz_policy TEXT NOT NULL DEFAULT 'follow-tz',
     selected_nodes_json TEXT NOT NULL DEFAULT '[]',
     active_block_id TEXT,
@@ -244,6 +245,30 @@ db.exec(`
   CREATE INDEX IF NOT EXISTS idx_versions_project_num ON project_versions(project_id, version_num DESC);
 `);
 
+/**
+ * Sessions used to be created with the viewer's browser timezone as their display zone, which
+ * made every plan render in the viewer's zone on load. A session now only deviates from the
+ * project's timezone when the user explicitly pins another one (display_tz_pinned = 1).
+ * Existing stored zones came from browsers, not from deliberate choices, so they are reset.
+ */
+{
+  const sessionCols = db.prepare('PRAGMA table_info(sessions)').all() as Array<{ name?: string }>;
+  if (!sessionCols.some((c) => c.name === 'display_tz_pinned')) {
+    db.exec('BEGIN');
+    try {
+      db.exec('ALTER TABLE sessions ADD COLUMN display_tz_pinned INTEGER NOT NULL DEFAULT 0');
+      db.exec(
+        `UPDATE sessions SET display_timezone =
+           (SELECT home_timezone FROM projects WHERE projects.id = sessions.project_id)`
+      );
+      db.exec('COMMIT');
+    } catch (err) {
+      db.exec('ROLLBACK');
+      throw err;
+    }
+  }
+}
+
 function nowIso(): string {
   return new Date().toISOString();
 }
@@ -328,6 +353,9 @@ function mapHotel(row: Record<string, unknown>): DayHotel {
   };
 }
 
+const SESSION_SELECT = `SELECT s.*, p.home_timezone AS home_timezone
+  FROM sessions s JOIN projects p ON p.id = s.project_id`;
+
 function mapSession(row: Record<string, unknown>): SessionState {
   let selectedNodes: string[] = [];
   try {
@@ -339,7 +367,14 @@ function mapSession(row: Record<string, unknown>): SessionState {
   return {
     sessionId: String(row.session_id),
     projectId: String(row.project_id),
-    displayTimezone: normalizeTimezone(String(row.display_timezone ?? 'Asia/Tokyo')),
+    // Effective viewing zone: the project's zone unless the user pinned another one.
+    displayTimezone: normalizeTimezone(
+      Number(row.display_tz_pinned) === 1
+        ? String(row.display_timezone ?? '')
+        : String(row.home_timezone ?? row.display_timezone ?? ''),
+      'Asia/Tokyo'
+    ),
+    displayTimezonePinned: Number(row.display_tz_pinned) === 1,
     hotelTzPolicy: row.hotel_tz_policy === 'pin-local' ? 'pin-local' : 'follow-tz',
     selectedNodes,
     activeBlockId: row.active_block_id ? String(row.active_block_id) : null,
@@ -360,7 +395,9 @@ function defaultThreeDates(tz: string): string[] {
 /** Returns a live (non-expired) session, or null if it does not exist or has expired. */
 export function getSession(rawSessionId: string | undefined | null): SessionState | null {
   if (!isValidId(rawSessionId)) return null;
-  const row = db.prepare('SELECT * FROM sessions WHERE session_id = ?').get(rawSessionId) as
+  const row = db
+    .prepare(`${SESSION_SELECT} WHERE s.session_id = ?`)
+    .get(rawSessionId) as
     | Record<string, unknown>
     | undefined;
   if (!row) return null;
@@ -368,11 +405,11 @@ export function getSession(rawSessionId: string | undefined | null): SessionStat
   return mapSession(row);
 }
 
-export function createSession(projectId: string, preferredTz?: string): SessionState {
+export function createSession(projectId: string): SessionState {
   const proj = getProject(projectId);
   if (!proj) throw new Error(`Project "${projectId}" not found.`);
   const id = `sess_${crypto.randomBytes(16).toString('hex')}`;
-  const tz = normalizeTimezone(preferredTz, proj.homeTimezone);
+  const tz = proj.homeTimezone;
   const now = nowIso();
   db.prepare(
     `INSERT INTO sessions (
@@ -421,7 +458,7 @@ export function purgeExpiredSessions(): number {
 
 export function listProjectSessions(projectId: string): SessionState[] {
   const rows = db
-    .prepare('SELECT * FROM sessions WHERE project_id = ? AND expires_at > ?')
+    .prepare(`${SESSION_SELECT} WHERE s.project_id = ? AND s.expires_at > ?`)
     .all(projectId, Date.now()) as Record<string, unknown>[];
   return rows.map(mapSession);
 }
@@ -442,10 +479,15 @@ export function updateSessionState(
   let selectedNodes = current.selectedNodes;
   let activeBlockId = current.activeBlockId;
   let displayTimezone = current.displayTimezone;
+  let pinned = current.displayTimezonePinned;
+  const projectHomeTz = getProject(projectId)?.homeTimezone ?? current.displayTimezone;
   let hotelTzPolicy = current.hotelTzPolicy;
 
   if (patch.displayTimezone !== undefined) {
-    displayTimezone = normalizeTimezone(patch.displayTimezone, current.displayTimezone);
+    const requested = normalizeTimezone(patch.displayTimezone, current.displayTimezone);
+    // Choosing the project's own zone just means "follow the project" again.
+    pinned = requested !== projectHomeTz;
+    displayTimezone = requested;
   }
   if (patch.hotelTzPolicy !== undefined) {
     hotelTzPolicy = patch.hotelTzPolicy === 'pin-local' ? 'pin-local' : 'follow-tz';
@@ -477,9 +519,9 @@ export function updateSessionState(
 
   db.prepare(
     `UPDATE sessions
-     SET display_timezone = ?, hotel_tz_policy = ?, selected_nodes_json = ?, active_block_id = ?, updated_at = ?
+     SET display_timezone = ?, display_tz_pinned = ?, hotel_tz_policy = ?, selected_nodes_json = ?, active_block_id = ?, updated_at = ?
      WHERE session_id = ?`
-  ).run(displayTimezone, hotelTzPolicy, JSON.stringify(selectedNodes), activeBlockId, nowIso(), sessionId);
+  ).run(displayTimezone, pinned ? 1 : 0, hotelTzPolicy, JSON.stringify(selectedNodes), activeBlockId, nowIso(), sessionId);
 
   return getSession(sessionId)!;
 }
@@ -501,18 +543,12 @@ function pruneSessionSelections(
 }
 
 /** Clears selection/focus in every live session of a project (after a wholesale plan change). */
-function resetProjectSessions(projectId: string, displayTimezone?: string): void {
-  if (displayTimezone) {
-    db.prepare(
-      `UPDATE sessions SET display_timezone = ?, selected_nodes_json = '[]', active_block_id = NULL, updated_at = ?
-       WHERE project_id = ?`
-    ).run(displayTimezone, nowIso(), projectId);
-  } else {
-    db.prepare(
-      `UPDATE sessions SET selected_nodes_json = '[]', active_block_id = NULL, updated_at = ?
-       WHERE project_id = ?`
-    ).run(nowIso(), projectId);
-  }
+function resetProjectSessions(projectId: string): void {
+  // Sessions that follow the project's timezone pick up a changed project zone automatically.
+  db.prepare(
+    `UPDATE sessions SET selected_nodes_json = '[]', active_block_id = NULL, updated_at = ?
+     WHERE project_id = ?`
+  ).run(nowIso(), projectId);
 }
 
 /**
@@ -1004,9 +1040,7 @@ export function replaceProjectPlan(
   }
 
   const updatedProj = getProject(projectId)!;
-  if (plan.homeTimezone) {
-    resetProjectSessions(projectId, updatedProj.homeTimezone);
-  } else if (plan.clearExisting !== false) {
+  if (plan.homeTimezone || plan.clearExisting !== false) {
     resetProjectSessions(projectId);
   }
 
