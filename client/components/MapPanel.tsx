@@ -66,6 +66,22 @@ function supportsWebGL2(): boolean {
   }
 }
 
+/**
+ * Leaflet ignores/overwrites a view change requested while an animated zoom is still running: the
+ * stale zoom's transitionend later snaps the map back to the OLD target (e.g. day 1 -> day 2 clicked
+ * quickly lands on zoom 14 centred on day 1). Defer such moves until the zoom has finished.
+ */
+function whenZoomIdle(map: L.Map, move: () => void): void {
+  // `_animatingZoom` / `_loaded` are Leaflet-private (no public equivalent); Leaflet is pinned via the lockfile.
+  const priv = map as unknown as { _animatingZoom?: boolean; _loaded?: boolean };
+  if (priv._animatingZoom) {
+    // never act on a map that was removed while its zoom animation was still finishing
+    map.once('zoomend', () => {
+      if (priv._loaded) move();
+    });
+  } else move();
+}
+
 function clampLat(lat: number): number {
   return Math.max(-90, Math.min(90, Number.isFinite(lat) ? lat : 0));
 }
@@ -1135,11 +1151,13 @@ export const MapPanel: React.FC<MapPanelProps> = ({
       if (candidate.source === 'finder') {
         selectedWithCoordsRef.current.forEach((n) => pts.push([n.lat!, n.lng!]));
       }
-      if (pts.length > 1) {
-        map.fitBounds(L.latLngBounds(pts), { padding: [70, 70], maxZoom: 15, animate: true });
-      } else {
-        map.setView(pts[0], Math.max(map.getZoom(), 15), { animate: true });
-      }
+      whenZoomIdle(map, () => {
+        if (pts.length > 1) {
+          map.fitBounds(L.latLngBounds(pts), { padding: [70, 70], maxZoom: 15, animate: true });
+        } else {
+          map.setView(pts[0], Math.max(map.getZoom(), 15), { animate: true });
+        }
+      });
     }, 450);
     return () => window.clearTimeout(t);
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -1341,15 +1359,17 @@ export const MapPanel: React.FC<MapPanelProps> = ({
         : allNodes.filter((n) => n.lat !== null && n.lng !== null);
     if (pts.length === 0) return;
     if (pts.length === 1) {
-      map.setView([pts[0].lat!, pts[0].lng!], 14, { animate: true });
+      whenZoomIdle(map, () => map.setView([pts[0].lat!, pts[0].lng!], 14, { animate: true }));
       return;
     }
     const bounds = L.latLngBounds(pts.map((p) => [p.lat!, p.lng!] as [number, number]));
-    map.fitBounds(bounds, {
-      paddingTopLeft: [48, 56],
-      paddingBottomRight: [54, 48],
-      maxZoom: 15,
-    });
+    whenZoomIdle(map, () =>
+      map.fitBounds(bounds, {
+        paddingTopLeft: [48, 56],
+        paddingBottomRight: [54, 48],
+        maxZoom: 15,
+      })
+    );
   }, [selectedWithCoords, allNodes]);
 
   useEffect(() => {

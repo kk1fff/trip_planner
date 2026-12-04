@@ -50,16 +50,11 @@ test('ordered multi-select: numbered badges, route line, reverse, clear, and the
   await expect(page.getByTestId('order-badge')).toHaveCount(0);
 });
 
-// FIXME(product race, root cause identified by code reading, not yet reproduced in isolation):
-// client/components/MapPanel.tsx ~1335-1360: picking a day changes the selection -> fitBounds() -> with a single
-// stop, map.setView(pt, 14, { animate: true }). Day 1 starts an animated zoom (11 -> 14); Leaflet keeps
-// `_animatingZoom` set until transitionend / a 250 ms fallback. Clicking day 2 meanwhile is a 14 -> 14 setView,
-// which takes the animated *pan* path (that path does not check `_animatingZoom`); when the stale zoom animation
-// finishes, `_onZoomTransitionEnd` snaps the view back to day 1's centre. Result: right zoom, wrong centre,
-// seen ~50% of the time when the suite runs in parallel (CPU contention), never with a settle delay.
-// Fix options: setView(..., { animate: false }) in the day-focus effect, or defer to map.once('zoomend') while
-// an animation runs. Un-fixme once fixed. (The test also should then filter to the day-2 pin specifically.)
-test.fixme('day selector focuses the map on that day\'s stops', async ({ page, api }) => {
+// Regression test: clicking day 2 while day 1's animated zoom was still running used to leave the map at the
+// right zoom but centred on day 1 (Leaflet's stale zoom transitionend overwrote the pan; fixed by deferring
+// view changes with whenZoomIdle in MapPanel). Day 2 is clicked right after day 1 on purpose, without waiting
+// for the map to settle.
+test('day selector focuses the map on that day\'s stops', async ({ page, api }) => {
   const p = await api.createProject({ name: 'Pins' });
   await seedBlocks(api, p.id, [
     { topic: 'Day one stop', date: '2026-04-01', start: '09:00', end: '10:00', lat: 35.714765, lng: 139.796655 },
@@ -68,25 +63,30 @@ test.fixme('day selector focuses the map on that day\'s stops', async ({ page, a
   await openProject(page, p.id);
   const map = page.getByTestId('leaflet-map');
 
-  // the pin nearest the middle of the map, as a fraction of the map size
-  const centrePin = async () => {
+  // Is the pin nearest the middle of the map the day-2 (Kyoto) one? Kyoto lies WEST of Tokyo, so the pin at
+  // the centre must be the westernmost pin; if the map were wrongly centred on day 1 the centre pin would be
+  // Tokyo and Kyoto would sit to its west instead.
+  const centreState = async () => {
     const mb = (await map.boundingBox())!;
-    return page.locator('.leaflet-marker-icon').evaluateAll(
-      (els, m) =>
-        els
-          .map((e) => (e as HTMLElement).getBoundingClientRect())
-          .map((r) => Math.hypot(r.x + r.width / 2 - (m.x + m.width / 2), r.y + r.height / 2 - (m.y + m.height / 2)))
-          .reduce((a, b) => Math.min(a, b), Infinity),
-      mb
-    );
+    return page.locator('.leaflet-marker-icon').evaluateAll((els, m) => {
+      const pins = els.map((e) => {
+        const r = (e as HTMLElement).getBoundingClientRect();
+        return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
+      });
+      const cx = m.x + m.width / 2;
+      const cy = m.y + m.height / 2;
+      const dist = (p: { x: number; y: number }) => Math.hypot(p.x - cx, p.y - cy);
+      const centre = [...pins].sort((a, b) => dist(a) - dist(b))[0];
+      return { pins: pins.length, centreDist: centre ? dist(centre) : Infinity, centreIsWesternmost: pins.every((p) => p.x >= centre.x) };
+    }, mb);
   };
 
   await page.locator('[data-day-btn="2026-04-01"]').click();
   await expect(page.locator('[data-day-btn="2026-04-01"]')).toHaveAttribute('aria-pressed', 'true');
-  await expect.poll(centrePin, { timeout: 10_000 }).toBeLessThan(60);
-
+  // deliberately NOT waiting for the map to settle: day 2 is picked while day 1's zoom animation runs
   await page.locator('[data-day-btn="2026-04-02"]').click();
   await expect(page.locator('[data-day-btn="2026-04-02"]')).toHaveAttribute('aria-pressed', 'true');
   await expect(page.locator('[data-day-btn="2026-04-01"]')).toHaveAttribute('aria-pressed', 'false');
-  await expect.poll(centrePin, { timeout: 10_000 }).toBeLessThan(60);
+  await expect.poll(centreState, { timeout: 10_000 }).toMatchObject({ pins: 2, centreIsWesternmost: true });
+  expect((await centreState()).centreDist).toBeLessThan(60);
 });
