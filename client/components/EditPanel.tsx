@@ -279,7 +279,7 @@ export const EditPanel: React.FC<EditPanelProps> = ({
   };
 
   const cardShellClass = embedded
-    ? 'bg-white'
+    ? 'bg-white min-h-full flex flex-col'
     : 'bg-white border border-slate-200 rounded-xl overflow-hidden shadow-xs';
 
   if (
@@ -339,7 +339,7 @@ export const EditPanel: React.FC<EditPanelProps> = ({
           </div>
         )}
         <form
-          className="p-3 space-y-2.5 text-xs"
+          className={`p-3 space-y-2.5 text-xs ${embedded ? 'flex-1 flex flex-col' : ''}`}
           onSubmit={async (e) => {
             e.preventDefault();
             if (!hotelName.trim()) {
@@ -427,13 +427,13 @@ export const EditPanel: React.FC<EditPanelProps> = ({
               </select>
             </div>
           </div>
-          <div>
+          <div className={embedded ? 'flex-1 min-h-[90px] flex flex-col' : ''}>
             <label className="block text-slate-500 mb-1">Notes (check-in/out, luggage)</label>
             <textarea
               rows={2}
               value={hotelNotes}
               onChange={(e) => setHotelNotes(e.target.value)}
-              className="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 text-xs"
+              className={`w-full px-2.5 py-1.5 rounded-lg border border-slate-300 text-xs ${embedded ? 'flex-1 min-h-0 resize-none' : ''}`}
             />
           </div>
           <div className="flex flex-wrap items-center justify-between gap-1.5 pt-1">
@@ -582,7 +582,10 @@ export const EditPanel: React.FC<EditPanelProps> = ({
         </div>
       )}
 
-      <form className="p-3 space-y-2.5 text-xs" onSubmit={handleSubmitBlock}>
+      <form
+        className={`p-3 space-y-2.5 text-xs ${embedded ? 'flex-1 flex flex-col' : ''}`}
+        onSubmit={handleSubmitBlock}
+      >
         {formError && (
           <div className="p-2 rounded-lg bg-rose-50 border border-rose-200 text-rose-700">
             {formError}
@@ -809,7 +812,7 @@ export const EditPanel: React.FC<EditPanelProps> = ({
                 />
               </div>
             </div>
-            <div>
+            <div className={embedded ? 'flex-1 min-h-[90px] flex flex-col' : ''}>
               <label className="block text-slate-500 mb-1">
                 How This Transition Works (line, exits, steps)
               </label>
@@ -818,7 +821,7 @@ export const EditPanel: React.FC<EditPanelProps> = ({
                 value={notes}
                 onChange={(e) => setNotes(e.target.value)}
                 placeholder="Describe train line, station exit, transfer steps, or ask your MCP agent to research this transition..."
-                className="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 text-xs"
+                className={`w-full px-2.5 py-1.5 rounded-lg border border-slate-300 text-xs ${embedded ? 'flex-1 min-h-0 resize-none' : ''}`}
               />
             </div>
           </>
@@ -884,14 +887,14 @@ export const EditPanel: React.FC<EditPanelProps> = ({
                 </select>
               </div>
             </div>
-            <div>
+            <div className={embedded ? 'flex-1 min-h-[90px] flex flex-col' : ''}>
               <label className="block text-slate-500 mb-1">Notes &amp; Agent Details</label>
               <textarea
                 rows={2}
                 value={notes}
                 onChange={(e) => setNotes(e.target.value)}
                 placeholder="Opening hours, ticket notes, tips..."
-                className="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 text-xs"
+                className={`w-full px-2.5 py-1.5 rounded-lg border border-slate-300 text-xs ${embedded ? 'flex-1 min-h-0 resize-none' : ''}`}
               />
             </div>
           </>
