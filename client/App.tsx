@@ -16,6 +16,7 @@ import {
   Redo2,
   RefreshCw,
   RotateCcw,
+  MapPinned,
   Route,
   Settings,
   Undo2,
@@ -72,6 +73,8 @@ import {
 import { ScheduleGrid, type EditorTarget } from './components/ScheduleGrid';
 import { MapPanel, type ActiveTransitionHighlight } from './components/MapPanel';
 import { EditPanel } from './components/EditPanel';
+import { PlaceFinder } from './components/PlaceFinder';
+import { DRAFT_BLOCK_ID, type DayFit, type DraftPlacement, type MapCandidate } from './candidate';
 import { HistoryPanel, type HistoryFilter } from './components/HistoryPanel';
 import { McpConnectModal } from './components/McpConnectModal';
 import { ProjectSettingsModal } from './components/ProjectSettingsModal';
@@ -93,6 +96,40 @@ function ProjectView({
   const [travelMode, setTravelMode] = useState<TravelMode>('transit');
   const [activeTransitionId, setActiveTransitionId] = useState<string | null>(null);
   const [editorTarget, setEditorTarget] = useState<EditorTarget>(null);
+  // Not-yet-saved location drawn on the map: from "Locate" in the block form or the Find-a-day panel.
+  const [candidate, setCandidate] = useState<MapCandidate | null>(null);
+  const [finderOpen, setFinderOpen] = useState(false);
+  const [finderFit, setFinderFit] = useState<DayFit | null>(null);
+  // Unsaved draft block from the Find-a-day flow. While it exists, edits are locked until Keep / Revert.
+  const [draft, setDraft] = useState<DraftPlacement | null>(null);
+  const draftRef = useRef<DraftPlacement | null>(null);
+  draftRef.current = draft;
+
+  const draftBlock = useMemo<TripBlock | null>(() => {
+    if (!draft) return null;
+    const nowIso = new Date().toISOString();
+    return {
+      id: DRAFT_BLOCK_ID,
+      projectId: projectId,
+      kind: 'activity',
+      startUtc: draft.startUtc,
+      endUtc: draft.endUtc,
+      topic: draft.label,
+      location: draft.label,
+      address: draft.address,
+      lat: draft.lat,
+      lng: draft.lng,
+      category: 'other',
+      travelMode: 'transit',
+      durationText: '',
+      costEstimate: '',
+      notes: '',
+      places: [],
+      updatedBy: 'user',
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+  }, [draft, projectId]);
   const [editorDrawerOpen, setEditorDrawerOpen] = useState(false);
   const [drawerHeight, setDrawerHeight] = useState<number>(() => {
     try {
@@ -111,6 +148,26 @@ function ProjectView({
   const editorOverlayRef = useRef<HTMLDivElement | null>(null);
 
   const [showMcpMenu, setShowMcpMenu] = useState(false);
+  const [showAddMenu, setShowAddMenu] = useState(false);
+  const [addMenuPos, setAddMenuPos] = useState<{ top: number; left: number } | null>(null);
+  const addMenuRef = useRef<HTMLDivElement | null>(null);
+  useEffect(() => {
+    if (!showAddMenu) return;
+    const onDown = (e: PointerEvent) => {
+      const t = e.target as HTMLElement;
+      if (addMenuRef.current?.contains(t) || t.closest('[data-testid="add-block-group"]')) return;
+      setShowAddMenu(false);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setShowAddMenu(false);
+    };
+    window.addEventListener('pointerdown', onDown);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('pointerdown', onDown);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [showAddMenu]);
   const [showHotelPolicyMenu, setShowHotelPolicyMenu] = useState(false);
   const mcpMenuRef = useRef<HTMLDivElement | null>(null);
   const hotelPolicyMenuRef = useRef<HTMLDivElement | null>(null);
@@ -149,6 +206,9 @@ function ProjectView({
 
   // Version History & Preview State
   const [showHistory, setShowHistory] = useState(false);
+  useEffect(() => {
+    setCandidate((c) => (c && c.source === 'locate' ? null : c));
+  }, [editorTarget]);
   const [historyFilter, setHistoryFilter] = useState<HistoryFilter>('all');
   const [historyBlockFilter, setHistoryBlockFilter] = useState<{ id: string; topic: string } | null>(null);
   const [versions, setVersions] = useState<ProjectVersionSummary[]>([]);
@@ -246,7 +306,11 @@ function ProjectView({
   }, []);
 
   const runAction = useCallback(
-    async (fn: () => Promise<void>): Promise<boolean> => {
+    async (fn: () => Promise<void>, opts?: { allowDuringDraft?: boolean }): Promise<boolean> => {
+      if (draftRef.current && !opts?.allowDuringDraft) {
+        showToast('Keep or revert the draft first');
+        return false;
+      }
       try {
         await fn();
         return true;
@@ -421,7 +485,7 @@ function ProjectView({
 
   const handleUndo = useCallback(async () => {
     const projectId = activeProjectIdForHistory;
-    if (!projectId || previewVersion) return;
+    if (!projectId || previewVersion || draftRef.current) return;
     const st = undoStateRef.current;
     if (st.busy) return;
 
@@ -500,7 +564,7 @@ function ProjectView({
 
   const handleRedo = useCallback(async () => {
     const projectId = activeProjectIdForHistory;
-    if (!projectId || previewVersion) return;
+    if (!projectId || previewVersion || draftRef.current) return;
     const st = undoStateRef.current;
     if (st.busy || st.redoStack.length === 0) return;
 
@@ -663,12 +727,16 @@ function ProjectView({
 
   const updateSelectedNodes = useCallback(
     (nextNodes: string[], activeBlockId?: string | null) => {
-      void runAction(async () => {
-        await patchSessionState(projectId, {
-          selectedNodes: nextNodes,
-          ...(activeBlockId !== undefined ? { activeBlockId } : {}),
-        });
-      });
+      // Selection is view state, not an edit: it stays allowed while a draft is pending.
+      void runAction(
+        async () => {
+          await patchSessionState(projectId, {
+            selectedNodes: nextNodes,
+            ...(activeBlockId !== undefined ? { activeBlockId } : {}),
+          });
+        },
+        { allowDuringDraft: true }
+      );
     },
     [projectId, runAction]
   );
@@ -787,8 +855,11 @@ function ProjectView({
   };
 
   const handleSelectBlock = (block: TripBlock, additive: boolean) => {
-    if (!previewVersion) setShowHistory(false);
-    setEditorTarget({ type: 'block', id: block.id });
+    if (block.id === DRAFT_BLOCK_ID) return;
+    if (!draftRef.current) {
+      if (!previewVersion) setShowHistory(false);
+      setEditorTarget({ type: 'block', id: block.id });
+    }
     if (block.kind === 'activity') {
       setActiveTransitionId(null);
       toggleNodeInOrder(`blk:${block.id}`, additive, block.id);
@@ -813,7 +884,7 @@ function ProjectView({
 
   const handleSelectHotel = (hotel: DayHotel, additive: boolean) => {
     setActiveTransitionId(null);
-    if (!additive) {
+    if (!additive && !draftRef.current) {
       if (!previewVersion) setShowHistory(false);
       setEditorTarget({ type: 'hotel', id: hotel.id });
     }
@@ -1137,47 +1208,111 @@ function ProjectView({
       {/* Action Toolbar */}
       <div className="shrink-0 px-3 py-1.5 bg-slate-50/70 border-b border-slate-200 flex items-center justify-between gap-2 overflow-x-auto">
         <div className="flex items-center gap-1.5 shrink-0">
-          <button
-            type="button"
-            disabled={Boolean(previewVersion)}
-            onClick={() => {
-              setShowHistory(false);
-              setEditorTarget({
-                type: 'new-block',
-                kind: 'activity',
-                dateStr: activeProject.dates[0] ?? '2026-05-14',
-                startMin: 540,
-              });
-              setEditorDrawerOpen(true);
-            }}
-            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-medium bg-blue-600 text-white hover:bg-blue-700 disabled:opacity-40 cursor-pointer"
-          >
-            <Plus className="w-3.5 h-3.5" />
-            Activity Block
-          </button>
+          {/* Split "add" button: Activity Block is the default; the menu holds the other ways to add. */}
+          <div className="inline-flex items-stretch rounded-md overflow-hidden shadow-xs" data-testid="add-block-group">
+            <button
+              type="button"
+              disabled={Boolean(previewVersion) || Boolean(draft)}
+              onClick={() => {
+                setShowAddMenu(false);
+                setShowHistory(false);
+                setEditorTarget({
+                  type: 'new-block',
+                  kind: 'activity',
+                  dateStr: activeProject.dates[0] ?? '2026-05-14',
+                  startMin: 540,
+                });
+                setEditorDrawerOpen(true);
+              }}
+              className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium whitespace-nowrap bg-blue-600 text-white hover:bg-blue-700 disabled:opacity-40 cursor-pointer border-0"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              Activity Block
+            </button>
+            <button
+              type="button"
+              data-testid="add-block-menu-btn"
+              aria-label="More ways to add"
+              aria-haspopup="menu"
+              aria-expanded={showAddMenu}
+              disabled={Boolean(previewVersion)}
+              onClick={(e) => {
+                const r = e.currentTarget.parentElement!.getBoundingClientRect();
+                setAddMenuPos({ top: r.bottom + 4, left: r.left });
+                setShowAddMenu((v) => !v);
+              }}
+              className={`relative inline-flex items-center px-1.5 py-1 text-white border-0 border-l border-white/30 disabled:opacity-40 cursor-pointer ${
+                finderOpen ? 'bg-violet-600 hover:bg-violet-700' : 'bg-blue-600 hover:bg-blue-700'
+              }`}
+            >
+              <ChevronDown className="w-3.5 h-3.5" />
+            </button>
+          </div>
+
+          {showAddMenu && addMenuPos && (
+            <div
+              ref={addMenuRef}
+              role="menu"
+              data-testid="add-block-menu"
+              style={{ position: 'fixed', top: addMenuPos.top, left: addMenuPos.left, zIndex: 80 }}
+              className="w-64 rounded-lg border border-slate-200 bg-white shadow-xl py-1 text-xs"
+            >
+              <button
+                type="button"
+                role="menuitem"
+                data-testid="add-transition-btn"
+                disabled={Boolean(previewVersion) || Boolean(draft)}
+                onClick={() => {
+                  setShowAddMenu(false);
+                  setShowHistory(false);
+                  setEditorTarget({
+                    type: 'new-block',
+                    kind: 'transition',
+                    dateStr: activeProject.dates[0] ?? '2026-05-14',
+                    startMin: 660,
+                  });
+                  setEditorDrawerOpen(true);
+                }}
+                className="w-full flex items-start gap-2 px-3 py-2 text-left hover:bg-indigo-50 disabled:opacity-40 cursor-pointer bg-transparent border-0"
+              >
+                <Route className="w-4 h-4 mt-0.5 text-indigo-600 shrink-0" />
+                <span>
+                  <span className="block font-semibold text-slate-900">Transition Block</span>
+                  <span className="block text-slate-500">Travel between two stops</span>
+                </span>
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                data-testid="find-by-location-btn"
+                disabled={Boolean(previewVersion)}
+                onClick={() => {
+                  setShowAddMenu(false);
+                  if (finderOpen) {
+                    setFinderOpen(false);
+                    setDraft(null);
+                    setFinderFit(null);
+                    setCandidate((c) => (c && c.source === 'finder' ? null : c));
+                  } else {
+                    setFinderOpen(true);
+                  }
+                }}
+                className="w-full flex items-start gap-2 px-3 py-2 text-left hover:bg-violet-50 disabled:opacity-40 cursor-pointer bg-transparent border-0"
+              >
+                <MapPinned className="w-4 h-4 mt-0.5 text-violet-600 shrink-0" />
+                <span>
+                  <span className="block font-semibold text-slate-900">
+                    {finderOpen ? 'Close Find by Location' : 'Find by Location'}
+                  </span>
+                  <span className="block text-slate-500">Start from a place, see which day fits</span>
+                </span>
+              </button>
+            </div>
+          )}
 
           <button
             type="button"
-            disabled={Boolean(previewVersion)}
-            onClick={() => {
-              setShowHistory(false);
-              setEditorTarget({
-                type: 'new-block',
-                kind: 'transition',
-                dateStr: activeProject.dates[0] ?? '2026-05-14',
-                startMin: 660,
-              });
-              setEditorDrawerOpen(true);
-            }}
-            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-medium bg-indigo-50 text-indigo-700 border border-dashed border-indigo-400 hover:bg-indigo-100 disabled:opacity-40 cursor-pointer"
-          >
-            <Route className="w-3.5 h-3.5" />
-            Transition Block
-          </button>
-
-          <button
-            type="button"
-            disabled={Boolean(previewVersion)}
+            disabled={Boolean(previewVersion) || Boolean(draft)}
             onClick={handleAddDay}
             className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-medium bg-white text-slate-700 border border-slate-300 hover:border-blue-500 disabled:opacity-40 cursor-pointer"
           >
@@ -1191,7 +1326,7 @@ function ProjectView({
             <button
               type="button"
               data-testid="undo-btn"
-              disabled={!undoUi.canUndo || undoUi.busy || Boolean(previewVersion)}
+              disabled={!undoUi.canUndo || undoUi.busy || Boolean(previewVersion) || Boolean(draft)}
               onClick={() => void handleUndo()}
               title="Undo (Cmd/Ctrl+Z)"
               aria-label="Undo"
@@ -1203,7 +1338,7 @@ function ProjectView({
             <button
               type="button"
               data-testid="redo-btn"
-              disabled={!undoUi.canRedo || undoUi.busy || Boolean(previewVersion)}
+              disabled={!undoUi.canRedo || undoUi.busy || Boolean(previewVersion) || Boolean(draft)}
               onClick={() => void handleRedo()}
               title="Redo (Cmd/Ctrl+Shift+Z)"
               aria-label="Redo"
@@ -1521,10 +1656,18 @@ function ProjectView({
                   ? { ...activeProject, ...previewVersion.snapshot.project }
                   : activeProject
               }
-              blocks={previewVersion ? previewVersion.snapshot.blocks : blocks}
+              blocks={
+                previewVersion
+                  ? previewVersion.snapshot.blocks
+                  : draftBlock
+                    ? [...blocks, draftBlock]
+                    : blocks
+              }
               hotels={previewVersion ? previewVersion.snapshot.hotels : hotels}
               displayTimezone={session.displayTimezone}
               hotelTzPolicy={session.hotelTzPolicy}
+              locked={Boolean(draft)}
+              draftBlockId={draftBlock ? DRAFT_BLOCK_ID : null}
               selectedNodes={previewVersion ? [] : session.selectedNodes}
               editorTarget={previewVersion ? null : editorTarget}
               multiSelectMode={multiSelectMode}
@@ -1541,12 +1684,14 @@ function ProjectView({
               }}
               onSelectHotel={handleSelectHotel}
               onDoubleClickHotel={(htl) => {
+                if (draftRef.current) return;
                 exitVersionPreview();
                 setShowHistory(false);
                 setEditorTarget({ type: 'hotel', id: htl.id });
                 setEditorDrawerOpen(true);
               }}
               onAddHotelClick={(slot: HotelSlot, localDate: string) => {
+                if (draftRef.current) return;
                 setShowHistory(false);
                 setEditorTarget({ type: 'new-hotel', slot, localDate });
                 setEditorDrawerOpen(true);
@@ -1840,6 +1985,7 @@ function ProjectView({
                   await runAction(async () => {
                     const created = await createBlockApi(activeProject.id, input);
                     setEditorTarget({ type: 'block', id: created.id });
+                    setCandidate(null);
                     setActiveTransitionId(null);
                     if (created.kind === 'activity') {
                       await patchSessionState(projectId, {
@@ -1895,9 +2041,101 @@ function ProjectView({
                   });
                 }}
                 onToggleMapNode={(nodeKey) => toggleNodeInOrder(nodeKey, true)}
+                onCandidate={setCandidate}
               />
             </div>
           </div>
+
+          {finderOpen && !previewVersion && (
+            <PlaceFinder
+              project={activeProject}
+              blocks={blocks}
+              hotels={hotels}
+              displayTimezone={session.displayTimezone}
+              candidate={candidate}
+              draft={draft}
+              focusedDate={
+                finderFit && finderFit.nodeKeys.join('|') === session.selectedNodes.join('|')
+                  ? finderFit.dateStr
+                  : null
+              }
+              onCandidate={setCandidate}
+              onFocusDay={(fit) => {
+                setFinderFit(fit);
+                setActiveTransitionId(null);
+                if (fit) updateSelectedNodes(fit.nodeKeys);
+              }}
+              onDraft={(fit, cand) => {
+                setEditorTarget(null);
+                setActiveTransitionId(null);
+                setFinderFit(fit);
+                updateSelectedNodes(fit.nodeKeys);
+                setDraft({
+                  fit,
+                  label: cand.label,
+                  address: cand.address,
+                  lat: cand.lat,
+                  lng: cand.lng,
+                  startUtc: fit.suggestStartUtc,
+                  endUtc: fit.suggestEndUtc,
+                });
+              }}
+              onNudgeDraft={(deltaMin) =>
+                setDraft((d) =>
+                  d
+                    ? {
+                        ...d,
+                        startUtc: d.startUtc + deltaMin * 60000,
+                        endUtc: d.endUtc + deltaMin * 60000,
+                      }
+                    : d
+                )
+              }
+              onResizeDraft={(deltaMin) =>
+                setDraft((d) =>
+                  d && d.endUtc + deltaMin * 60000 >= d.startUtc + 15 * 60000
+                    ? { ...d, endUtc: d.endUtc + deltaMin * 60000 }
+                    : d
+                )
+              }
+              onRevert={() => {
+                // Back to the search state: candidate, query and results stay as they were.
+                setDraft(null);
+                showToast('Draft reverted');
+              }}
+              onKeep={async () => {
+                const d = draftRef.current;
+                if (!d) return;
+                await runAction(
+                  async () => {
+                    const created = await createBlockApi(activeProject.id, {
+                      kind: 'activity',
+                      startUtc: d.startUtc,
+                      endUtc: d.endUtc,
+                      topic: d.label,
+                      location: d.label,
+                      address: d.address,
+                      lat: d.lat,
+                      lng: d.lng,
+                      category: 'other',
+                    });
+                    setDraft(null);
+                    setFinderFit(null);
+                    setCandidate(null);
+                    setEditorTarget({ type: 'block', id: created.id });
+                    showToast(`Saved "${d.label}" to ${d.fit.dateStr}`);
+                  },
+                  { allowDuringDraft: true }
+                );
+              }}
+              onClose={() => {
+                setDraft(null);
+                setFinderOpen(false);
+                setFinderFit(null);
+                setCandidate((c) => (c && c.source === 'finder' ? null : c));
+              }}
+            />
+          )}
         </section>
 
         {/* 1PX DRAGGABLE HAIRLINE DIVIDER */}
@@ -1982,6 +2220,17 @@ function ProjectView({
             hotels={previewVersion ? previewVersion.snapshot.hotels : hotels}
             selectedNodes={previewVersion ? [] : session.selectedNodes}
             activeTransition={previewVersion ? null : activeTransition}
+            candidate={previewVersion ? null : candidate}
+            candidateLinks={
+              previewVersion
+                ? []
+                : draft
+                  ? draft.fit.neighbors
+                  : finderFit && finderFit.nodeKeys.join('|') === session.selectedNodes.join('|')
+                    ? finderFit.neighbors
+                    : []
+            }
+            candidateIsDraft={Boolean(draft)}
             readOnly={Boolean(previewVersion)}
             travelMode={travelMode}
             mapWidthPct={Math.round(100 - leftPct)}

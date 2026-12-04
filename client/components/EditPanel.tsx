@@ -27,6 +27,7 @@ import {
 import { geocodeApi } from '../api';
 import type { EditorTarget } from './ScheduleGrid';
 import { BlockPlaces } from './BlockPlaces';
+import type { MapCandidate } from '../candidate';
 
 interface EditPanelProps {
   project: Project;
@@ -89,6 +90,8 @@ interface EditPanelProps {
   onDeleteHotel: (hotelId: string) => Promise<void>;
   onToggleMapNode: (nodeKey: string) => void;
   onOpenBlockHistory?: (block: TripBlock) => void;
+  /** Draw (or clear) a not-yet-saved located place on the map. */
+  onCandidate?: (c: MapCandidate | null) => void;
   embedded?: boolean;
 }
 
@@ -114,6 +117,7 @@ export const EditPanel: React.FC<EditPanelProps> = ({
   onDeleteHotel,
   onToggleMapNode,
   onOpenBlockHistory,
+  onCandidate,
   embedded = false,
 }) => {
   const dispShort = getTimezoneShortName(displayTimezone, tripRefMs);
@@ -391,6 +395,13 @@ export const EditPanel: React.FC<EditPanelProps> = ({
                     handleGeocode(hotelLocation || hotelName, (r) => {
                       setHotelLat(r.lat);
                       setHotelLng(r.lng);
+                      onCandidate?.({
+                        lat: r.lat,
+                        lng: r.lng,
+                        label: hotelName.trim() || hotelLocation.trim() || r.displayName.split(',')[0],
+                        address: r.displayName,
+                        source: 'locate',
+                      });
                       if (!hotelLocation.trim()) setHotelLocation(r.displayName);
                     })
                   }
@@ -849,6 +860,13 @@ export const EditPanel: React.FC<EditPanelProps> = ({
                         setLat(r.lat);
                         setLng(r.lng);
                         setAddress(r.displayName);
+                        onCandidate?.({
+                          lat: r.lat,
+                          lng: r.lng,
+                          label: location.trim() || topic.trim() || r.displayName.split(',')[0],
+                          address: r.displayName,
+                          source: 'locate',
+                        });
                       })
                     }
                     className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-slate-100 border border-slate-300 text-slate-700 hover:bg-slate-200 cursor-pointer shrink-0"
