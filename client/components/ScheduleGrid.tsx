@@ -25,6 +25,7 @@ import {
   addDaysIso,
   formatMinutes,
   formatNiceDate,
+  parseTimeToMinutes,
   getTimezoneShortName,
   getTimezoneOffsetMinutes,
   projectBlockSegments,
@@ -383,6 +384,30 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
       earliestStartMin: earliest,
     };
   }, [project.dates, blocks, removedBlocks, hotels, displayTimezone, hotelTzPolicy]);
+
+  // Minutes of each day that fall inside hotel time: before the start hotel's departure and
+  // after the end hotel's arrival. Hotels without a time (flexible) shade nothing.
+  const hotelShadeByDate = useMemo(() => {
+    const map = new Map<string, { untilMin?: number; fromMin?: number }>();
+    for (const h of hotels) {
+      if (!h.localTime) continue;
+      // Mirror projectHotel: follow-tz places the hotel by its instant in the display zone,
+      // otherwise it stays pinned to its own local date/time.
+      let dateStr = h.localDate;
+      let minutes = parseTimeToMinutes(h.localTime);
+      if (hotelTzPolicy === 'follow-tz' && h.instantUtc !== null) {
+        const p = utcMsToZonedParts(h.instantUtc, displayTimezone);
+        dateStr = p.dateStr;
+        minutes = p.minutes;
+      }
+      if (!Number.isFinite(minutes)) continue;
+      const cur = map.get(dateStr) ?? {};
+      if (h.slot === 'start') cur.untilMin = Math.max(cur.untilMin ?? 0, minutes);
+      else cur.fromMin = Math.min(cur.fromMin ?? 1440, minutes);
+      map.set(dateStr, cur);
+    }
+    return map;
+  }, [hotels, displayTimezone, hotelTzPolicy]);
 
   const datesRef = useRef(dates);
   datesRef.current = dates;
@@ -1266,6 +1291,41 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
                     );
                   })}
 
+                  {/* Hotel-hours shading (before departure / after arrival) */}
+                  {(() => {
+                    const hs = hotelShadeByDate.get(dateStr);
+                    if (!hs) return null;
+                    const toPx = (m: number) => ((m - START_HOUR * 60) / 60) * rowHeight;
+                    return (
+                      <>
+                        {hs.untilMin !== undefined && hs.untilMin > 0 && (
+                          <div
+                            data-testid={`hotel-shade-start-${dateStr}`}
+                            title={`Hotel time until ${formatMinutes(hs.untilMin)}`}
+                            style={{ top: 0, height: toPx(hs.untilMin) }}
+                            className="hotel-shade absolute left-0 right-0 pointer-events-none flex items-end justify-center"
+                          >
+                            <span className="hotel-shade-label">
+                              Hotel · leaves {formatMinutes(hs.untilMin)}
+                            </span>
+                          </div>
+                        )}
+                        {hs.fromMin !== undefined && hs.fromMin < 1440 && (
+                          <div
+                            data-testid={`hotel-shade-end-${dateStr}`}
+                            title={`Hotel time from ${formatMinutes(hs.fromMin)}`}
+                            style={{ top: toPx(hs.fromMin), height: toPx(1440) - toPx(hs.fromMin) }}
+                            className="hotel-shade absolute left-0 right-0 pointer-events-none flex items-start justify-center"
+                          >
+                            <span className="hotel-shade-label">
+                              Hotel · back {formatMinutes(hs.fromMin)}
+                            </span>
+                          </div>
+                        )}
+                      </>
+                    );
+                  })()}
+
                   {/* Rendered Activity & Transition Segments (including cross-day start / mid / end) */}
                   {segs.map((seg) => {
                     const b = seg.block;
@@ -1392,6 +1452,11 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
                               )}
                             </div>
                           </div>
+                          {height >= 40 && (
+                            <div className="text-[11px] font-mono text-indigo-700/80 truncate">
+                              {formatMinutes(seg.startMin)}–{formatMinutes(seg.endMin)}
+                            </div>
+                          )}
                           {canResizeEnd && (
                             <div
                               data-resize-handle="end"
@@ -1502,6 +1567,11 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
                             )}
                           </div>
                         </div>
+                        {height >= 40 && (
+                          <div className="text-[11px] font-mono text-slate-500 truncate">
+                            {formatMinutes(seg.startMin)}–{formatMinutes(seg.endMin)}
+                          </div>
+                        )}
                         {canResizeEnd && (
                           <div
                             data-resize-handle="end"
@@ -1780,8 +1850,12 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
         if (!hb) return null;
         const W = 280;
         const r = hover.rect;
-        const fitsRight = r.right + 6 + W <= window.innerWidth - 8;
-        const fitsLeft = r.left - 6 - W >= 8;
+        // Fit against the schedule pane (not the window): otherwise the card lands on the map.
+        const paneRect = gridBodyRef.current?.getBoundingClientRect();
+        const paneRight = Math.min(paneRect?.right ?? window.innerWidth, window.innerWidth);
+        const paneLeft = Math.max(paneRect?.left ?? 0, 0);
+        const fitsRight = r.right + 6 + W <= paneRight - 4;
+        const fitsLeft = r.left - 6 - W >= paneLeft + 4;
         // Beside the block when there is room; otherwise above/below so it never covers its own block.
         let left: number;
         let posStyle: React.CSSProperties;
@@ -1789,7 +1863,7 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
           left = fitsRight ? r.right + 6 : r.left - 6 - W;
           posStyle = { top: Math.min(Math.max(8, r.top), Math.max(8, window.innerHeight - 336)) };
         } else {
-          left = Math.min(Math.max(8, r.left), Math.max(8, window.innerWidth - W - 8));
+          left = Math.min(Math.max(paneLeft + 4, r.left), Math.max(paneLeft + 4, paneRight - W - 4));
           const below = window.innerHeight - r.bottom >= r.top;
           posStyle = below
             ? { top: r.bottom + 6, maxHeight: Math.max(120, Math.min(320, window.innerHeight - r.bottom - 14)) }

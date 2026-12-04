@@ -298,3 +298,21 @@ body {
     opacity 180ms ease;
   will-change: transform, opacity;
 }
+
+.hotel-shade {
+  background: repeating-linear-gradient(
+    135deg,
+    rgba(148, 163, 184, 0.16) 0 6px,
+    rgba(148, 163, 184, 0.06) 6px 12px
+  );
+  z-index: 0;
+}
+.hotel-shade-label {
+  font-size: 10px;
+  line-height: 14px;
+  color: #64748b;
+  background: rgba(255, 255, 255, 0.9);
+  border-radius: 4px;
+  padding: 0 4px;
+  margin: 2px;
+}
