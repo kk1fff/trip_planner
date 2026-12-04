@@ -1,10 +1,11 @@
 # TripCanvas — Web-Based Trip Planner with MCP Server
 
-A self-contained, single-folder web-based trip planner designed for live collaboration with AI agents over the **Model Context Protocol (MCP)**. Everything (source code, SQLite persistence in `./data`, and Docker configuration) lives inside one root directory for effortless Docker mounting.
+A self-contained, single-folder web-based trip planner designed for live collaboration with AI agents over the **Model Context Protocol (MCP)**. Source, Docker configuration and tests live in one repository; data lives in **PostgreSQL** (a bundled container by default, or any managed Postgres 17 by changing environment variables only).
 
 ## Key Features
 
-- **Project-first**: a project is the first-class object and its URL is `/p/<projectId>` (no user accounts, the project UUID is the share link). Opening it gives the browser a **session** bound to that project via a signed, HttpOnly cookie (never put in a URL). The session ID shown in the header is for MCP: connect to `/mcp?session=<sessionId>` (project implied; the agent sees your selection and map drawings) or `/mcp?project=<projectId>` (full project access, no user context). Sessions last `SESSION_TTL_DAYS` (default 3) after the last *browser* activity; MCP calls never extend them. Old `/?session=<key>` links are migrated once to a project URL with a new session, and the old key is deleted. Set `SESSION_SECRET` (or let the server create `data/session_secret`) for the cookie signing key.
+- **Project-first**: a project is the first-class object and its URL is `/p/<projectId>` (no user accounts, the project UUID is the share link). Opening it gives the browser a **session** bound to that project via a signed, HttpOnly cookie (never put in a URL). The session ID shown in the header is for MCP: connect to `/mcp?session=<sessionId>` (project implied; the agent sees your selection and map drawings) or `/mcp?project=<projectId>` (full project access, no user context). Sessions last `SESSION_TTL_DAYS` (default 3) after the last *browser* activity; MCP calls never extend them. Old `/?session=<key>` links are migrated once to a project URL with a new session, and the old key is deleted. Set `SESSION_SECRET` (or `SESSION_SECRET_FILE`) for the cookie signing key; production refuses to start without one.
+- **Concurrency control**: every change to a project states the version it is based on (`If-Match` header for REST, `baseVersion` argument for MCP write tools; read tools return `projectVersion`). The token is signed and opaque. A stale edit of something someone else changed is refused (`409`/`conflict`); edits to different blocks rebase automatically.
 - **Multi-Project Workspace**: Starts with a blank project; create, edit, switch, or delete trip projects freely.
 - **Dated Day × Time Schedule Table**:
   - Horizontally scrollable across any number of days with a sticky time column and resizable split divider between the schedule and map panes.
@@ -36,15 +37,32 @@ npm run dev
 docker compose up --build
 ```
 
+Copy `.env.example` to `.env` and set `POSTGRES_PASSWORD` and `SESSION_SECRET` first.
+
 - Web UI & MCP endpoint (single port): `http://localhost:3001` and `http://localhost:3001/mcp`
-- SQLite data persists in `./data/trip_planner.db`.
+- Data lives in the `pgdata` Docker volume (Postgres 17).
+- **Upgrading from the SQLite release:** keep the old `./data/trip_planner.db` in place. On the first start the app copies it into Postgres once (the file is mounted read-only and never modified; the decision is recorded in the database so it never repeats). To keep existing browser sessions valid, set `SESSION_SECRET` to the contents of `data/session_secret`.
+
+### Configuration
+
+| Variable | Meaning |
+|---|---|
+| `DATABASE_URL` | Required. Postgres connection string; may point at a transaction-mode pooler. `sslmode`/`sslrootcert` are honoured. |
+| `DATABASE_DIRECT_URL` | Direct (non-pooled) connection for migrations and locks. Defaults to `DATABASE_URL`. |
+| `DATABASE_PASSWORD` / `DATABASE_PASSWORD_FILE` | Password, if not in the URL. |
+| `SESSION_SECRET` / `SESSION_SECRET_FILE` | Cookie signing key (also derives version tokens). |
+| `SQLITE_IMPORT_DIR` | Folder holding a legacy `trip_planner.db` to import once. |
+| `DATABASE_POOL_MAX`, `DATABASE_CONNECT_TIMEOUT_MS` | Pool size (default 10) and startup connect retry window (default 60s). |
+
+Design: [docs/db-design.md](docs/db-design.md). Requirements: [docs/requirements.md](docs/requirements.md).
 
 ## Testing
 
 ```bash
 npm run typecheck     # client + server types
-npm test              # unit/integration: REST, MCP tools, SSE, auth, geo proxies, shared + client logic
-npm run test:e2e      # containerised Playwright suite (needs Docker) — see e2e/README.md
+npm test              # unit/integration on a throwaway Postgres (started with Docker, or set TEST_DATABASE_URL)
+npm run test:e2e      # containerised Playwright suite (app + Postgres + mock upstream) — see e2e/README.md
+scripts/portability.sh  # same suites over TLS (verify-full) and through a transaction-mode PgBouncer
 ```
 
-CI (`.github/workflows/test.yml`) runs all three on every PR and on `main`; failed e2e runs upload traces and screenshot diffs.
+CI (`.github/workflows/test.yml`) runs all of these on every PR and on `main`; failed e2e runs upload traces and screenshot diffs. `npm run test:db:down` stops the local test database.

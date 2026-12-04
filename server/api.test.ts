@@ -1,14 +1,27 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import pg from 'pg';
 import { startServer, startStub, type TestServer } from './testutil.js';
 
 type J = Record<string, any>;
 
+/**
+ * Writes must name the project version they are based on. This client plays a well-behaved
+ * caller that has just read the project (it asks the server for the current token first);
+ * tests of the precondition rules themselves pass `headers` explicitly.
+ */
 function client(base: string) {
-  const call = async (method: string, url: string, body?: unknown, cookie?: string) => {
+  const call = async (method: string, url: string, body?: unknown, cookie?: string, headers?: Record<string, string>) => {
+    const projectId = /^\/api\/projects\/([^/?]+)/.exec(url)?.[1];
+    const isWrite = method !== 'GET' && method !== 'HEAD';
+    let ifMatch: Record<string, string> = {};
+    if (isWrite && projectId && !(headers && 'If-Match' in headers)) {
+      const tok = (await fetch(`${base}/api/projects/${projectId}`)).headers.get('x-project-version');
+      if (tok) ifMatch = { 'If-Match': tok };
+    }
     const res = await fetch(`${base}${url}`, {
       method,
-      headers: { 'Content-Type': 'application/json', ...(cookie ? { Cookie: cookie } : {}) },
+      headers: { 'Content-Type': 'application/json', ...ifMatch, ...(headers ?? {}), ...(cookie ? { Cookie: cookie } : {}) },
       body: body === undefined ? undefined : JSON.stringify(body),
     });
     const text = await res.text();
@@ -99,7 +112,7 @@ test('REST: blocks, hotels, plan, project patch/delete, versions, checkpoints, r
     const cps = (await api.get(`${root}/versions?checkpointsOnly=true`)).json as any as J[];
     assert.equal(cps.length, 1);
     assert.equal(cps[0].checkpointName, 'Before cleanup');
-    assert.equal((await api.post(`${root}/checkpoints`, { versionId: 'missing' })).status, 400);
+    assert.equal((await api.post(`${root}/checkpoints`, { versionId: 'missing' })).status, 404);
 
     // delete a block, then restore the checkpoint brings it back
     assert.equal((await api.del(`${root}/blocks/${b2.json.id}`)).json.deleted, true);
@@ -115,7 +128,7 @@ test('REST: blocks, hotels, plan, project patch/delete, versions, checkpoints, r
     const afterRestore = (await api.get(`${root}/versions`)).json as any as J[];
     assert.equal(afterRestore[0].action, 'restore_version', 'restore is non-destructive and recorded');
     assert.equal(snap.currentVersionNum, afterRestore[0].versionNum);
-    assert.equal((await api.post(`${root}/versions/missing/restore`, {})).status, 400);
+    assert.equal((await api.post(`${root}/versions/missing/restore`, {})).status, 404);
 
     // undo/redo action labels pass through
     await api.post(`${root}/versions/${cps[0].id}/restore`, { action: 'undo' });
@@ -126,7 +139,7 @@ test('REST: blocks, hotels, plan, project patch/delete, versions, checkpoints, r
     assert.equal(branch.status, 201);
     assert.notEqual(branch.json.id, pid);
     assert.equal(branch.json.name, 'Alt plan');
-    assert.equal((await api.post(`${root}/versions/missing/branch`, {})).status, 400);
+    assert.equal((await api.post(`${root}/versions/missing/branch`, {})).status, 404);
 
     // --- project patch ---
     const upd = await api.patch(root, { name: 'Renamed', description: 'desc' });
@@ -268,10 +281,9 @@ test('Auth: a session past its expiry is rejected even with a valid signature', 
     const pair = boot.res.headers.getSetCookie()[0].split(';')[0];
     assert.equal((await api.get(`/api/projects/${pid}/snapshot`, pair)).status, 200);
 
-    const { DatabaseSync } = await import('node:sqlite');
-    const db = new DatabaseSync(`${srv.dir}/trip_planner.db`);
-    db.prepare('UPDATE sessions SET expires_at = ?').run(Date.now() - 60_000);
-    db.close();
+    const pool = new pg.Pool({ connectionString: srv.databaseUrl, max: 1 });
+    await pool.query('UPDATE sessions SET expires_at = $1', [Date.now() - 60_000]);
+    await pool.end();
 
     assert.equal((await api.get(`/api/projects/${pid}/snapshot`, pair)).status, 401);
   } finally {
@@ -347,7 +359,8 @@ test('SSE: init snapshot, per-project broadcast on REST and MCP writes, project_
     const { StreamableHTTPClientTransport } = await import('@modelcontextprotocol/sdk/client/streamableHttp.js');
     const mcp = new Client({ name: 'sse-test', version: '1' });
     await mcp.connect(new StreamableHTTPClientTransport(new URL(`${srv.base}/mcp?project=${A.pid}`)));
-    await mcp.callTool({ name: 'create_block', arguments: { date: '2026-04-01', startTime: '13:00', endTime: '14:00', topic: 'Via MCP' } });
+    const baseVersion = (await fetch(`${srv.base}/api/projects/${A.pid}`)).headers.get('x-project-version')!;
+    await mcp.callTool({ name: 'create_block', arguments: { date: '2026-04-01', startTime: '13:00', endTime: '14:00', topic: 'Via MCP', baseVersion } });
     const mcpEvt = await sa.waitFor((e) => e.reason === 'mcp:create_block');
     assert.ok(mcpEvt.payload.blocks.some((b: J) => b.topic === 'Via MCP' && b.updatedBy === 'agent'));
     await mcp.close();

@@ -61,8 +61,22 @@ export async function isolateNetwork(page: Page, offOrigin: string[]) {
 export type Api = {
   createProject(body?: Record<string, unknown>): Promise<{ id: string; name: string; [k: string]: unknown }>;
   post(path: string, body?: unknown): Promise<any>;
+  put(path: string, body?: unknown): Promise<any>;
   get(path: string): Promise<any>;
 };
+
+/** Reads the project's current version token (what a client holds after loading the plan). */
+async function versionHeaders(request: APIRequestContext, path: string): Promise<Record<string, string>> {
+  // Content writes must say which version they are based on; session/checkpoint/branch calls need nothing.
+  const m = /^\/api\/projects\/([\w-]+)(\/[^?]*)?/.exec(path);
+  if (!m) return {};
+  const rest = m[2] ?? '';
+  if (/^\/(session|checkpoints)(\/|$)/.test(rest) || /\/branch$/.test(rest)) return {};
+  const res = await request.get(`/api/projects/${m[1]}`);
+  const token = res.headers()['x-project-version'];
+  expect(token, `X-Project-Version on GET /api/projects/${m[1]}`).toBeTruthy();
+  return { 'If-Match': token };
+}
 
 function api(request: APIRequestContext): Api {
   const json = async (res: Awaited<ReturnType<APIRequestContext['get']>>): Promise<any> => {
@@ -71,7 +85,8 @@ function api(request: APIRequestContext): Api {
   };
   return {
     createProject: async (body = {}) => json(await request.post('/api/projects', { data: { name: 'E2E Trip', homeTimezone: 'Asia/Tokyo', dates: ['2026-04-01', '2026-04-02', '2026-04-03'], ...body } })),
-    post: async (p, body = {}) => json(await request.post(p, { data: body })),
+    post: async (p, body = {}) => json(await request.post(p, { data: body, headers: await versionHeaders(request, p) })),
+    put: async (p, body = {}) => json(await request.put(p, { data: body, headers: await versionHeaders(request, p) })),
     get: async (p) => json(await request.get(p)),
   };
 }
@@ -132,6 +147,8 @@ export async function openProject(page: Page, projectId: string) {
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 
+const WRITE_TOOLS = new Set(['create_block', 'augment_block', 'delete_block', 'set_day_hotel', 'remove_day_hotel', 'build_full_plan', 'restore_project_version']);
+
 export interface Mcp {
   call(name: string, args?: Record<string, unknown>): Promise<any>;
   raw(name: string, args?: Record<string, unknown>): Promise<{ content: Array<{ type: string; text?: string; data?: string; mimeType?: string }> }>;
@@ -144,7 +161,22 @@ export async function connectMcp(scope: { sessionId?: string; projectId?: string
   const q = scope.sessionId ? `session=${scope.sessionId}` : `project=${scope.projectId}`;
   const client = new Client({ name: 'e2e', version: '1.0.0' });
   await client.connect(new StreamableHTTPClientTransport(new URL(`${base}/mcp?${q}`)));
-  const raw = (name: string, args: Record<string, unknown> = {}) => client.callTool({ name, arguments: args }) as any;
+  // Write tools need the version the agent last saw. Like a well-behaved agent, fetch the current
+  // token first (the plan tools return it as `projectVersion`; here we read it over HTTP).
+  let projectId = scope.projectId;
+  const currentToken = async () => {
+    if (!projectId) {
+      const info = JSON.parse(((await client.callTool({ name: 'get_session_info', arguments: {} })) as any).content[0].text);
+      projectId = info.resolved.projectId as string;
+    }
+    const res = await fetch(`${base}/api/projects/${projectId}`);
+    return res.headers.get('x-project-version')!;
+  };
+  const raw = async (name: string, args: Record<string, unknown> = {}) =>
+    client.callTool({
+      name,
+      arguments: WRITE_TOOLS.has(name) && args.baseVersion === undefined ? { ...args, baseVersion: await currentToken() } : args,
+    }) as any;
   return {
     raw,
     call: async (name, args = {}) => {

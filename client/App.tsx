@@ -57,6 +57,7 @@ import {
   claimLegacySession,
   getProjectIdFromLocation,
   fetchSnapshot,
+  setConflictHandler,
   forgetProject,
   getRecentProjects,
   getVersionDetailApi,
@@ -370,6 +371,13 @@ function ProjectView({
         if (cancelled) return;
         rememberProject({ id: snap.project.id, name: snap.project.name }, true);
         applySnapshot(snap);
+        // A refused change means the plan moved on under it: show the latest.
+        setConflictHandler((id) => {
+          if (id !== projectId) return;
+          fetchSnapshot(id).then((latest) => {
+            if (!cancelled) applySnapshot(latest);
+          }, () => {});
+        });
         unsub = subscribeProjectEvents(projectId, {
           onSnapshot: applySnapshot,
           onStatus: (ok) => {
@@ -399,6 +407,7 @@ function ProjectView({
 
     return () => {
       cancelled = true;
+      setConflictHandler(null);
       unsub?.();
     };
   }, [projectId, bootNonce, showToast]);

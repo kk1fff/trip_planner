@@ -19,7 +19,7 @@ test('ordered multi-select: numbered badges, route line, reverse, clear, and the
   const dock = page.getByTestId('map-route-dock');
   await expect(dock).toContainText('Shibuya Crossing');
   const order = async () => (await dock.innerText()).replace(/\s+/g, ' ');
-  expect(await order()).toMatch(/Shibuya Crossing.*Senso-ji.*Tokyo Tower/);
+  await expect.poll(order).toMatch(/Shibuya Crossing.*Senso-ji.*Tokyo Tower/);
 
   // numbered badges on the schedule reflect that order (and only selected blocks have one)
   const badge = (label: string) => page.getByLabel(label).first().getByTestId('order-badge');
@@ -88,5 +88,5 @@ test('day selector focuses the map on that day\'s stops', async ({ page, api }) 
   await expect(page.locator('[data-day-btn="2026-04-02"]')).toHaveAttribute('aria-pressed', 'true');
   await expect(page.locator('[data-day-btn="2026-04-01"]')).toHaveAttribute('aria-pressed', 'false');
   await expect.poll(centreState, { timeout: 10_000 }).toMatchObject({ pins: 2, centreIsWesternmost: true });
-  expect((await centreState()).centreDist).toBeLessThan(60);
+  await expect.poll(async () => (await centreState()).centreDist, { timeout: 10_000 }).toBeLessThan(60);
 });

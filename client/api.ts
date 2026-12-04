@@ -16,6 +16,7 @@ import type {
   TripBlock,
   VersionActor,
 } from '../shared/types';
+import { projectIdForVersionedWrite, SerialQueue, tokenNumber, VersionTracker } from './versionSync';
 
 const RECENT_KEY = 'tripcanvas_recent_projects';
 const PROJECT_PATH_RE = /^\/p\/([a-zA-Z0-9_-]{1,64})\/?$/;
@@ -97,9 +98,39 @@ export class ApiError extends Error {
   }
 }
 
+const versions = new VersionTracker();
+const writeQueue = new SerialQueue();
+
+let conflictHandler: ((projectId: string) => void) | null = null;
+/** Called when the server refuses a change because the project moved on under it. */
+export function setConflictHandler(fn: ((projectId: string) => void) | null): void {
+  conflictHandler = fn;
+}
+
+/** The project's current version token, fetched when none is known yet. */
+async function currentVersionToken(projectId: string): Promise<string> {
+  const known = versions.get(projectId);
+  if (known) return known;
+  const res = await fetch(`/api/projects/${encodeURIComponent(projectId)}`, { credentials: 'same-origin' });
+  versions.note(projectId, res.headers.get('X-Project-Version'));
+  const token = versions.get(projectId);
+  if (!token) throw new ApiError('Could not determine the project version.', res.status);
+  return token;
+}
+
 const PROJECT_API_RE = /^\/api\/projects\/([a-zA-Z0-9_-]{1,64})(?:\/|$|\?)/;
 
-async function apiJson<T>(url: string, init?: RequestInit, retried = false): Promise<T> {
+async function apiJson<T>(url: string, init?: RequestInit): Promise<T> {
+  const projectId = projectIdForVersionedWrite((init?.method ?? 'GET').toUpperCase(), url);
+  if (!projectId) return apiRequest<T>(url, init);
+  // One content write at a time per project, each based on the newest version we know of.
+  return writeQueue.run(projectId, async () => {
+    const token = await currentVersionToken(projectId);
+    return apiRequest<T>(url, { ...init, headers: { ...(init?.headers ?? {}), 'If-Match': token } });
+  });
+}
+
+async function apiRequest<T>(url: string, init?: RequestInit, retried = false): Promise<T> {
   const res = await fetch(url, {
     credentials: 'same-origin',
     ...init,
@@ -118,8 +149,21 @@ async function apiJson<T>(url: string, init?: RequestInit, retried = false): Pro
       }
       if (code === 'no_session') {
         await bootstrapSession(m[1]);
-        return apiJson<T>(url, init, true);
+        return apiRequest<T>(url, init, true);
       }
+    }
+  }
+
+  const projectForVersion = PROJECT_API_RE.exec(url)?.[1];
+  // Only our own successful write moves the token on its own, and only when nobody else wrote in
+  // between (it is exactly one ahead of what we based it on). Anything else must come with fresh
+  // content (snapshot load or SSE), otherwise we would claim to have seen changes we have not.
+  const sentBase = (init?.headers as Record<string, string> | undefined)?.['If-Match'];
+  if (projectForVersion && res.ok && sentBase) {
+    const next = tokenNumber(res.headers.get('X-Project-Version'));
+    const base = tokenNumber(sentBase);
+    if (next !== null && base !== null && next === base + 1) {
+      versions.note(decodeURIComponent(projectForVersion), res.headers.get('X-Project-Version'));
     }
   }
 
@@ -132,6 +176,10 @@ async function apiJson<T>(url: string, init?: RequestInit, retried = false): Pro
       code = body.code;
     } catch {
       // ignore
+    }
+    if (res.status === 409 && code === 'conflict') {
+      msg = 'Someone else changed this project at the same time, so your change was not applied. The latest version has been loaded.';
+      if (projectForVersion) conflictHandler?.(decodeURIComponent(projectForVersion));
     }
     throw new ApiError(msg, res.status, code);
   }
@@ -174,8 +222,10 @@ export function claimLegacySession(oldKey: string): Promise<LegacyClaim> {
   return p;
 }
 
-export function fetchSnapshot(projectId: string): Promise<AppSnapshot> {
-  return apiJson<AppSnapshot>(`${proj(projectId)}/snapshot`);
+export async function fetchSnapshot(projectId: string): Promise<AppSnapshot> {
+  const snap = await apiJson<AppSnapshot>(`${proj(projectId)}/snapshot`);
+  versions.note(projectId, snap.versionToken);
+  return snap;
 }
 
 export type MapSnapshotMeta = Omit<MapSnapshotRecord, 'imageBase64'>;
@@ -249,8 +299,9 @@ export function updateProjectApi(
   });
 }
 
-export function deleteProjectApi(projectId: string): Promise<void> {
-  return apiJson(proj(projectId), { method: 'DELETE' });
+export async function deleteProjectApi(projectId: string): Promise<void> {
+  await apiJson(proj(projectId), { method: 'DELETE' });
+  versions.forget(projectId);
 }
 
 export function createBlockApi(
@@ -458,6 +509,7 @@ export function subscribeProjectEvents(
         payload?: AppSnapshot;
       };
       if (msg.type === 'snapshot' && msg.payload) {
+        versions.note(projectId, msg.payload.versionToken);
         handlers.onStatus(true);
         handlers.onSnapshot(msg.payload, msg.reason);
       } else if (msg.type === 'session_expired') {

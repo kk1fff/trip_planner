@@ -1,0 +1,50 @@
+# Proof for R-DB-1 (config-only database portability): the same suites run against
+#   (a) a TLS-enabled Postgres with sslmode=verify-full, and
+#   (b) a transaction-mode PgBouncer in front of it (application queries pooled, setup direct).
+# Driven by scripts/portability.sh; certificates are generated per run into $CERT_DIR.
+name: tripcanvas-portability
+services:
+  db:
+    image: postgres:17
+    environment:
+      POSTGRES_USER: trip
+      POSTGRES_PASSWORD: trip
+      POSTGRES_DB: postgres
+    ports:
+      - "127.0.0.1:54330:5432"
+    volumes:
+      - ${CERT_DIR:?run via scripts/portability.sh}:/certs:ro
+    # Postgres insists the key is owned by the server user and mode 0600, which a bind mount cannot give.
+    entrypoint:
+      - sh
+      - -c
+      - |
+        cp /certs/server.crt /certs/server.key /var/lib/postgresql/ &&
+        chown postgres:postgres /var/lib/postgresql/server.* &&
+        chmod 600 /var/lib/postgresql/server.key &&
+        exec docker-entrypoint.sh postgres -c ssl=on -c ssl_cert_file=/var/lib/postgresql/server.crt -c ssl_key_file=/var/lib/postgresql/server.key -c fsync=off -c max_connections=300
+    tmpfs:
+      - /var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U trip -d postgres"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  pgbouncer:
+    image: edoburu/pgbouncer:latest
+    environment:
+      DB_HOST: db
+      DB_PORT: "5432"
+      DB_USER: trip
+      DB_PASSWORD: trip
+      POOL_MODE: transaction
+      AUTH_TYPE: scram-sha-256
+      MAX_CLIENT_CONN: "500"
+      DEFAULT_POOL_SIZE: "20"
+      ADMIN_USERS: trip
+    ports:
+      - "127.0.0.1:54331:5432"
+    depends_on:
+      db:
+        condition: service_healthy

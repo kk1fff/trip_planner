@@ -9,10 +9,21 @@ import type {
 } from './types.js';
 import { formatMinutes, utcMsToZonedParts } from './timezone.js';
 
+/** JSON with sorted keys: JSONB does not preserve key order, so plain stringify gives false differences. */
+function stableJson(v: unknown): string {
+  return JSON.stringify(v, (_k, x) =>
+    x && typeof x === 'object' && !Array.isArray(x)
+      ? Object.fromEntries(Object.entries(x as Record<string, unknown>).sort(([a], [b]) => (a < b ? -1 : 1)))
+      : x
+  );
+}
+
 function truncate(val: string, max = 90): string {
   const clean = val.replace(/\s+/g, ' ').trim();
-  if (clean.length <= max) return clean;
-  return `${clean.slice(0, max - 1)}…`;
+  // count code points so a cut never lands inside an emoji (a lone surrogate is not valid text)
+  const chars = Array.from(clean);
+  if (chars.length <= max) return clean;
+  return `${chars.slice(0, max - 1).join('')}…`;
 }
 
 function fmtBlockRange(block: TripBlock, tz: string): string {
@@ -85,7 +96,7 @@ function diffBlockFields(prev: TripBlock, next: TripBlock, tz: string): FieldCha
       after: next.costEstimate || '(none)',
     });
   }
-  if (JSON.stringify(prev.places ?? []) !== JSON.stringify(next.places ?? [])) {
+  if (stableJson(prev.places ?? []) !== stableJson(next.places ?? [])) {
     const p = prev.places ?? [];
     const n = next.places ?? [];
     const names = (l: typeof p) => l.map((x) => x.title || '(untitled)').join(', ') || '(none)';
