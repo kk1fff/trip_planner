@@ -25,6 +25,7 @@ import {
   addDaysIso,
   formatMinutes,
   formatNiceDate,
+  parseTimeToMinutes,
   getTimezoneShortName,
   getTimezoneOffsetMinutes,
   projectBlockSegments,
@@ -389,15 +390,24 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
   const hotelShadeByDate = useMemo(() => {
     const map = new Map<string, { untilMin?: number; fromMin?: number }>();
     for (const h of hotels) {
-      if (h.instantUtc === null || !h.localTime) continue;
-      const p = utcMsToZonedParts(h.instantUtc, displayTimezone);
-      const cur = map.get(p.dateStr) ?? {};
-      if (h.slot === 'start') cur.untilMin = Math.max(cur.untilMin ?? 0, p.minutes);
-      else cur.fromMin = Math.min(cur.fromMin ?? 1440, p.minutes);
-      map.set(p.dateStr, cur);
+      if (!h.localTime) continue;
+      // Mirror projectHotel: follow-tz places the hotel by its instant in the display zone,
+      // otherwise it stays pinned to its own local date/time.
+      let dateStr = h.localDate;
+      let minutes = parseTimeToMinutes(h.localTime);
+      if (hotelTzPolicy === 'follow-tz' && h.instantUtc !== null) {
+        const p = utcMsToZonedParts(h.instantUtc, displayTimezone);
+        dateStr = p.dateStr;
+        minutes = p.minutes;
+      }
+      if (!Number.isFinite(minutes)) continue;
+      const cur = map.get(dateStr) ?? {};
+      if (h.slot === 'start') cur.untilMin = Math.max(cur.untilMin ?? 0, minutes);
+      else cur.fromMin = Math.min(cur.fromMin ?? 1440, minutes);
+      map.set(dateStr, cur);
     }
     return map;
-  }, [hotels, displayTimezone]);
+  }, [hotels, displayTimezone, hotelTzPolicy]);
 
   const datesRef = useRef(dates);
   datesRef.current = dates;
@@ -1853,7 +1863,7 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
           left = fitsRight ? r.right + 6 : r.left - 6 - W;
           posStyle = { top: Math.min(Math.max(8, r.top), Math.max(8, window.innerHeight - 336)) };
         } else {
-          left = Math.min(Math.max(8, r.left), Math.max(8, window.innerWidth - W - 8));
+          left = Math.min(Math.max(paneLeft + 4, r.left), Math.max(paneLeft + 4, paneRight - W - 4));
           const below = window.innerHeight - r.bottom >= r.top;
           posStyle = below
             ? { top: r.bottom + 6, maxHeight: Math.max(120, Math.min(320, window.innerHeight - r.bottom - 14)) }
