@@ -600,11 +600,24 @@ test('Session map snapshots persist per-project drawings, enforce PNG/size valid
 
     // Verify Project-Direct Mode works WITHOUT sessionId, blocks sessionId oracle, and isolates cross-project blocks/hotels
     {
-      const projA1Blocks = dbMod.listBlocks(projA1);
-      const projA1Hotels = dbMod.listHotels(projA1);
+      const seededA1Block = dbMod.createBlock({
+        projectId: projA1,
+        kind: 'activity',
+        startUtc: zonedLocalToUtcMs('2026-05-14', 540, 'Asia/Tokyo'),
+        endUtc: zonedLocalToUtcMs('2026-05-14', 660, 'Asia/Tokyo'),
+        topic: 'Tokyo Seed Stop',
+      });
+      const seededA1Hotel = dbMod.upsertDayHotel({
+        projectId: projA1,
+        slot: 'start',
+        localDate: '2026-05-14',
+        localTimezone: 'Asia/Tokyo',
+        localTime: '08:30',
+        name: 'Tokyo Seed Hotel',
+      });
       const projA1Versions = dbMod.listProjectVersions(projA1);
-      const projA1BlockId = projA1Blocks[0]?.id;
-      const projA1HotelId = projA1Hotels[0]?.id;
+      const projA1BlockId = seededA1Block.id;
+      const projA1HotelId = seededA1Hotel.id;
 
       const projServer = mcpMod.createTripPlannerMcpServer({ projectId: projA2 });
       const projClient = new Client({ name: 'verify-project-direct', version: '1.0.0' });
