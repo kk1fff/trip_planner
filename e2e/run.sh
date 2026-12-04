@@ -1,10 +1,13 @@
 #!/usr/bin/env bash
-# Usage: e2e/run.sh [--update] [extra playwright args...]
+# Usage: e2e/run.sh [--update | --update-missing] [extra playwright args...]
 set -euo pipefail
 cd "$(dirname "$0")/.."
 F=docker-compose.e2e.yml
 ARGS=("$@")
-if [[ "${1:-}" == "--update" ]]; then ARGS=(--update-snapshots "${@:2}"); fi
+case "${1:-}" in
+  --update) ARGS=(--update-snapshots=all "${@:2}") ;;          # rewrite every baseline
+  --update-missing) ARGS=(--update-snapshots=missing "${@:2}") ;;  # only create baselines that do not exist
+esac
 cleanup() { docker compose -f "$F" down -v --remove-orphans >/dev/null 2>&1 || true; }
 trap cleanup EXIT
 rm -rf e2e/out && mkdir -p e2e/out
