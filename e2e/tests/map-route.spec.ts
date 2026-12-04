@@ -63,17 +63,22 @@ test('day selector focuses the map on that day\'s stops', async ({ page, api }) 
   await openProject(page, p.id);
   const map = page.getByTestId('leaflet-map');
 
-  // the pin nearest the middle of the map, as a fraction of the map size
-  const centrePin = async () => {
+  // Is the pin nearest the middle of the map the day-2 (Kyoto) one? Kyoto lies WEST of Tokyo, so the pin at
+  // the centre must be the westernmost pin; if the map were wrongly centred on day 1 the centre pin would be
+  // Tokyo and Kyoto would sit to its west instead.
+  const centreState = async () => {
     const mb = (await map.boundingBox())!;
-    return page.locator('.leaflet-marker-icon').evaluateAll(
-      (els, m) =>
-        els
-          .map((e) => (e as HTMLElement).getBoundingClientRect())
-          .map((r) => Math.hypot(r.x + r.width / 2 - (m.x + m.width / 2), r.y + r.height / 2 - (m.y + m.height / 2)))
-          .reduce((a, b) => Math.min(a, b), Infinity),
-      mb
-    );
+    return page.locator('.leaflet-marker-icon').evaluateAll((els, m) => {
+      const pins = els.map((e) => {
+        const r = (e as HTMLElement).getBoundingClientRect();
+        return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
+      });
+      const cx = m.x + m.width / 2;
+      const cy = m.y + m.height / 2;
+      const dist = (p: { x: number; y: number }) => Math.hypot(p.x - cx, p.y - cy);
+      const centre = [...pins].sort((a, b) => dist(a) - dist(b))[0];
+      return { pins: pins.length, centreDist: centre ? dist(centre) : Infinity, centreIsWesternmost: pins.every((p) => p.x >= centre.x) };
+    }, mb);
   };
 
   await page.locator('[data-day-btn="2026-04-01"]').click();
@@ -82,5 +87,6 @@ test('day selector focuses the map on that day\'s stops', async ({ page, api }) 
   await page.locator('[data-day-btn="2026-04-02"]').click();
   await expect(page.locator('[data-day-btn="2026-04-02"]')).toHaveAttribute('aria-pressed', 'true');
   await expect(page.locator('[data-day-btn="2026-04-01"]')).toHaveAttribute('aria-pressed', 'false');
-  await expect.poll(centrePin, { timeout: 10_000 }).toBeLessThan(60);
+  await expect.poll(centreState, { timeout: 10_000 }).toMatchObject({ pins: 2, centreIsWesternmost: true });
+  expect((await centreState()).centreDist).toBeLessThan(60);
 });

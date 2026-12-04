@@ -72,8 +72,14 @@ function supportsWebGL2(): boolean {
  * quickly lands on zoom 14 centred on day 1). Defer such moves until the zoom has finished.
  */
 function whenZoomIdle(map: L.Map, move: () => void): void {
-  if ((map as unknown as { _animatingZoom?: boolean })._animatingZoom) map.once('zoomend', move);
-  else move();
+  // `_animatingZoom` / `_loaded` are Leaflet-private (no public equivalent); Leaflet is pinned via the lockfile.
+  const priv = map as unknown as { _animatingZoom?: boolean; _loaded?: boolean };
+  if (priv._animatingZoom) {
+    // never act on a map that was removed while its zoom animation was still finishing
+    map.once('zoomend', () => {
+      if (priv._loaded) move();
+    });
+  } else move();
 }
 
 function clampLat(lat: number): number {
