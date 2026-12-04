@@ -76,6 +76,25 @@ interface ScheduleGridProps {
 
 const BLOCK_INSET_PX = 6;
 const LANE_GAP_PX = 3;
+const CHIP_H = 15;
+const CHIP_RESERVE_PX = 64;
+const SHORT_ACTIVITY_PX = 18;
+
+const CHIP_TONE: Record<string, { strip: string; bar: string; chip: string }> = {
+  transition: { strip: 'bg-indigo-500/15 border-indigo-400', bar: 'bg-indigo-600', chip: 'bg-indigo-100 border-indigo-300 text-indigo-900' },
+  sightseeing: { strip: 'bg-blue-500/15 border-blue-500', bar: 'bg-blue-600', chip: 'bg-blue-100 border-blue-300 text-blue-900' },
+  food: { strip: 'bg-amber-500/15 border-amber-500', bar: 'bg-amber-600', chip: 'bg-amber-100 border-amber-300 text-amber-900' },
+  activity: { strip: 'bg-violet-500/15 border-violet-500', bar: 'bg-violet-600', chip: 'bg-violet-100 border-violet-300 text-violet-900' },
+  hotel: { strip: 'bg-rose-500/15 border-rose-500', bar: 'bg-rose-600', chip: 'bg-rose-100 border-rose-300 text-rose-900' },
+  other: { strip: 'bg-slate-500/15 border-slate-400', bar: 'bg-slate-500', chip: 'bg-slate-100 border-slate-300 text-slate-800' },
+};
+
+function formatChipDuration(mins: number): string {
+  if (mins < 60) return `${mins}m`;
+  const h = Math.floor(mins / 60);
+  const m = mins % 60;
+  return m ? `${h}h ${m}m` : `${h}h`;
+}
 
 interface LaneInfo {
   lane: number;
@@ -135,13 +154,14 @@ function computeLanes(
   return { info, bands };
 }
 
-function laneStyle(li: LaneInfo | undefined): React.CSSProperties {
+function laneStyle(li: LaneInfo | undefined, reservePx = 0): React.CSSProperties {
   const lanes = li?.lanes ?? 1;
   const lane = li?.lane ?? 0;
   const inset = BLOCK_INSET_PX;
   const gap = LANE_GAP_PX;
-  const width = `calc((100% - ${inset * 2}px - ${(lanes - 1) * gap}px) / ${lanes})`;
-  const left = `calc(${inset}px + ${lane} * ((100% - ${inset * 2}px - ${(lanes - 1) * gap}px) / ${lanes} + ${gap}px))`;
+  const avail = `(100% - ${inset * 2}px - ${reservePx}px - ${(lanes - 1) * gap}px)`;
+  const width = `calc(${avail} / ${lanes})`;
+  const left = `calc(${inset}px + ${lane} * (${avail} / ${lanes} + ${gap}px))`;
   return { ['--lane-left' as string]: left, ['--lane-width' as string]: width } as React.CSSProperties;
 }
 
@@ -1345,7 +1365,22 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
               const segs = segmentsByDate.get(dateStr) ?? [];
               const remSegs = removedSegmentsByDate.get(dateStr) ?? [];
               const shadeSegs = shadeByDate.get(dateStr) ?? [];
-              const laneLayout = computeLanes(segs);
+              const isChipSeg = (sg: { block: { id: string; kind: string }; startMin: number; endMin: number }) =>
+                sg.block.id !== draftBlockId &&
+                (sg.block.kind === 'transition' ||
+                  ((sg.endMin - sg.startMin) / 60) * rowHeight < SHORT_ACTIVITY_PX);
+              const laneLayout = computeLanes(segs.filter((sg) => !isChipSeg(sg)));
+              const chipSegs = segs.filter(isChipSeg).sort((a, b) => a.startMin - b.startMin);
+              const chipOrder = new Map(chipSegs.map((sg, i) => [`${sg.block.id}_${sg.part}_${sg.dateStr}`, i]));
+              const chipRects = chipSegs.map((sg) => {
+                const y = ((sg.startMin - START_HOUR * 60) / 60) * rowHeight;
+                return { top: y, bottom: y + CHIP_H };
+              });
+              const reserveFor = (sg: { startMin: number; endMin: number }) => {
+                const t = ((sg.startMin - START_HOUR * 60) / 60) * rowHeight;
+                const bt = t + Math.max(20, ((sg.endMin - sg.startMin) / 60) * rowHeight);
+                return chipRects.some((r) => r.top < bt - 1 && r.bottom > t + 1) ? CHIP_RESERVE_PX : 0;
+              };
 
               return (
                 <div
@@ -1497,9 +1532,14 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
                     const canResizeStart = !readOnly && !locked && (seg.part === 'single' || isStartPart);
                     const canResizeEnd = !readOnly && !locked && (seg.part === 'single' || isEndPart);
 
-                    if (b.kind === 'transition') {
-                      const { from, to } = resolveTransitionEndpoints(project, blocks, hotels, b);
-                      const durationMins = Math.max(1, Math.round((b.endUtc - b.startUtc) / 60000));
+                    if (isChipSeg(seg)) {
+                      const isTr = b.kind === 'transition';
+                      const tone = isTr ? CHIP_TONE.transition : (CHIP_TONE[b.category] ?? CHIP_TONE.other);
+                      const stripH = Math.max(4, ((seg.endMin - seg.startMin) / 60) * rowHeight - 1);
+                      const label = formatChipDuration(
+                        Math.max(1, Math.round((b.endUtc - b.startUtc) / 60000))
+                      );
+                      const order = chipOrder.get(`${b.id}_${seg.part}_${seg.dateStr}`) ?? 0;
                       return (
                         <div
                           key={`${b.id}_${seg.part}_${seg.dateStr}`}
@@ -1516,21 +1556,19 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
                               return;
                             onDoubleClickBlock?.(b);
                           }}
-                          style={{ top: top + topOffset, height, ...laneStyle(laneLayout.info.get(`${b.id}_${seg.part}_${seg.dateStr}`)) }}
-                          className={`schedule-block-draggable lane-block absolute ${radiusClass} border px-2 py-px ${
+                          style={{ top: top + topOffset, height: stripH, left: BLOCK_INSET_PX, right: 0 }}
+                          className={`schedule-block-draggable group absolute border-l-[3px] ${tone.strip} ${
                             readOnly ? '' : 'cursor-grab active:cursor-grabbing'
-                          } overflow-hidden transition bg-indigo-100 text-indigo-950 ${
-                            armedBlockId === b.id ? 'ring-2 ring-blue-500 shadow-lg scale-[1.02] z-20' : ''
                           } ${
                             isBeingDragged
                               ? 'opacity-30 grayscale-[45%]'
                               : diffBadge === 'added'
-                                ? 'border-emerald-500 ring-2 ring-emerald-500/40 bg-emerald-50/75 z-10'
+                                ? 'ring-2 ring-emerald-500/60'
                                 : diffBadge === 'modified'
-                                  ? 'border-amber-500 ring-2 ring-amber-500/40 bg-amber-50/75 z-10'
+                                  ? 'ring-2 ring-amber-500/60'
                                   : isEditing
-                                    ? 'border-blue-600 ring-2 ring-blue-500/35 z-10'
-                                    : 'border-indigo-300 hover:border-indigo-500'
+                                    ? 'ring-2 ring-blue-500/60'
+                                    : ''
                           }`}
                         >
                           {canResizeStart && (
@@ -1542,74 +1580,30 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
                               className="block-resize-handle block-resize-handle-top"
                             />
                           )}
-                          <div className="flex items-center justify-between gap-1">
-                            <div className="flex items-center gap-1 min-w-0">
-                              <ModeIcon mode={b.travelMode} />
-                              <span className="text-[11px] font-semibold text-indigo-950 shrink-0">
-                                {b.durationText || `${durationMins}m`}
-                              </span>
-                              {(laneLayout.info.get(`${b.id}_${seg.part}_${seg.dateStr}`)?.lanes ?? 1) === 1 && (from.label || to.label) && (
-                                <span className="text-[11px] text-indigo-700/80 truncate">
-                                  {from.location || from.label} → {to.location || to.label}
-                                </span>
-                              )}
-                            </div>
-                            <div className="flex items-center gap-1 shrink-0">
-{(laneLayout.info.get(`${b.id}_${seg.part}_${seg.dateStr}`)?.overlaps ?? 0) > 0 && (
-                                <span
-                                  data-testid="overlap-badge"
-                                  title={`Overlaps ${laneLayout.info.get(`${b.id}_${seg.part}_${seg.dateStr}`)?.overlaps} other block(s)`}
-                                  className="inline-flex items-center gap-0.5 text-[10px] px-1 rounded bg-amber-100 text-amber-800 font-semibold"
-                                >
-                                  <AlertTriangle className="w-2.5 h-2.5" />
-                                  {laneLayout.info.get(`${b.id}_${seg.part}_${seg.dateStr}`)?.overlaps}
-                                </span>
-                              )}
-                              {contBadge && (
-                                <span className="text-[10px] px-1 rounded bg-indigo-100 text-indigo-700 font-semibold">
-                                  {contBadge}
-                                </span>
-                              )}
-                              {diffBadge && (
-                                <span
-                                  className={`text-[10px] px-1 rounded font-semibold ${
-                                    diffBadge === 'added'
-                                      ? 'bg-emerald-100 text-emerald-800'
-                                      : 'bg-amber-100 text-amber-800'
-                                  }`}
-                                >
-                                  {diffBadge === 'added' ? '+Added' : '~Edited'}
-                                </span>
-                              )}
-                              {b.updatedBy === 'agent' && (
-                                <span
-                                  title="Edited by MCP"
-                                  role="img"
-                                  aria-label="Edited by MCP"
-                                  className="w-1.5 h-1.5 rounded-full bg-violet-500"
-                                />
-                              )}
-                              {!readOnly && !locked && (
-                                <button
-                                  type="button"
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    setPendingEmptySlot(null);
-                                    onDeleteBlock(b.id);
-                                  }}
-                                  title="Delete transition"
-                                  className="p-0.5 text-indigo-400 hover:text-rose-600 cursor-pointer"
-                                >
-                                  <X className="w-3 h-3" />
-                                </button>
-                              )}
-                            </div>
+                          <div className={`absolute right-0 top-0 bottom-0 w-1 ${tone.bar}`} />
+                          <div
+                            data-testid={isTr ? 'transition-chip' : 'activity-chip'}
+                            title={`${b.topic} · ${formatMinutes(seg.startMin)}–${formatMinutes(seg.endMin)}`}
+                            style={{ zIndex: 6 + order, height: CHIP_H, boxShadow: '0 -1px 0 rgba(15,23,42,0.22)' }}
+                            className={`dur-chip absolute right-1 top-0 flex items-center gap-1 pl-1.5 pr-1.5 rounded-l-lg border border-r-0 text-[11px] leading-none font-semibold whitespace-nowrap ${tone.chip}`}
+                          >
+                            {isTr && <ModeIcon mode={b.travelMode} />}
+                            <span>{label}</span>
+                            {!readOnly && !locked && (
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setPendingEmptySlot(null);
+                                  onDeleteBlock(b.id);
+                                }}
+                                title="Delete"
+                                className="hidden group-hover:inline-flex p-0 text-current/60 hover:text-rose-600 cursor-pointer"
+                              >
+                                <X className="w-3 h-3" />
+                              </button>
+                            )}
                           </div>
-                          {height >= 40 && (
-                            <div className="text-[11px] font-mono text-indigo-700/80 truncate">
-                              {formatMinutes(seg.startMin)}–{formatMinutes(seg.endMin)}
-                            </div>
-                          )}
                           {canResizeEnd && (
                             <div
                               data-resize-handle="end"
@@ -1647,7 +1641,7 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
                         style={{
                           top: top + topOffset,
                           height,
-                          ...laneStyle(laneLayout.info.get(`${b.id}_${seg.part}_${seg.dateStr}`)),
+                          ...laneStyle(laneLayout.info.get(`${b.id}_${seg.part}_${seg.dateStr}`), reserveFor(seg)),
                           ...(b.id === draftBlockId
                             ? {
                                 background:
