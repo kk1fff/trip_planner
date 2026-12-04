@@ -219,6 +219,13 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
       setHover({ blockId, rect: e.currentTarget.getBoundingClientRect() });
     },
     onPointerLeave: () => setHover((h) => (h?.blockId === blockId ? null : h)),
+    onPointerDownCapture: () => setHover(null),
+    onFocus: (e: React.FocusEvent<HTMLElement>) => {
+      if (e.target !== e.currentTarget) return;
+      setHover({ blockId, rect: e.currentTarget.getBoundingClientRect() });
+    },
+    onBlur: () => setHover((h) => (h?.blockId === blockId ? null : h)),
+    tabIndex: 0,
   });
 
   const dragSessionRef = useRef<DragSession | null>(null);
@@ -251,7 +258,9 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
     const el = gridBodyRef.current;
     el?.addEventListener('scroll', clear, { passive: true });
     window.addEventListener('scroll', clear, true);
+    window.addEventListener('resize', clear);
     return () => {
+      window.removeEventListener('resize', clear);
       el?.removeEventListener('scroll', clear);
       window.removeEventListener('scroll', clear, true);
     };
@@ -1275,6 +1284,7 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
                           data-block-id={b.id}
                           onPointerDown={(e) => handleSegmentPointerDown(e, seg)}
                           {...hoverHandlers(b.id)}
+                          aria-label={`${b.topic}, ${formatMinutes(seg.startMin)}–${formatMinutes(seg.endMin)}`}
                           onDoubleClick={(e) => {
                             if (
                               readOnly ||
@@ -1334,6 +1344,8 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
                               {b.updatedBy === 'agent' && (
                                 <span
                                   title="Edited by MCP"
+                                  role="img"
+                                  aria-label="Edited by MCP"
                                   className="w-1.5 h-1.5 rounded-full bg-violet-500"
                                 />
                               )}
@@ -1378,6 +1390,7 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
                         data-block-id={b.id}
                         onPointerDown={(e) => handleSegmentPointerDown(e, seg)}
                         {...hoverHandlers(b.id)}
+                          aria-label={`${b.topic}, ${formatMinutes(seg.startMin)}–${formatMinutes(seg.endMin)}`}
                         onDoubleClick={(e) => {
                           if (
                             readOnly ||
@@ -1436,6 +1449,8 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
                             {b.updatedBy === 'agent' && (
                               <span
                                 title="Edited by MCP"
+                                role="img"
+                                aria-label="Edited by MCP"
                                 className="w-1.5 h-1.5 rounded-full bg-violet-500"
                               />
                             )}
@@ -1756,8 +1771,9 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
         return (
           <div
             data-testid="block-hover-panel"
+            role="tooltip"
             style={{ position: 'fixed', left, top, width: W }}
-            className="z-50 pointer-events-none rounded-lg border border-slate-200 bg-white shadow-lg p-3 text-xs"
+            className="z-50 pointer-events-none rounded-lg border border-slate-200 bg-white shadow-lg p-3 text-xs break-words"
           >
             <div className="font-semibold text-sm text-slate-900 break-words">
               {isT ? `${hb.durationText || formatDurationShort(mins)} · ${hb.travelMode}` : hb.topic}
@@ -1766,10 +1782,10 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
               {range} · {formatDurationShort(mins)} · {/GMT|UTC/.test(dispShort) ? dispShort : `${dispShort} ${offLabel}`}
             </div>
             {isT && ends && (
-              <div className="mt-2 flex items-center gap-1 text-slate-700">
-                <span className="truncate">{ends.from.label}</span>
-                <ArrowRight className="w-3 h-3 shrink-0" />
-                <span className="truncate">{ends.to.label}</span>
+              <div className="mt-2 text-slate-700 break-words">
+                <span>{ends.from.label}</span>
+                <ArrowRight className="w-3 h-3 inline-block mx-1 align-[-2px]" />
+                <span>{ends.to.label}</span>
               </div>
             )}
             {!isT && hb.location && (
