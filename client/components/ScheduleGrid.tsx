@@ -81,6 +81,9 @@ const TIME_COL_WIDTH = 68;
 const SNAP_MINUTES = 15;
 const MIN_BLOCK_DURATION_MS = SNAP_MINUTES * 60_000;
 const DRAG_THRESHOLD_PX = 6;
+// Touch: a block only picks up after a deliberate hold, so a swipe over it scrolls the grid.
+const LONG_PRESS_MS = 350;
+const TOUCH_SLOP_PX = 12;
 
 // Pointer-only tight adaptive edge auto-scroll constants
 const MAX_EDGE_ZONE_PX = 34;
@@ -171,6 +174,9 @@ interface DragSession {
   activated: boolean;
   targetStartUtc: number;
   targetEndUtc: number;
+  touch: boolean;
+  armed: boolean;
+  holdTimer: number | null;
 }
 
 export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
@@ -258,6 +264,7 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
   });
 
   const dragSessionRef = useRef<DragSession | null>(null);
+  const [armedBlockId, setArmedBlockId] = useState<string | null>(null);
   const autoScrollRafRef = useRef<number | null>(null);
   const prevRowHeightRef = useRef<number>(rowHeight);
   const initialScrolledProjectRef = useRef<string | null>(null);
@@ -669,6 +676,9 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
 
   const cancelDrag = useCallback(() => {
     stopAutoScroll();
+    const held = dragSessionRef.current?.holdTimer;
+    if (held != null) window.clearTimeout(held);
+    setArmedBlockId(null);
     dragSessionRef.current = null;
     document.body.style.cursor = '';
     setActiveDrag(null);
@@ -716,7 +726,12 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
 
       if (!session.activated) {
         const dist = Math.hypot(e.clientX - session.downX, e.clientY - session.downY);
-        if (dist < DRAG_THRESHOLD_PX) return;
+        if (session.touch && !session.armed) {
+          // Moved before the hold finished: this is a scroll, not a drag.
+          if (dist > TOUCH_SLOP_PX) cancelDrag();
+          return;
+        }
+        if (!session.touch && dist < DRAG_THRESHOLD_PX) return;
         if (lockedRef.current) return;
         session.activated = true;
         document.body.style.cursor = session.mode === 'move' ? 'grabbing' : 'ns-resize';
@@ -741,6 +756,8 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
       const session = dragSessionRef.current;
       if (!session || e.pointerId !== session.pointerId) return;
       stopAutoScroll();
+      if (session.holdTimer != null) window.clearTimeout(session.holdTimer);
+      setArmedBlockId(null);
       dragSessionRef.current = null;
       document.body.style.cursor = '';
       setActiveDrag(null);
@@ -781,6 +798,12 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
       }
     };
 
+    // Once a touch drag is armed, stop the browser from also scrolling the grid.
+    const onTouchMove = (e: TouchEvent) => {
+      if (dragSessionRef.current?.armed && e.cancelable) e.preventDefault();
+    };
+
+    window.addEventListener('touchmove', onTouchMove, { passive: false });
     window.addEventListener('pointermove', onPointerMove);
     window.addEventListener('pointerup', onPointerUp);
     window.addEventListener('pointercancel', onPointerCancel);
@@ -788,6 +811,9 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
     window.addEventListener('keydown', onKeyDown);
 
     return () => {
+      const held = dragSessionRef.current?.holdTimer;
+      if (held != null) window.clearTimeout(held);
+      window.removeEventListener('touchmove', onTouchMove);
       window.removeEventListener('pointermove', onPointerMove);
       window.removeEventListener('pointerup', onPointerUp);
       window.removeEventListener('pointercancel', onPointerCancel);
@@ -807,6 +833,20 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
     }
   }, [activeDrag]);
 
+  // Touch only: after a still hold, mark the drag as armed (lifted) so the next move drags.
+  const armTouchHold = (blockId: string) => {
+    const session = dragSessionRef.current;
+    if (!session) return;
+    session.holdTimer = window.setTimeout(() => {
+      const cur = dragSessionRef.current;
+      if (!cur || cur !== session || lockedRef.current) return;
+      cur.armed = true;
+      cur.holdTimer = null;
+      setArmedBlockId(blockId);
+      navigator.vibrate?.(12);
+    }, LONG_PRESS_MS);
+  };
+
   const handleSegmentPointerDown = (
     e: React.PointerEvent<HTMLDivElement>,
     seg: ProjectedBlockSegment
@@ -814,7 +854,9 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
     if (readOnly || e.button !== 0 || dragSessionRef.current) return;
     if ((e.target as HTMLElement).closest('button, [data-resize-handle]')) return;
 
-    e.preventDefault();
+    // Pen on a coarse-pointer device pans like a finger, so it takes the hold path too.
+    const isTouch = e.pointerType !== 'mouse';
+    if (!isTouch) e.preventDefault();
     e.stopPropagation();
     setPendingEmptySlot(null);
 
@@ -852,7 +894,11 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
       activated: false,
       targetStartUtc: blk.startUtc,
       targetEndUtc: blk.endUtc,
+      touch: isTouch,
+      armed: false,
+      holdTimer: null,
     };
+    if (isTouch) armTouchHold(blk.id);
   };
 
   const handleResizePointerDown = (
@@ -861,7 +907,9 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
     edge: 'start' | 'end'
   ) => {
     if (readOnly || e.button !== 0 || dragSessionRef.current) return;
-    e.preventDefault();
+    // Pen on a coarse-pointer device pans like a finger, so it takes the hold path too.
+    const isTouch = e.pointerType !== 'mouse';
+    if (!isTouch) e.preventDefault();
     e.stopPropagation();
     setPendingEmptySlot(null);
 
@@ -888,7 +936,11 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
       activated: false,
       targetStartUtc: blk.startUtc,
       targetEndUtc: blk.endUtc,
+      touch: isTouch,
+      armed: false,
+      holdTimer: null,
     };
+    if (isTouch) armTouchHold(blk.id);
   };
 
   // Pre-split active drag shade across day columns
@@ -1394,6 +1446,8 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
                           className={`schedule-block-draggable absolute left-2 right-2 ${radiusClass} border border-dashed px-2 py-px ${
                             readOnly ? '' : 'cursor-grab active:cursor-grabbing'
                           } overflow-hidden transition bg-indigo-50/85 ${
+                            armedBlockId === b.id ? 'ring-2 ring-blue-500 shadow-lg scale-[1.02] z-20' : ''
+                          } ${
                             isBeingDragged
                               ? 'opacity-30 grayscale-[45%]'
                               : diffBadge === 'added'
@@ -1514,6 +1568,8 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
                         className={`schedule-block-draggable absolute left-1.5 right-1.5 ${radiusClass} bg-white border border-l-4 ${borderAccent} px-2 py-px ${
                           readOnly ? '' : 'cursor-grab active:cursor-grabbing'
                         } overflow-hidden shadow-xs transition ${
+                          armedBlockId === b.id ? 'ring-2 ring-blue-500 shadow-lg scale-[1.02] z-20' : ''
+                        } ${
                           isBeingDragged
                             ? 'opacity-30 grayscale-[45%]'
                             : b.id === draftBlockId
