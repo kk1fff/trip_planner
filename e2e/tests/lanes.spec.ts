@@ -38,7 +38,13 @@ test('very short blocks switch to compact duration chips; normal ones keep their
   await openProject(page, p.id);
 
   await expect(page.getByTestId('activity-chip')).toHaveCount(1);
+  await expect(page.getByTestId('activity-chip')).toHaveText(/20m/);
   await expect(page.getByTestId('transition-chip')).toHaveCount(1);
+  await expect(page.getByTestId('transition-chip')).toHaveText(/15m/);
+  // the chip owns the block: its title is not drawn as text, while the long block has no chip
+  await expect(page.getByLabel('Quick stop, 09:00–09:20').first().getByTestId('activity-chip')).toHaveCount(1);
+  await expect(page.getByLabel('Long visit, 11:00–13:00').first().getByTestId('activity-chip')).toHaveCount(0);
+  await expect(page.getByText('Quick stop', { exact: true })).toHaveCount(0);
   await expect(page.getByLabel('Long visit, 11:00–13:00').first()).toContainText('Long visit');
   await expect(page).toHaveScreenshot('chips.png', { mask: [page.getByTestId('mcp-menu-btn')] });
 });

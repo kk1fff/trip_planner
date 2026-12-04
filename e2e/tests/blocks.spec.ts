@@ -13,14 +13,14 @@ test('create an activity block from the editor; DOM, API and day counter agree',
   await page.getByPlaceholder('Opening hours, ticket notes, tips...').fill('Go early');
   await page.getByRole('button', { name: 'Add Activity', exact: true }).click();
 
-  const seg = page.getByRole('button', { name: 'Senso-ji Temple, 09:00–10:30' }).or(page.getByLabel('Senso-ji Temple, 09:00–10:30')).first();
+  const seg = page.getByLabel('Senso-ji Temple, 09:00–10:30').first();
   await expect(seg).toBeVisible();
   await expect(page.getByText('2026-04-01 · 1 stops')).toBeVisible();
 
-  const snap = await api.get(`/api/projects/${p.id}/versions`);
-  expect(snap.length).toBeGreaterThanOrEqual(2); // baseline + create
-  const plan = await (await page.request.get(`/api/projects/${p.id}`)).json();
-  expect(plan.name).toBe('Create flow');
+  const versions = await api.get(`/api/projects/${p.id}/versions`);
+  expect(versions.some((v: { action: string }) => v.action === 'create_block')).toBe(true);
+  const created = (await (await page.request.get(`/api/projects/${p.id}/versions/${versions.find((v: { action: string }) => v.action === 'create_block').id}`)).json()).snapshot.blocks[0];
+  expect(created).toMatchObject({ topic: 'Senso-ji Temple', location: 'Asakusa, Tokyo', category: 'sightseeing', notes: 'Go early', kind: 'activity', updatedBy: 'user' });
 });
 
 test('clicking a block opens it for editing; saving updates the grid and the server', async ({ page, api }) => {
@@ -38,7 +38,9 @@ test('clicking a block opens it for editing; saving updates the grid and the ser
 
   await expect(page.getByLabel('Ramen lunch, 12:00–13:30').first()).toBeVisible();
   const versions = await api.get(`/api/projects/${p.id}/versions?blockId=${blk.id}`);
-  expect(versions.length).toBeGreaterThanOrEqual(1);
+  expect(versions.some((v: { action: string }) => v.action === 'update_block')).toBe(true);
+  const stored = (await (await page.request.get(`/api/projects/${p.id}/versions/${versions.find((v: { action: string }) => v.action === 'update_block').id}`)).json()).snapshot.blocks.find((b: { id: string }) => b.id === blk.id);
+  expect(stored.topic).toBe('Ramen lunch');
 });
 
 test('undo and redo walk back through edits', async ({ page, api }) => {
@@ -56,6 +58,9 @@ test('undo and redo walk back through edits', async ({ page, api }) => {
   await expect(page.getByLabel('Museum, 14:00–15:00')).toHaveCount(0);
   await expect(page.getByText('2026-04-01 · 1 stops')).toBeVisible();
 
+  // undo is a non-destructive restore: the server's latest version says so
+  expect((await api.get(`/api/projects/${p.id}/versions`))[0].action).toBe('undo');
   await page.getByRole('button', { name: 'Redo' }).click();
   await expect(page.getByLabel('Museum, 14:00–15:00').first()).toBeVisible();
+  expect((await api.get(`/api/projects/${p.id}/versions`))[0].action).toBe('redo');
 });

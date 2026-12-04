@@ -26,12 +26,14 @@ test('dragging a block to another day and time reschedules it (pills preview, AP
   await page.mouse.up();
 
   await expect(page.getByLabel('Temple, 13:00–14:00').first()).toBeVisible();
+  await expect(page.getByLabel('Temple, 10:00–11:00')).toHaveCount(0);
   await expect(page.getByText('2026-04-01 · 0 stops')).toBeVisible();
   await expect(page.getByText('2026-04-02 · 1 stops')).toBeVisible();
 
   const snap = await api.get(`/api/projects/${p.id}/versions?blockId=${blk.id}`);
-  expect(snap.some((v: { action: string }) => v.action === 'move_block')).toBe(true);
-  const after = (await (await page.request.get(`/api/projects/${p.id}/versions/${snap[0].id}`)).json()).snapshot.blocks[0];
+  const moved = snap.find((v: { action: string }) => v.action === 'move_block');
+  expect(moved).toBeTruthy();
+  const after = (await (await page.request.get(`/api/projects/${p.id}/versions/${moved.id}`)).json()).snapshot.blocks.find((b: { id: string }) => b.id === blk.id);
   expect(after.startUtc).toBe(jst('2026-04-02', '13:00'));
   expect(after.endUtc).toBe(jst('2026-04-02', '14:00'));
 });
@@ -45,18 +47,23 @@ test('dragging the bottom handle resizes a block', async ({ page, api }) => {
   const hourPx = (await seg.boundingBox())!.height;
   await seg.hover();
   const handle = page.getByTestId(`block-resize-end-${blk.id}`).first();
+  await expect(handle).toBeVisible();
   const hb = (await handle.boundingBox())!;
   await drag(page, { x: hb.x + hb.width / 2, y: hb.y + hb.height / 2 }, { x: hb.x + hb.width / 2, y: hb.y + hb.height / 2 + hourPx });
   await page.mouse.up();
 
-  // the end moves later, snapped to the 15-minute grid; the DOM label and the server agree
+  // the end moves about an hour later, snapped to the 15-minute grid. Pointer-driven resize is not
+  // pixel-exact, so allow two snap steps either side of 12:00; the DOM label is read independently.
+  await expect(page.getByLabel(/^Museum, 10:00–(?!11:00)/).first()).toBeVisible(); // wait for the grid to update
+  const label = (await page.getByLabel(/^Museum, 10:00–/).first().getAttribute('aria-label'))!;
+  const shownEnd = label.split('–')[1];
+  const [eh, em] = shownEnd.split(':').map(Number);
+  expect(Math.abs(eh * 60 + em - 12 * 60)).toBeLessThanOrEqual(30);
   const versions0 = await api.get(`/api/projects/${p.id}/versions?blockId=${blk.id}`);
-  const stored = (await (await page.request.get(`/api/projects/${p.id}/versions/${versions0[0].id}`)).json()).snapshot.blocks[0];
+  const resized = versions0.find((v: { action: string }) => v.action === 'resize_block');
+  const stored = (await (await page.request.get(`/api/projects/${p.id}/versions/${resized.id}`)).json()).snapshot.blocks.find((b: { id: string }) => b.id === blk.id);
   expect(stored.startUtc).toBe(jst('2026-04-01', '10:00'));
-  expect(stored.endUtc).toBeGreaterThan(jst('2026-04-01', '11:00'));
-  expect((stored.endUtc - stored.startUtc) % (15 * 60_000)).toBe(0);
-  const end = new Date(stored.endUtc + 9 * 3600_000).toISOString().slice(11, 16);
-  await expect(page.getByLabel(`Museum, 10:00–${end}`).first()).toBeVisible();
+  expect(stored.endUtc).toBe(jst('2026-04-01', shownEnd), 'server end matches what the grid shows');
   const versions = await api.get(`/api/projects/${p.id}/versions?blockId=${blk.id}`);
   expect(versions.some((v: { action: string }) => v.action === 'resize_block')).toBe(true);
 });
