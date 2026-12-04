@@ -183,7 +183,7 @@ export interface MapSnapshotRecord {
   sessionId: string;
   projectId: string;
   imageBase64: string;
-  mimeType: 'image/png';
+  mimeType: 'image/png' | 'image/jpeg';
   width: number;
   height: number;
   zoom: number;

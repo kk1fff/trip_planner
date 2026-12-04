@@ -487,7 +487,7 @@ export function createTripPlannerMcpServer(scope?: string | McpServerScope): Mcp
 
   server.tool(
     'get_map_snapshot',
-    'Download the live map viewport for the target project as a PNG image (including visible basemap, pins, curved arrows, and any freehand drawings the user sketched on the map) plus geographic bounds, visible stops, and geo-anchored drawing coordinates. Use map drawings as an interactive way to collaborate visually with the user.',
+    'Download the live map viewport for the target project as an image (JPEG/PNG including visible basemap, pins, curved arrows, and any freehand drawings the user sketched on the map) plus geographic bounds, visible stops, and geo-anchored drawing coordinates. Use map drawings as an interactive way to collaborate visually with the user.',
     {
       sessionId: z
         .string()
@@ -604,7 +604,7 @@ export function createTripPlannerMcpServer(scope?: string | McpServerScope): Mcp
           {
             type: 'image' as const,
             data: snap.imageBase64,
-            mimeType: 'image/png' as const,
+            mimeType: snap.mimeType,
           },
           {
             type: 'text' as const,
@@ -612,6 +612,7 @@ export function createTripPlannerMcpServer(scope?: string | McpServerScope): Mcp
               {
                 ...contextMeta(ctx),
                 projectName: project.name,
+                mimeType: snap.mimeType,
                 width: snap.width,
                 height: snap.height,
                 zoom: snap.zoom,
@@ -721,12 +722,29 @@ export function createTripPlannerMcpServer(scope?: string | McpServerScope): Mcp
         sess.activeProjectId === project.id ? sess.displayTimezone : project.homeTimezone;
       const blocks = listBlocks(project.id);
       const hotels = listHotels(project.id);
+      const mapSnap = getSessionMapSnapshot(ctx.sessionId, project.id);
       return jsonText({
         ...contextMeta(ctx),
         displayTimezone: displayTz,
         project: sanitizeProjectForMode(project, ctx.exposeSessionId),
         hotels,
         blocks: blocks.map((b) => formatBlockForAgent(project, blocks, hotels, b, displayTz)),
+        mapSnapshot: mapSnap
+          ? {
+              available: true,
+              updatedAt: mapSnap.updatedAt,
+              zoom: mapSnap.zoom,
+              drawingCount: mapSnap.drawings.length,
+              hint:
+                mapSnap.drawings.length > 0
+                  ? `The user has ${mapSnap.drawings.length} hand-drawn stroke(s) on the map. Call get_map_snapshot to inspect the map image with their drawings.`
+                  : 'Live map viewport snapshot is available via get_map_snapshot.',
+            }
+          : {
+              available: false,
+              drawingCount: 0,
+              hint: 'No map viewport snapshot uploaded yet.',
+            },
       });
     }
   );
