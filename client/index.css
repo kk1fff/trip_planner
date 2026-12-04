@@ -357,3 +357,7 @@ body {
   border-radius: 2px;
   background: repeating-linear-gradient(135deg, rgb(186 117 23 / 0.95) 0 4px, rgb(250 238 218) 4px 8px);
 }
+
+.dur-chip:hover {
+  z-index: 40 !important;
+}
