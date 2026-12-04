@@ -152,6 +152,18 @@ function ProjectView({
   // Mobile only: header, toolbar and schedule title row stay folded until asked for.
   const [mobileToolsOpen, setMobileToolsOpen] = useState(false);
   const [showProjectMenu, setShowProjectMenu] = useState(false);
+  // Mobile: opening the editor sheet needs the room, so tuck the tools away.
+  useEffect(() => {
+    if (editorDrawerOpen) setMobileToolsOpen(false);
+  }, [editorDrawerOpen]);
+  useEffect(() => {
+    if (!showProjectMenu) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setShowProjectMenu(false);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [showProjectMenu]);
   const [showAddMenu, setShowAddMenu] = useState(false);
   const [addMenuPos, setAddMenuPos] = useState<{ top: number; left: number } | null>(null);
   const addMenuRef = useRef<HTMLDivElement | null>(null);
@@ -1024,7 +1036,7 @@ function ProjectView({
       {/* Mobile-only slim bar: project name + unfold toggle for the tools below */}
       <div
         data-testid="mobile-bar"
-        className="md:hidden h-11 shrink-0 bg-white border-b border-slate-200 px-3 flex items-center gap-2 z-50"
+        className="md:hidden sticky top-0 h-11 shrink-0 bg-white border-b border-slate-200 px-3 flex items-center gap-2 z-50"
       >
         <TripCanvasIcon className="w-6 h-6 shrink-0" />
         <span className="flex-1 min-w-0 truncate text-sm font-semibold text-slate-900">
@@ -1035,7 +1047,13 @@ function ProjectView({
           data-testid="mobile-tools-toggle"
           aria-expanded={mobileToolsOpen}
           aria-label={mobileToolsOpen ? 'Hide tools' : 'Show tools'}
-          onClick={() => setMobileToolsOpen((v) => !v)}
+          onClick={() => {
+            setShowProjectMenu(false);
+            setShowAddMenu(false);
+            setShowMcpMenu(false);
+            setShowHotelPolicyMenu(false);
+            setMobileToolsOpen((v) => !v);
+          }}
           className="w-8 h-8 inline-flex items-center justify-center rounded-md border border-slate-300 bg-white text-slate-700 cursor-pointer"
         >
           {mobileToolsOpen ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
@@ -1057,7 +1075,7 @@ function ProjectView({
           {/* Project Switcher & Compact Controls */}
           <div className="flex items-center gap-1.5 min-w-0">
             {/* Mobile: selector + New collapse into one project manager button */}
-            <div className="relative md:hidden shrink-0">
+            <div className="relative md:hidden shrink-0" id="project-manager">
               <button
                 type="button"
                 data-testid="project-manager-btn"
@@ -1164,7 +1182,7 @@ function ProjectView({
                 setShowProjectSettings(true);
               }}
               title="Project settings overlay"
-              className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-xs font-medium bg-white text-slate-700 border border-slate-300 hover:border-blue-500 shrink-0 cursor-pointer"
+              className="inline-flex items-center gap-1 px-2 py-1 max-md:min-h-8 rounded-md text-xs font-medium bg-white text-slate-700 border border-slate-300 hover:border-blue-500 shrink-0 cursor-pointer"
             >
               <Settings className="w-3.5 h-3.5" />
               <span className="hidden md:inline">Settings</span>
@@ -1182,7 +1200,7 @@ function ProjectView({
                 }
               }}
               title="View edit history overlay (Human & MCP Agent revisions)"
-              className={`inline-flex items-center gap-1.5 px-2 py-1 rounded-md text-xs font-medium border shrink-0 cursor-pointer ${
+              className={`inline-flex items-center gap-1.5 px-2 py-1 max-md:min-h-8 rounded-md text-xs font-medium border shrink-0 cursor-pointer ${
                 showHistory
                   ? 'bg-blue-600 text-white border-blue-600'
                   : 'bg-white text-slate-700 border-slate-300 hover:border-blue-500'
@@ -1219,7 +1237,7 @@ function ProjectView({
               setShowMcpMenu((v) => !v);
             }}
             title="Session ID & Connect MCP"
-            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md text-xs font-medium bg-slate-900 text-white hover:bg-slate-800 cursor-pointer shadow-xs"
+            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 max-md:min-h-8 rounded-md text-xs font-medium bg-slate-900 text-white hover:bg-slate-800 cursor-pointer shadow-xs"
           >
             <span
               className={`w-2 h-2 rounded-full shrink-0 ${

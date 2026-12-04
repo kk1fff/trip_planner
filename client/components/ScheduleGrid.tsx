@@ -83,7 +83,7 @@ const MIN_BLOCK_DURATION_MS = SNAP_MINUTES * 60_000;
 const DRAG_THRESHOLD_PX = 6;
 // Touch: a block only picks up after a deliberate hold, so a swipe over it scrolls the grid.
 const LONG_PRESS_MS = 350;
-const TOUCH_SLOP_PX = 8;
+const TOUCH_SLOP_PX = 12;
 
 // Pointer-only tight adaptive edge auto-scroll constants
 const MAX_EDGE_ZONE_PX = 34;
@@ -811,6 +811,8 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
     window.addEventListener('keydown', onKeyDown);
 
     return () => {
+      const held = dragSessionRef.current?.holdTimer;
+      if (held != null) window.clearTimeout(held);
       window.removeEventListener('touchmove', onTouchMove);
       window.removeEventListener('pointermove', onPointerMove);
       window.removeEventListener('pointerup', onPointerUp);
@@ -837,7 +839,7 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
     if (!session) return;
     session.holdTimer = window.setTimeout(() => {
       const cur = dragSessionRef.current;
-      if (!cur || cur !== session) return;
+      if (!cur || cur !== session || lockedRef.current) return;
       cur.armed = true;
       cur.holdTimer = null;
       setArmedBlockId(blockId);
@@ -852,7 +854,8 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
     if (readOnly || e.button !== 0 || dragSessionRef.current) return;
     if ((e.target as HTMLElement).closest('button, [data-resize-handle]')) return;
 
-    const isTouch = e.pointerType === 'touch';
+    // Pen on a coarse-pointer device pans like a finger, so it takes the hold path too.
+    const isTouch = e.pointerType !== 'mouse';
     if (!isTouch) e.preventDefault();
     e.stopPropagation();
     setPendingEmptySlot(null);
@@ -904,7 +907,8 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
     edge: 'start' | 'end'
   ) => {
     if (readOnly || e.button !== 0 || dragSessionRef.current) return;
-    const isTouch = e.pointerType === 'touch';
+    // Pen on a coarse-pointer device pans like a finger, so it takes the hold path too.
+    const isTouch = e.pointerType !== 'mouse';
     if (!isTouch) e.preventDefault();
     e.stopPropagation();
     setPendingEmptySlot(null);
