@@ -44,14 +44,15 @@ const TILE = solidPng(0xe5, 0xe7, 0xeb);
  * raster layer), raster tiles are a flat colour, and any other off-origin request fails the test.
  */
 async function isolateNetwork(page: Page, offOrigin: string[]) {
-  await page.route('https://tiles.openfreemap.org/**', (r) => r.abort());
-  await page.route('https://tile.openstreetmap.org/**', (r) => r.fulfill({ status: 200, contentType: 'image/png', body: TILE }));
+  const appOrigin = new URL(process.env.BASE_URL ?? 'http://web:3001').origin;
+  // One handler, exact hostname matching, no ordering dependencies.
   await page.route(
-    (url) => url.protocol.startsWith('http') && url.origin !== new URL(page.url() === 'about:blank' ? 'http://web:3001' : page.url()).origin,
+    (url) => url.protocol.startsWith('http') && url.origin !== appOrigin,
     (route) => {
-      const u = route.request().url();
-      if (/openfreemap|tile\.openstreetmap\.org/.test(u)) return route.fallback();
-      offOrigin.push(u);
+      const { hostname } = new URL(route.request().url());
+      if (hostname === 'tiles.openfreemap.org') return route.abort(); // app falls back to raster tiles
+      if (hostname === 'tile.openstreetmap.org') return route.fulfill({ status: 200, contentType: 'image/png', body: TILE });
+      offOrigin.push(route.request().url());
       return route.abort();
     }
   );

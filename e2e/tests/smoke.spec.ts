@@ -54,5 +54,6 @@ test('a seeded project renders deterministically (fixed dates, timezone and bloc
   await expect(grid).toContainText('Senso-ji');
   await expect(page.locator('.leaflet-tile-loaded').first()).toBeVisible();
   await expect(page.getByText('2026-04-01 · 1 stops')).toBeVisible();
+  await expect(page.locator('.leaflet-tile-loading')).toHaveCount(0);
   await expect(page).toHaveScreenshot('seeded-project.png', { mask: [page.getByTestId('mcp-menu-btn')] });
 });
