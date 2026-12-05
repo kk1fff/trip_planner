@@ -56,12 +56,19 @@ export async function waitForDatabase(pool: pg.Pool, cfg: StoreConfig): Promise<
   const deadline = Date.now() + cfg.connectTimeoutMs;
   let delay = 250;
   let lastErr: unknown;
+  let lastLogged = 0;
   for (;;) {
     try {
       await pool.query('SELECT 1');
       return;
     } catch (err) {
       lastErr = err;
+      // Say why we are still waiting (first failure, then every 5s), so a deploy that never gets
+      // ready explains itself in the logs instead of only saying "connecting".
+      if (Date.now() - lastLogged >= 5000) {
+        lastLogged = Date.now();
+        console.warn(`Postgres not reachable yet at ${redactUrl(cfg.databaseUrl)}: ${(err as Error)?.message ?? err}`);
+      }
       if (Date.now() + delay > deadline) break;
       await new Promise((r) => setTimeout(r, delay));
       delay = Math.min(delay * 2, 2000);
