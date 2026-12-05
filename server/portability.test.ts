@@ -115,3 +115,32 @@ test('Startup: while Postgres is unreachable the reason is logged, not swallowed
   assert.ok(lines.some((l) => /not reachable yet at postgres:\/\/trip@127\.0\.0\.1:1\/trip: .*ECONNREFUSED/.test(l)), lines.join('\n'));
   assert.ok(!lines.join('\n').includes('secretpw'), 'the password is never logged');
 });
+
+test('Config: a password supplied separately from the URL (DATABASE_PASSWORD / _FILE) is actually used', async () => {
+  const role = `tc_pw_${crypto.randomBytes(4).toString('hex')}`;
+  const dbName = `tc_pw_${crypto.randomBytes(4).toString('hex')}`;
+  const password = 'p@ss/w:rd#with?odd&chars'; // characters that need URL escaping
+  const admin = new pg.Client({ connectionString: TEST_ADMIN_URL });
+  await admin.connect();
+  try {
+    await admin.query(`CREATE ROLE ${role} LOGIN PASSWORD '${password}' NOSUPERUSER`);
+    await admin.query(`CREATE DATABASE ${dbName} OWNER ${role}`);
+    const u = new URL(TEST_ADMIN_URL);
+    u.username = role;
+    u.password = '';
+    u.pathname = `/${dbName}`;
+    const noPasswordUrl = u.toString();
+    const { store } = await openStore({ config: { ...testStoreConfig(noPasswordUrl), password } });
+    try {
+      assert.equal((await store.createProject({ name: 'via separate password', actor: 'user' })).name, 'via separate password');
+    } finally {
+      await store.close();
+    }
+    // without the separate password the same URL must be refused (proves the role really needs one)
+    await assert.rejects(openStore({ config: { ...testStoreConfig(noPasswordUrl), connectTimeoutMs: 500 } }), /Cannot reach Postgres/);
+  } finally {
+    await admin.query(`DROP DATABASE IF EXISTS ${dbName} WITH (FORCE)`);
+    await admin.query(`DROP ROLE IF EXISTS ${role}`);
+    await admin.end();
+  }
+});
