@@ -13,6 +13,7 @@ import {
   History,
   Layers,
   Link2,
+  ListChecks,
   Plus,
   Redo2,
   RefreshCw,
@@ -32,6 +33,7 @@ import type {
   HotelSlot,
   ProjectVersionDetail,
   ProjectVersionSummary,
+  Todo,
   TravelMode,
   TripBlock,
 } from '../shared/types';
@@ -49,9 +51,11 @@ import {
   branchVersionApi,
   createBlockApi,
   createProjectApi,
+  createTodoApi,
   deleteBlockApi,
   deleteHotelApi,
   deleteProjectApi,
+  deleteTodoApi,
   ApiError,
   bootstrapSession,
   claimLegacySession,
@@ -63,6 +67,7 @@ import {
   getVersionDetailApi,
   listVersionsApi,
   patchSessionState,
+  patchTodoApi,
   projectPath,
   rememberProject,
   restoreVersionApi,
@@ -82,6 +87,10 @@ import { McpConnectModal } from './components/McpConnectModal';
 import { ProjectSettingsModal } from './components/ProjectSettingsModal';
 import { TripCanvasIcon } from './components/TripCanvasIcon';
 import { Landing } from './components/Landing';
+import { TodoPanel } from './components/TodoPanel';
+import type { TodoActions } from './components/TodoList';
+import { moveTodoLocal, setDoneLocal, sortTodos, todoCountsByBlock } from './todos';
+import { SerialQueue } from './versionSync';
 
 function ProjectView({
   projectId,
@@ -223,6 +232,14 @@ function ProjectView({
 
   // Version History & Preview State
   const [showHistory, setShowHistory] = useState(false);
+  const [showTodos, setShowTodos] = useState(false);
+  // Latest server version of every todo we know of, and one write at a time per todo (so a quick
+  // check-then-uncheck is not based on a stale version of its own earlier write).
+  const todoVersionsRef = useRef(new Map<string, number>());
+  const todoQueueRef = useRef(new SerialQueue());
+  const syncTodoVersions = useCallback((todos: Todo[]) => {
+    todoVersionsRef.current = new Map(todos.map((t) => [t.id, t.version]));
+  }, []);
   useEffect(() => {
     setCandidate((c) => (c && c.source === 'locate' ? null : c));
   }, [editorTarget]);
@@ -354,6 +371,7 @@ function ProjectView({
 
     const applySnapshot = (snap: AppSnapshot, reason?: string) => {
       if (cancelled) return;
+      syncTodoVersions(snap.todos ?? []);
       setSnapshot(snap);
       rememberProject({ id: snap.project.id, name: snap.project.name }, false);
       if (reason === 'ui:checkpoint') {
@@ -410,7 +428,7 @@ function ProjectView({
       setConflictHandler(null);
       unsub?.();
     };
-  }, [projectId, bootNonce, showToast]);
+  }, [projectId, bootNonce, showToast, syncTodoVersions]);
 
   const activeProjectIdForHistory = snapshot?.project.id ?? null;
   const currentVersionNumForHistory = snapshot?.currentVersionNum ?? 0;
@@ -842,7 +860,104 @@ function ProjectView({
   }
 
   const { session, project: activeProject, blocks, hotels } = snapshot;
+  const todos = snapshot.todos ?? [];
+  const todoCounts = todoCountsByBlock(todos, blocks);
+  const openTodoCount = todos.filter((t) => !t.done).length;
   const recentProjects = getRecentProjects();
+
+  // --- Todos: optimistic, and versioned per todo (not part of project versioning) ---
+  const patchLocalTodos = (fn: (ts: Todo[]) => Todo[]) =>
+    setSnapshot((s) => (s ? { ...s, todos: fn(s.todos ?? []) } : s));
+  const upsertLocalTodo = (todo: Todo) =>
+    patchLocalTodos((ts) => sortTodos(ts.some((t) => t.id === todo.id) ? ts.map((t) => (t.id === todo.id ? todo : t)) : [...ts, todo]));
+
+  /** Applies `optimistic` now, then sends `send(version)` after any earlier write to the same todo. */
+  const writeTodo = (todoId: string, optimistic: (ts: Todo[]) => Todo[], send: (version: number) => Promise<Todo | null>) => {
+    patchLocalTodos(optimistic);
+    void todoQueueRef.current.run(todoId, async () => {
+      const version = todoVersionsRef.current.get(todoId);
+      if (version === undefined) return;
+      try {
+        const saved = await send(version);
+        if (saved) {
+          todoVersionsRef.current.set(saved.id, saved.version);
+          upsertLocalTodo(saved);
+        } else {
+          todoVersionsRef.current.delete(todoId);
+        }
+      } catch (err) {
+        if (err instanceof ApiError && err.code === 'todo_conflict') {
+          const current = err.details?.todo as Todo | undefined;
+          if (current) {
+            todoVersionsRef.current.set(current.id, current.version);
+            upsertLocalTodo(current);
+          }
+          showToast('Someone else just changed that todo, so your change was not applied.');
+        } else if (err instanceof ApiError && err.status === 404) {
+          todoVersionsRef.current.delete(todoId);
+          patchLocalTodos((ts) => ts.filter((t) => t.id !== todoId));
+          showToast('That todo no longer exists.');
+        } else {
+          showToast(`Error: ${(err as Error).message}`);
+          fetchSnapshot(projectId).then(
+            (latest) => {
+              syncTodoVersions(latest.todos ?? []);
+              setSnapshot(latest);
+            },
+            () => {}
+          );
+        }
+      }
+    });
+  };
+
+  const todoActions: TodoActions = {
+    create: async (title, blockId) => {
+      try {
+        const todo = await createTodoApi(projectId, { title, blockId });
+        todoVersionsRef.current.set(todo.id, todo.version);
+        upsertLocalTodo(todo);
+        return true;
+      } catch (err) {
+        showToast(`Error: ${(err as Error).message}`);
+        return false;
+      }
+    },
+    toggle: (todo) => {
+      const done = !todo.done;
+      writeTodo(
+        todo.id,
+        (ts) => ts.map((t) => (t.id === todo.id ? setDoneLocal(t, done, 'user') : t)),
+        (v) => patchTodoApi(projectId, todo.id, v, { done })
+      );
+    },
+    update: (todo, patch) =>
+      writeTodo(
+        todo.id,
+        (ts) =>
+          ts.map((t) =>
+            t.id === todo.id
+              ? { ...t, ...(patch.title !== undefined ? { title: patch.title } : {}), ...(patch.blockId !== undefined ? { blockId: patch.blockId } : {}) }
+              : t
+          ),
+        (v) => patchTodoApi(projectId, todo.id, v, patch)
+      ),
+    remove: (todo) =>
+      writeTodo(
+        todo.id,
+        (ts) => ts.filter((t) => t.id !== todo.id),
+        async (v) => {
+          await deleteTodoApi(projectId, todo.id, v);
+          return null;
+        }
+      ),
+    move: (todo, placement) =>
+      writeTodo(
+        todo.id,
+        (ts) => moveTodoLocal(ts, todo.id, placement) ?? ts,
+        (v) => patchTodoApi(projectId, todo.id, v, { move: placement })
+      ),
+  };
 
   // Always offer the project's own zone (picking it means "follow the project") and the current view
   const tzOptions = (() => {
@@ -1053,6 +1168,18 @@ function ProjectView({
         </span>
         <button
           type="button"
+          data-testid="mobile-todos-toggle"
+          aria-label="Todos"
+          onClick={() => setShowTodos(true)}
+          className="h-8 px-2 inline-flex items-center gap-1 rounded-md border border-slate-300 bg-white text-slate-700 cursor-pointer text-xs font-medium"
+        >
+          <ListChecks className="w-4 h-4" />
+          <span className="min-w-4 px-1 rounded-full text-[10px] font-bold leading-4 text-center border bg-amber-100 text-amber-700 border-amber-200">
+            {openTodoCount}
+          </span>
+        </button>
+        <button
+          type="button"
           data-testid="mobile-tools-toggle"
           aria-expanded={mobileToolsOpen}
           aria-label={mobileToolsOpen ? 'Hide tools' : 'Show tools'}
@@ -1230,6 +1357,29 @@ function ProjectView({
                   className="w-1.5 h-1.5 rounded-full bg-violet-500"
                 />
               )}
+            </button>
+            <button
+              type="button"
+              data-testid="todos-toggle-btn"
+              aria-pressed={showTodos}
+              onClick={() => setShowTodos((v) => !v)}
+              title="Project todo list"
+              className={`inline-flex items-center gap-1.5 px-2 py-1 max-md:min-h-8 rounded-md text-xs font-medium border shrink-0 cursor-pointer ${
+                showTodos
+                  ? 'bg-blue-600 text-white border-blue-600'
+                  : 'bg-white text-slate-700 border-slate-300 hover:border-blue-500'
+              }`}
+            >
+              <ListChecks className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">Todos</span>
+              <span
+                data-testid="todos-open-count"
+                className={`min-w-4 px-1 rounded-full text-[10px] font-bold leading-4 text-center border ${
+                  showTodos ? 'bg-white text-blue-700 border-white' : 'bg-amber-100 text-amber-700 border-amber-200'
+                }`}
+              >
+                {openTodoCount}
+              </span>
             </button>
           </div>
         </div>
@@ -1796,6 +1946,7 @@ function ProjectView({
                     : blocks
               }
               hotels={previewVersion ? previewVersion.snapshot.hotels : hotels}
+              todoCounts={previewVersion ? undefined : todoCounts}
               displayTimezone={session.displayTimezone}
               hotelTzPolicy={session.hotelTzPolicy}
               locked={Boolean(draft)}
@@ -1954,6 +2105,32 @@ function ProjectView({
           </div>
           </div>
 
+          {/* Project todo list: slide-over on desktop, bottom sheet (slides up) on phones */}
+          <div className="todo-backdrop" data-open={showTodos} aria-hidden="true" onClick={() => setShowTodos(false)} />
+          <div
+            data-testid="todos-overlay"
+            data-open={showTodos}
+            aria-hidden={!showTodos}
+            inert={!showTodos}
+            className="todo-overlay-sheet bg-white/98 backdrop-blur-xs border border-slate-300 rounded-xl shadow-2xl flex flex-col overflow-hidden"
+          >
+            <TodoPanel
+              todos={todos}
+              blocks={blocks}
+              displayTimezone={session.displayTimezone}
+              actions={todoActions}
+              focusedBlockId={editorTarget?.type === 'block' ? editorTarget.id : null}
+              onOpenBlock={(blockId) => {
+                const blk = blocks.find((b) => b.id === blockId);
+                if (!blk) return;
+                handleSelectBlock(blk, false);
+                setEditorDrawerOpen(true);
+                if (window.matchMedia('(max-width: 767px)').matches) setShowTodos(false);
+              }}
+              onClose={() => setShowTodos(false)}
+            />
+          </div>
+
           {/* Reserved 36px bottom strip so schedule scrollbars are never covered by the folded editor sheet */}
           <div className="shrink-0 h-9" aria-hidden="true" />
 
@@ -2108,6 +2285,9 @@ function ProjectView({
                 selectedNodes={session.selectedNodes}
                 target={editorTarget}
                 onChangeTarget={setEditorTarget}
+                todos={todos}
+                todoActions={todoActions}
+                onOpenTodos={() => setShowTodos(true)}
                 onOpenBlockHistory={(blk) => {
                   setHistoryFilter('all');
                   setHistoryBlockFilter({ id: blk.id, topic: blk.topic });

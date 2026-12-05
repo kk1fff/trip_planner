@@ -1,3 +1,5 @@
+import type { Todo } from '../../shared/types.js';
+
 /** Typed errors the store raises. Callers never inspect driver error codes. */
 
 export class StoreError extends Error {
@@ -24,3 +26,10 @@ export class ValidationError extends StoreError {}
 
 /** The database cannot be reached or is not ready. */
 export class StoreUnavailableError extends StoreError {}
+
+/** A todo changed since the version the caller based its write on; `current` is what it is now. */
+export class TodoConflictError extends ConflictError {
+  constructor(public readonly current: Todo) {
+    super('This todo was changed by someone else since you loaded it.', current.version);
+  }
+}

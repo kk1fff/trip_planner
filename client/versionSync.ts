@@ -60,5 +60,7 @@ export function projectIdForVersionedWrite(method: string, url: string): string 
   if (/^\/session(\/|$)/.test(rest)) return null;
   if (rest === '/checkpoints') return null;
   if (/^\/versions\/[^/]+\/branch$/.test(rest)) return null;
+  // Todos are not project content: they carry their own per-todo version (never the project token).
+  if (/^\/todos(\/|$)/.test(rest)) return null;
   return decodeURIComponent(m[1]);
 }

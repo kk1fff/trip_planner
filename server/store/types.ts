@@ -7,6 +7,7 @@ import type {
   ProjectVersionDetail,
   ProjectVersionSummary,
   SessionState,
+  Todo,
   TripBlock,
   VersionActor,
 } from '../../shared/types.js';
@@ -15,6 +16,7 @@ import type { HotelInput } from '../domain/hotels.js';
 import type { NewProjectInput, ProjectPatch } from '../domain/projects.js';
 import type { MapSnapshotInput } from '../domain/mapSnapshot.js';
 import type { SessionPatch } from '../domain/sessions.js';
+import type { NewTodoInput, TodoPatch } from '../domain/todos.js';
 
 export * from './errors.js';
 
@@ -85,6 +87,9 @@ export interface ProjectReadStore {
   listVersions(projectId: string, filters?: VersionFilters): Promise<ProjectVersionSummary[]>;
   getVersion(projectId: string, versionId: string): Promise<ProjectVersionDetail | null>;
   getLatestVersion(projectId: string): Promise<ProjectVersionSummary | null>;
+  /** In display order. */
+  listTodos(projectId: string): Promise<Todo[]>;
+  getTodo(id: string): Promise<Todo | null>;
 }
 
 /**
@@ -142,6 +147,20 @@ export interface ProjectWriteStore {
   ): Promise<WriteResult & { restoredVersion: ProjectVersionDetail; newVersionSummary: ProjectVersionSummary }>;
 }
 
+/**
+ * Todos. NOT project content: they never bump the project version or create history, so they
+ * take no project Precondition. Instead every change to an existing todo states that todo's own
+ * `baseVersion`; a stale one throws TodoConflictError carrying the current todo.
+ */
+export interface TodoStore {
+  /** Inserts in the order given (the first at its placement, default the end). One transaction. */
+  createTodos(projectId: string, inputs: NewTodoInput[], actor: VersionActor): Promise<Todo[]>;
+  /** Null if the todo does not exist. `patch.move` reorders; `patch.blockId` re-links (null = project-wide). */
+  updateTodo(todoId: string, baseVersion: number, patch: TodoPatch, actor: VersionActor): Promise<Todo | null>;
+  /** Returns the deleted todo, or null if it did not exist. */
+  deleteTodo(todoId: string, baseVersion: number): Promise<Todo | null>;
+}
+
 /** Creates projects (nothing exists yet, so no precondition). */
 export interface ProjectCreateStore {
   createProject(input: CreateProjectInput): Promise<Project>;
@@ -175,7 +194,7 @@ export interface StoreHealth {
   serverVersion: string;
 }
 
-export interface Store extends ProjectReadStore, ProjectWriteStore, ProjectCreateStore, SessionStore {
+export interface Store extends ProjectReadStore, ProjectWriteStore, ProjectCreateStore, SessionStore, TodoStore {
   health(): Promise<StoreHealth>;
   close(): Promise<void>;
 }

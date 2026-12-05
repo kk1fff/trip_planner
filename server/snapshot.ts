@@ -14,9 +14,10 @@ export async function getSnapshot(store: Store, sessionId: string): Promise<AppS
   // The version is read BEFORE the content: if a write lands in between, the token is older than
   // the content (at worst a spurious conflict), never newer (which would let a stale edit through).
   const version = await store.getCurrentVersion(project.id);
-  const [blocks, hotels, latest] = await Promise.all([
+  const [blocks, hotels, todos, latest] = await Promise.all([
     store.listBlocks(project.id),
     store.listHotels(project.id),
+    store.listTodos(project.id),
     store.getLatestVersion(project.id),
   ]);
   const current = version ?? latest?.versionNum ?? 1;
@@ -25,6 +26,7 @@ export async function getSnapshot(store: Store, sessionId: string): Promise<AppS
     project,
     blocks,
     hotels,
+    todos,
     currentVersionNum: latest?.versionNum ?? current,
     latestVersionActor: latest?.actor ?? null,
     latestVersionAt: latest?.createdAt ?? null,

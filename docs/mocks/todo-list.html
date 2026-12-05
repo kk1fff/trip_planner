@@ -1,0 +1,579 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TripCanvas – Todo list (UI mock)</title>
+<!--
+  UI mock only. Layout/colours mirror the real app (client/App.tsx, ScheduleGrid.tsx, EditPanel.tsx,
+  HistoryPanel.tsx): Tailwind slate/blue/violet palette, 44px header, toolbar, day-column time grid,
+  map pane, bottom edit drawer. New pieces are marked "NEW".
+-->
+<style>
+  :root{
+    --s50:#f8fafc;--s100:#f1f5f9;--s200:#e2e8f0;--s300:#cbd5e1;--s400:#94a3b8;--s500:#64748b;--s600:#475569;--s700:#334155;--s900:#0f172a;
+    --b50:#eff6ff;--b100:#dbeafe;--b500:#3b82f6;--b600:#2563eb;--b700:#1d4ed8;
+    --v100:#ede9fe;--v600:#7c3aed;--v700:#6d28d9;--v800:#5b21b6;
+    --e50:#ecfdf5;--e100:#d1fae5;--e200:#a7f3d0;--e600:#059669;--e700:#047857;
+    --a50:#fffbeb;--a100:#fef3c7;--a200:#fde68a;--a500:#f59e0b;--a600:#d97706;--a700:#b45309;--a900:#78350f;
+    --r50:#fff1f2;--r200:#fecdd3;--r600:#e11d48;--i500:#6366f1;--sky100:#e0f2fe;--sky800:#075985;
+    --hr:56px; /* px per hour in the grid */
+  }
+  *{box-sizing:border-box}
+  html,body{height:100%}
+  body{margin:0;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Inter,sans-serif;font-size:12px;color:var(--s900);display:flex;flex-direction:column;background:#fff;overflow:hidden}
+  button,input,select,textarea{font:inherit;color:inherit}
+  button{cursor:pointer}
+  .ic{width:14px;height:14px;stroke:currentColor;fill:none;stroke-width:2;stroke-linecap:round;stroke-linejoin:round;flex-shrink:0}
+  .ic.sm{width:12px;height:12px}.ic.lg{width:16px;height:16px}
+  .sp{flex:1}
+  .mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace}
+
+  /* ---------- mock chrome (not part of the app) ---------- */
+  #vbar{display:flex;gap:8px;align-items:center;justify-content:center;padding:5px;background:#0b1220;color:#94a3b8;flex-shrink:0;font-size:11px}
+  .seg{display:inline-flex;border:1px solid var(--s300);border-radius:8px;overflow:hidden}
+  .seg button{border:0;background:#fff;padding:4px 10px;color:var(--s600);font-weight:500}
+  .seg button.on{background:var(--s900);color:#fff}
+  #vbar .seg{border-color:#334155}#vbar .seg button{background:#1e293b;color:#cbd5e1}#vbar .seg button.on{background:#fff;color:var(--s900)}
+  .newtag{display:inline-block;font-size:9px;font-weight:700;letter-spacing:.04em;background:var(--a500);color:#fff;border-radius:4px;padding:0 4px;margin-left:4px;vertical-align:1px}
+  #vbar .legend{margin-left:14px;color:#cbd5e1}
+  #app{flex:1;display:flex;flex-direction:column;min-height:0;position:relative;background:#fff}
+
+  /* ---------- header (h-11) ---------- */
+  header{height:44px;flex-shrink:0;background:#fff;border-bottom:1px solid var(--s200);padding:0 12px;display:flex;align-items:center;gap:8px;z-index:50}
+  .brand{display:flex;align-items:center;gap:8px;padding-right:10px;border-right:1px solid var(--s200)}
+  .brand-i{width:24px;height:24px;border-radius:7px;background:linear-gradient(135deg,#4f46e5,#2563eb);display:grid;place-items:center;color:#fff}
+  .brand b{font-size:14px;letter-spacing:-.01em}
+  .hbtn{display:inline-flex;align-items:center;gap:5px;height:28px;padding:0 10px;border-radius:8px;border:1px solid var(--s300);background:#fff;color:var(--s700);font-weight:500;white-space:nowrap}
+  .hbtn:hover{border-color:var(--b500);color:var(--b700)}
+  .hbtn.on{background:var(--b600);border-color:var(--b600);color:#fff}
+  .hbtn select{border:0;background:transparent;font-weight:500;outline:0}
+  .ver{font-size:10px;font-weight:600;color:var(--s500);background:var(--s100);border-radius:5px;padding:0 4px}
+  .mcp{display:inline-flex;align-items:center;gap:6px;height:28px;padding:0 10px;border-radius:8px;background:var(--s900);color:#fff;font-weight:600}
+  .mcp i{width:7px;height:7px;border-radius:50%;background:#34d399}
+  /* NEW: todo badge */
+  .tbadge{min-width:16px;height:16px;border-radius:999px;background:var(--a100);color:var(--a700);font-size:10px;font-weight:700;display:inline-grid;place-items:center;padding:0 5px;border:1px solid var(--a200)}
+  .hbtn.on .tbadge{background:#fff;color:var(--b700);border-color:#fff}
+
+  /* ---------- toolbar ---------- */
+  .toolbar{height:40px;flex-shrink:0;background:var(--s50);border-bottom:1px solid var(--s200);padding:0 12px;display:flex;align-items:center;gap:8px}
+  .tbtn{display:inline-flex;align-items:center;gap:5px;height:28px;padding:0 10px;border-radius:8px;border:1px solid var(--s300);background:#fff;color:var(--s700);font-weight:500;white-space:nowrap}
+  .splitb{display:inline-flex}
+  .splitb .a{background:var(--b600);color:#fff;border:0;border-radius:8px 0 0 8px;height:28px;padding:0 12px;display:inline-flex;align-items:center;gap:5px;font-weight:500}
+  .splitb .b{background:var(--b600);color:#fff;border:0;border-left:1px solid #ffffff55;border-radius:0 8px 8px 0;height:28px;width:26px;display:grid;place-items:center}
+  .splitb .a,.drawer-h b,.pane-h h2,.chip-g,.chip-s,.hbtn,.tbtn{white-space:nowrap}
+  .pane-h h2{overflow:hidden;text-overflow:ellipsis;min-width:0}
+  .hint-r{color:var(--s500);font-size:11px;white-space:nowrap}
+
+  /* ---------- main split ---------- */
+  main{flex:1;display:flex;min-height:0;position:relative}
+  .left{width:60%;display:flex;flex-direction:column;min-width:0;position:relative;background:#fff}
+  .divider{width:1px;background:var(--s200);flex-shrink:0}
+  .right{flex:1;display:flex;flex-direction:column;min-width:0;background:#fff}
+  .pane-h{display:flex;align-items:center;gap:8px;padding:8px 12px;flex-shrink:0}
+  .pane-h h2{margin:0;font-size:14px;font-weight:600}
+  .chip-s{display:inline-flex;align-items:center;gap:4px;font-size:11px;font-weight:500;color:var(--s600);background:var(--s100);border:1px solid var(--s200);border-radius:6px;padding:2px 7px}
+  .chip-g{display:inline-flex;font-size:11px;font-weight:600;color:var(--e700);background:var(--e50);border:1px solid var(--e200);border-radius:999px;padding:2px 8px}
+  .zoomb{display:inline-flex;align-items:center;border:1px solid var(--s300);border-radius:8px;overflow:hidden;height:26px}
+  .zoomb button{border:0;background:#fff;width:24px;height:100%}.zoomb span{padding:0 6px;font-weight:600}
+  .sel{height:26px;border:1px solid var(--s300);border-radius:8px;padding:0 8px;background:#fff;display:inline-flex;align-items:center;gap:5px}
+
+  /* schedule grid */
+  .grid-wrap{flex:1;overflow:auto;position:relative;border-top:1px solid var(--s200)}
+  .grid{display:grid;grid-template-columns:48px repeat(3,minmax(190px,1fr));min-width:100%;position:relative}
+  .g-head{position:sticky;top:0;z-index:5;background:var(--s50);border-bottom:1px solid var(--s200);padding:8px 10px;border-left:1px solid var(--s200);display:flex;justify-content:space-between;align-items:flex-start;gap:4px}
+  .g-head.first{border-left:0;color:var(--s500);font-weight:600}
+  .g-head b{font-size:12px}
+  .daychip{border:1px solid var(--s300);background:#fff;border-radius:6px;font-size:11px;padding:0 6px;margin-left:5px;font-weight:500}
+  .g-head small{display:block;color:var(--s500);font-size:11px;margin-top:3px}
+  .gutter{position:relative;height:calc(var(--hr)*14)}
+  .gutter div{position:absolute;right:6px;font-family:ui-monospace,Menlo,monospace;font-size:10.5px;color:var(--s400);transform:translateY(-6px)}
+  .col{position:relative;height:calc(var(--hr)*14);border-left:1px solid var(--s200);
+    background-image:repeating-linear-gradient(to bottom,var(--s200) 0,var(--s200) 1px,transparent 1px,transparent var(--hr)),repeating-linear-gradient(to bottom,transparent 0,transparent calc(var(--hr)/2 - 1px),#eef2f7 calc(var(--hr)/2 - 1px),#eef2f7 calc(var(--hr)/2))}
+  .blk{position:absolute;left:5px;right:5px;background:#fff;border:1px solid var(--s200);border-left:4px solid var(--c,var(--b600));border-radius:9px;padding:5px 8px;cursor:pointer;overflow:hidden;box-shadow:0 1px 2px #0f172a0d}
+  .blk:hover{border-color:var(--c,var(--b600))}
+  .blk.selected{border-color:#10b981;border-left-color:var(--c);box-shadow:0 0 0 3px #10b98133}
+  .blk .t{font-weight:600;font-size:12px;line-height:1.25;padding-right:14px}
+  .blk .tm{font-family:ui-monospace,Menlo,monospace;color:var(--s500);font-size:11px;margin-top:2px}
+  .blk .x{position:absolute;top:4px;right:6px;color:var(--s400);border:0;background:none;padding:0}
+  /* NEW: per-block todo chip */
+  .tchip{position:absolute;right:6px;bottom:5px;display:inline-flex;align-items:center;gap:3px;font-size:10px;font-weight:700;border-radius:999px;padding:1px 7px 1px 5px;background:var(--a50);color:var(--a700);border:1px solid var(--a200)}
+  .tchip.done{background:var(--e50);color:var(--e700);border-color:var(--e200)}
+
+  /* bottom edit drawer (EditPanel) */
+  .drawer{flex-shrink:0;background:#fff;border-top:1px solid var(--s200);display:flex;flex-direction:column;box-shadow:0 -4px 12px #0f172a10;z-index:10}
+  .drawer .grab{height:9px;background:var(--s50);border-bottom:1px solid var(--s100);display:grid;place-items:center}
+  .drawer .grab i{width:40px;height:3px;border-radius:9px;background:var(--s300)}
+  .drawer-h{display:flex;align-items:center;gap:8px;padding:8px 12px;font-size:12px;color:var(--s500)}
+  .drawer-h b{color:var(--s900);font-weight:600}
+  .drawer-h .dot{width:8px;height:8px;border-radius:50%;background:var(--s400)}
+  .drawer-h .dot.on{background:var(--b600)}
+  .drawer-b{display:none;overflow:auto;padding:0 12px 12px;height:272px}
+  .drawer.open .drawer-b{display:block}
+  .drawer.open{box-shadow:0 -6px 18px #0f172a1f}
+  .form-grid{display:grid;grid-template-columns:1.1fr 1fr 1fr;gap:10px}
+  .form-grid2{display:grid;grid-template-columns:1.4fr 1fr;gap:10px;margin-top:10px}
+  label.l{display:block;color:var(--s500);margin-bottom:3px}
+  .in{width:100%;padding:6px 9px;border-radius:8px;border:1px solid var(--s300);background:#fff;font-size:12px}
+  .row{display:flex;gap:6px;align-items:center}
+  .btn{display:inline-flex;align-items:center;gap:5px;padding:6px 11px;border-radius:8px;border:1px solid var(--s300);background:var(--s100);color:var(--s700);font-weight:500;font-size:12px}
+  .btn:hover{background:var(--s200)}
+  .btn.pri{background:var(--b600);border-color:var(--b600);color:#fff}.btn.pri:hover{background:var(--b700)}
+  .btn.danger{background:#fff;border-color:var(--r200);color:var(--r600)}.btn.danger:hover{background:var(--r50)}
+  .ib{border:0;background:transparent;color:var(--s400);padding:3px;border-radius:6px;display:inline-grid;place-items:center}
+  .ib:hover{background:var(--s100);color:var(--s700)}
+  .link{display:inline-flex;align-items:center;gap:3px;background:var(--b50);color:var(--b700);border-radius:6px;padding:1px 7px;border:0;font-size:11px;font-weight:500;max-width:100%}
+  .link:hover{background:var(--b100)}
+  .link.none{background:var(--s100);color:var(--s500);cursor:default}
+
+  /* NEW: todo section inside the editor */
+  .sec{margin-top:12px;border:1px solid var(--a200);background:#fffdf5;border-radius:10px}
+  .sec-h{display:flex;align-items:center;gap:6px;padding:7px 10px;border-bottom:1px solid #fef3c7;font-weight:600;font-size:12px}
+  .sec-b{padding:4px 6px 8px}
+  .sec.plain{border-color:var(--s200);background:#fff}
+  .sec.plain .sec-h{border-bottom-color:var(--s100)}
+
+  /* NEW: todo rows */
+  .todo{display:flex;gap:8px;align-items:flex-start;padding:6px 6px;border-radius:8px}
+  .todo:hover{background:#fff8e1}
+  .cb{width:16px;height:16px;border-radius:5px;border:1.5px solid var(--s400);background:#fff;flex-shrink:0;margin-top:1px;display:grid;place-items:center;padding:0}
+  .cb:hover{border-color:var(--b600)}
+  .cb svg{width:11px;height:11px;stroke:#fff;fill:none;stroke-width:3;stroke-linecap:round;stroke-linejoin:round;opacity:0}
+  .todo.done .cb{background:var(--e600);border-color:var(--e600)}.todo.done .cb svg{opacity:1}
+  .todo .tx{flex:1;min-width:0}
+  .todo .ttl{line-height:1.35}
+  .todo.done .ttl{text-decoration:line-through;color:var(--s400)}
+  .meta{display:flex;flex-wrap:wrap;gap:6px;margin-top:3px;font-size:11px;color:var(--s500);align-items:center}
+  .tact{display:flex;gap:1px;opacity:0}.todo:hover .tact{opacity:1}
+  .by-agent{display:inline-flex;align-items:center;gap:3px;padding:0 6px;border-radius:6px;background:var(--v100);color:var(--v800);font-weight:600;font-size:10.5px}
+  .by-user{display:inline-flex;align-items:center;gap:3px;padding:0 6px;border-radius:6px;background:var(--sky100);color:var(--sky800);font-weight:600;font-size:10.5px}
+  .empty{padding:12px;text-align:center;color:var(--s400)}
+  .add{display:flex;gap:6px;padding:6px 6px 0}
+
+  /* NEW: reorder (drag handle) + inline edit */
+  .rows{position:relative}
+  .todo{position:relative}
+  .grip{width:14px;height:22px;display:grid;place-items:center;color:var(--s300);cursor:grab;touch-action:none;border:0;background:none;padding:0;margin:0 -2px 0 -4px;opacity:.6;flex-shrink:0;border-radius:4px}
+  .grip:hover{color:var(--s500)}
+  .todo:hover .grip,.todo.dragging .grip,.grip:focus-visible{opacity:1}
+  .todo.dragging{z-index:30;background:#fff;box-shadow:0 10px 24px #0f172a40;outline:1px solid var(--s200);cursor:grabbing;transition:none}
+  .todo.drop-before::before,.todo.drop-after::after{content:"";position:absolute;left:6px;right:6px;height:2px;border-radius:2px;background:var(--b600);box-shadow:0 0 0 2px #2563eb22;pointer-events:none}
+  .todo.drop-before::before{top:-1px}.todo.drop-after::after{bottom:-1px}
+  body.dnd{user-select:none;-webkit-user-select:none;cursor:grabbing}
+  .todo.flash{animation:flash 1.6s ease-out}
+  @keyframes flash{0%{background:var(--v100)}100%{background:transparent}}
+  .todo.editing{background:#fff;outline:1px solid var(--b100);padding:8px}
+  body.phone .grip{opacity:1;width:24px;height:30px;color:var(--s400)}
+  body.phone .grip .ic{width:18px;height:18px}
+  /* NEW: project todo overlay (same card shell as History overlay) */
+  .overlay{position:absolute;inset:0;background:#0f172a33;display:none;z-index:60;justify-content:flex-end;padding:10px}
+  .overlay.open{display:flex}
+  .card{width:440px;max-width:100%;background:#fff;border:1px solid var(--s200);border-radius:14px;box-shadow:0 20px 40px #0f172a33;display:flex;flex-direction:column;min-height:0}
+  .card-h{padding:10px 14px;border-bottom:1px solid var(--s200);display:flex;align-items:center;gap:8px}
+  .card-h h3{margin:0;font-size:14px;font-weight:600;line-height:1.2}
+  .card-h p{margin:0;font-size:11px;color:var(--s500)}
+  .progress{height:6px;background:var(--s200);border-radius:99px;overflow:hidden}
+  .progress i{display:block;height:100%;background:var(--e600);transition:width .2s}
+  .scroll{overflow:auto;flex:1;padding:8px 12px}
+  .grp{margin-bottom:8px}
+  .grp-h{display:flex;align-items:center;gap:6px;padding:4px 6px;font-weight:600;color:var(--s600);font-size:11px;position:sticky;top:-8px;background:#fff}
+  .grp-h .cnt{color:var(--s400);font-weight:500}
+  .dotc{width:8px;height:8px;border-radius:50%;flex-shrink:0}
+
+  /* map */
+  .map{flex:1;position:relative;background:#ece7dc;overflow:hidden}
+  .map svg.bg{position:absolute;inset:0;width:100%;height:100%}
+  .mc{position:absolute;display:flex;background:#fff;border:1px solid var(--s300);border-radius:8px;box-shadow:0 1px 4px #0002;overflow:hidden}
+  .mc button{border:0;background:#fff;height:28px;min-width:28px;padding:0 9px;font-weight:600;color:var(--s600)}
+  .mc button+button{border-left:1px solid var(--s200)}
+  .mc button.on{background:#16a34a;color:#fff}
+  .mc.v{flex-direction:column}.mc.v button+button{border-left:0;border-top:1px solid var(--s200)}
+  .pin{position:absolute;width:22px;height:22px;border-radius:50% 50% 50% 0;transform:rotate(-45deg);background:#16a34a;border:2px solid #fff;box-shadow:0 1px 4px #0005;cursor:pointer}
+  .pin span{position:absolute;inset:0;transform:rotate(45deg);color:#fff;font-size:10px;font-weight:700;display:grid;place-items:center}
+  .pin.dim{background:#64748b}
+  .pin .td{position:absolute;right:-8px;top:-8px;transform:rotate(45deg);background:var(--a500);color:#fff;border-radius:999px;font-size:9px;min-width:14px;height:14px;display:grid;place-items:center;border:1.5px solid #fff;font-weight:700}
+  .drawbtn{position:absolute;right:12px;bottom:12px;display:inline-flex;align-items:center;gap:5px;background:#fff;border:1px solid var(--s300);border-radius:8px;padding:6px 11px;font-weight:500;box-shadow:0 1px 4px #0002}
+  .mapfoot{flex-shrink:0;border-top:1px solid var(--s200);padding:6px 12px;display:flex;align-items:center;gap:8px;color:var(--s500);background:#fff}
+  .mapfoot .chipx{display:inline-flex;align-items:center;gap:4px;border:1px solid var(--s300);border-radius:999px;padding:2px 8px;color:var(--s700);font-weight:500}
+
+  .toast{position:absolute;bottom:56px;left:50%;transform:translateX(-50%);background:var(--s900);color:#fff;padding:7px 12px;border-radius:8px;display:none;z-index:80;gap:12px;align-items:center;white-space:nowrap}
+  .toast.show{display:flex}.toast button{background:none;border:0;color:#93c5fd;font-weight:600;padding:0}
+
+  /* ---------- PHONE ---------- */
+  .m-only{display:none}
+  body.phone{background:#cbd5e1;overflow:auto}
+  body.phone #app{flex:none;align-self:center;width:390px;height:min(800px,calc(100vh - 80px));margin:12px 0;border:10px solid #0f172a;border-radius:38px;overflow:hidden;box-shadow:0 12px 40px #0004}
+  body.phone .m-only{display:flex}
+  body.phone .d-only,body.phone .brand,body.phone .toolbar,body.phone .hint-r{display:none!important}
+  body.phone header{padding:0 10px}
+  body.phone header .hbtn.proj{display:none}
+  body.phone main{flex-direction:column}
+  body.phone .left{width:100%;flex:1;min-height:0;position:static}
+  body.phone .right{overflow:hidden}
+  body.phone .daychip{display:none}
+  body.phone .pane-h.sched .sel{display:none}
+  body.phone .grid-wrap{min-height:0}
+  body.phone .divider{display:none}
+  body.phone .right{flex:none;height:34%;border-top:1px solid var(--s200)}
+  body.phone .right .pane-h{padding:6px 12px}
+  body.phone .grid{grid-template-columns:40px repeat(3,minmax(150px,1fr))}
+  body.phone .pane-h.sched{padding:6px 10px;flex-wrap:wrap}
+  body.phone .drawer.open{position:absolute;left:0;right:0;bottom:0;top:30px;z-index:30;border-radius:14px 14px 0 0}
+  body.phone .drawer.open .drawer-b{height:auto;flex:1}
+  body.phone .form-grid,body.phone .form-grid2{grid-template-columns:1fr 1fr}
+  body.phone .form-grid>:first-child{grid-column:1/-1}
+  body.phone .overlay{padding:0;align-items:flex-end;z-index:70}
+  body.phone .card{width:100%;height:92%;border-radius:16px 16px 0 0}
+  body.phone .tact{opacity:1}
+  body.phone .cb{width:20px;height:20px}
+  body.phone .todo{padding:9px 6px}
+  body.phone .in{font-size:14px;padding:8px 10px}
+  body.phone .toast{bottom:14px;width:calc(100% - 20px);justify-content:space-between}
+  body.phone .mapfoot{display:none}
+  @keyframes slideUp{from{transform:translateY(100%)}to{transform:translateY(0)}}
+  @keyframes slideDown{from{transform:translateY(0)}to{transform:translateY(100%)}}
+  @keyframes fadeIn{from{opacity:0}to{opacity:1}}
+  @keyframes fadeOut{from{opacity:1}to{opacity:0}}
+  body.phone .overlay.open{animation:fadeIn .25s ease-out}
+  body.phone .overlay.open .card{animation:slideUp .3s cubic-bezier(.2,.8,.2,1)}
+  body.phone .overlay.open.closing{animation:fadeOut .22s ease-in forwards}
+  body.phone .overlay.open.closing .card{animation:slideDown .22s ease-in forwards}
+  body.phone .drawer.open{animation:slideUp .3s cubic-bezier(.2,.8,.2,1)}
+  .home-ind{display:none}
+  body.phone .home-ind{display:block;position:absolute;bottom:4px;left:50%;width:110px;height:4px;margin-left:-55px;border-radius:9px;background:#0f172a;z-index:90;pointer-events:none}
+</style>
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute"><defs>
+  <symbol id="i-check" viewBox="0 0 24 24"><path d="M4 12l5 5L20 6"/></symbol>
+  <symbol id="i-list" viewBox="0 0 24 24"><path d="M9 6h11M9 12h11M9 18h11"/><path d="M3.5 6l1 1 2-2M3.5 12l1 1 2-2M3.5 18l1 1 2-2"/></symbol>
+  <symbol id="i-sq" viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="4"/></symbol>
+  <symbol id="i-x" viewBox="0 0 24 24"><path d="M18 6L6 18M6 6l12 12"/></symbol>
+  <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+  <symbol id="i-pin" viewBox="0 0 24 24"><path d="M12 21s7-6.2 7-11a7 7 0 10-14 0c0 4.8 7 11 7 11z"/><circle cx="12" cy="10" r="2.5"/></symbol>
+  <symbol id="i-trash" viewBox="0 0 24 24"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3"/></symbol>
+  <symbol id="i-link" viewBox="0 0 24 24"><path d="M10 14a4 4 0 005.7 0l3-3a4 4 0 00-5.7-5.7l-1 1M14 10a4 4 0 00-5.7 0l-3 3a4 4 0 005.7 5.7l1-1"/></symbol>
+  <symbol id="i-bot" viewBox="0 0 24 24"><rect x="4" y="8" width="16" height="11" rx="3"/><path d="M12 4v4M9 13h.01M15 13h.01"/></symbol>
+  <symbol id="i-user" viewBox="0 0 24 24"><circle cx="12" cy="8" r="4"/><path d="M4 21c0-4 4-6 8-6s8 2 8 6"/></symbol>
+  <symbol id="i-edit" viewBox="0 0 24 24"><path d="M4 20h4L19 9l-4-4L4 16v4z"/></symbol>
+  <symbol id="i-chev" viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></symbol>
+  <symbol id="i-chevu" viewBox="0 0 24 24"><path d="M6 15l6-6 6 6"/></symbol>
+  <symbol id="i-hist" viewBox="0 0 24 24"><path d="M3 12a9 9 0 109-9 9 9 0 00-7 3.5M3 4v4h4M12 8v5l3 2"/></symbol>
+  <symbol id="i-gear" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19 12a7 7 0 00-.1-1.2l2-1.5-2-3.5-2.4 1a7 7 0 00-2-1.2L14 3h-4l-.5 2.6a7 7 0 00-2 1.2l-2.4-1-2 3.5 2 1.5A7 7 0 005 12c0 .4 0 .8.1 1.2l-2 1.5 2 3.5 2.4-1a7 7 0 002 1.2L10 21h4l.5-2.6a7 7 0 002-1.2l2.4 1 2-3.5-2-1.5c.1-.4.1-.8.1-1.2z"/></symbol>
+  <symbol id="i-undo" viewBox="0 0 24 24"><path d="M9 14L4 9l5-5M4 9h10a6 6 0 010 12h-3"/></symbol>
+  <symbol id="i-layers" viewBox="0 0 24 24"><path d="M12 3l9 5-9 5-9-5 9-5zM3 13l9 5 9-5"/></symbol>
+  <symbol id="i-cal" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="16" rx="2"/><path d="M3 10h18M8 3v4M16 3v4"/></symbol>
+  <symbol id="i-pen" viewBox="0 0 24 24"><path d="M4 20h4L19 9l-4-4L4 16v4z"/></symbol>
+  <symbol id="i-grip" viewBox="0 0 24 24"><g stroke="none" fill="currentColor"><circle cx="9" cy="5.5" r="1.6"/><circle cx="15" cy="5.5" r="1.6"/><circle cx="9" cy="12" r="1.6"/><circle cx="15" cy="12" r="1.6"/><circle cx="9" cy="18.5" r="1.6"/><circle cx="15" cy="18.5" r="1.6"/></g></symbol>
+  <symbol id="i-globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 010 18M12 3a14 14 0 000 18"/></symbol>
+</defs></svg>
+
+<!-- mock chrome -->
+<div id="vbar">
+  <span>Preview as</span>
+  <div class="seg" id="seg-v"><button data-v="desktop" class="on" onclick="setV('desktop')">Desktop</button><button data-v="phone" onclick="setV('phone')">Phone</button></div>
+  <span class="legend">Items tagged <span class="newtag">NEW</span> are the todo feature; everything else is the app today. Drag the ⋮⋮ handle (or focus it and use ↑/↓) to reorder.</span>
+  <button class="seg-btn" onclick="simAgent()" style="margin-left:12px;background:#1e293b;color:#cbd5e1;border:1px solid #334155;border-radius:8px;padding:3px 9px">Simulate Claude edit</button>
+</div>
+
+<div id="app">
+  <header>
+    <div class="brand"><div class="brand-i"><svg class="ic sm"><use href="#i-pin"/></svg></div><b>TripCanvas</b></div>
+    <!-- phone-only collapsed bar -->
+    <div class="m-only" style="align-items:center;gap:8px;flex:1;min-width:0">
+      <div class="brand-i"><svg class="ic sm"><use href="#i-pin"/></svg></div><b style="font-size:14px">Untitled Trip</b><span class="sp"></span>
+      <button class="hbtn" onclick="openPanel()" style="position:relative"><svg class="ic"><use href="#i-list"/></svg><span class="tbadge hdr-badge">0</span></button>
+      <button class="hbtn" style="width:28px;padding:0;justify-content:center"><svg class="ic"><use href="#i-chev"/></svg></button>
+    </div>
+    <div class="d-only hbtn proj" style="padding:0 4px 0 10px"><select><option>Untitled Trip</option></select></div>
+    <button class="d-only hbtn"><svg class="ic"><use href="#i-plus"/></svg>New</button>
+    <button class="d-only hbtn"><svg class="ic"><use href="#i-gear"/></svg>Settings</button>
+    <button class="d-only hbtn"><svg class="ic"><use href="#i-hist"/></svg>History <span class="ver">v7</span></button>
+    <!-- NEW -->
+    <button class="d-only hbtn" id="btn-todos" onclick="openPanel()"><svg class="ic"><use href="#i-list"/></svg>Todos <span class="tbadge hdr-badge">0</span><span class="newtag">NEW</span></button>
+    <span class="sp d-only"></span>
+    <span class="d-only mcp"><i></i>MCP</span>
+  </header>
+
+  <div class="toolbar">
+    <span class="splitb"><button class="a"><svg class="ic"><use href="#i-plus"/></svg>Activity Block</button><button class="b"><svg class="ic sm"><use href="#i-chev"/></svg></button></span>
+    <button class="tbtn"><svg class="ic"><use href="#i-cal"/></svg>Add Day</button>
+    <button class="tbtn" style="padding:0 8px"><svg class="ic"><use href="#i-undo"/></svg>Undo</button>
+    <button class="tbtn"><svg class="ic"><use href="#i-layers"/></svg>Multi-Select Order: OFF</button>
+    <span class="sp"></span><span class="hint-r">Shift/Cmd+Click blocks to build ordered map route</span>
+  </div>
+
+  <main>
+    <section class="left">
+      <div class="pane-h sched">
+        <h2>Untitled Trip</h2><span class="chip-s">Home: PST</span><span class="sp"></span>
+        <span class="sel"><svg class="ic"><use href="#i-globe"/></svg>Los Angeles (Americ…</span>
+        <span class="zoomb"><button>−</button><span>90%</span><button>+</button></span>
+      </div>
+      <div class="grid-wrap" id="gridwrap"><div class="grid" id="grid"></div></div>
+
+      <!-- Bottom edit drawer (existing EditPanel) with NEW "Todos" section -->
+      <div class="drawer" id="drawer">
+        <div class="grab"><i></i></div>
+        <div class="drawer-h">
+          <span class="dot" id="dr-dot"></span><b>Edit Activity Block</b><span>·</span><span id="dr-sub" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis">Click a block, hotel, or time slot to edit</span>
+          <span class="sp"></span>
+          <button class="ib" id="dr-tog" onclick="toggleDrawer()" style="border:1px solid var(--s300);width:26px;height:26px"><svg class="ic"><use href="#i-chevu"/></svg></button>
+        </div>
+        <div class="drawer-b" id="drawer-b">
+          <div class="form-grid">
+            <div><label class="l">Main Topic</label><input class="in" id="f-topic" readonly></div>
+            <div><label class="l">Start (PST)</label><div class="row"><input class="in" id="f-sd" readonly><input class="in" id="f-st" readonly></div></div>
+            <div><label class="l">End (PST)</label><div class="row"><input class="in" id="f-ed" readonly><input class="in" id="f-et" readonly></div></div>
+          </div>
+          <div class="form-grid2">
+            <div><label class="l">Location</label><div class="row"><input class="in" id="f-loc" readonly><button class="btn"><svg class="ic sm"><use href="#i-pin"/></svg>Locate</button></div></div>
+            <div><label class="l">Category</label><select class="in" id="f-cat"><option>Sightseeing</option><option>Food &amp; Dining</option></select></div>
+          </div>
+          <div style="margin-top:10px"><label class="l">Notes &amp; Agent Details</label><textarea class="in" rows="2" placeholder="Opening hours, ticket notes, tips..."></textarea></div>
+
+          <!-- NEW: todos related to this block -->
+          <div class="sec">
+            <div class="sec-h"><svg class="ic" style="color:var(--a600)"><use href="#i-list"/></svg>Todos for this block <span class="tbadge" id="d-badge">0</span><span class="newtag">NEW</span><span class="sp"></span>
+              <button class="link" onclick="openPanel()">View all in project →</button></div>
+            <div class="sec-b">
+              <div id="d-todos" class="rows"></div>
+              <div class="add"><input class="in" id="d-new" placeholder="Add a todo for this block…" onkeydown="if(event.key==='Enter')addTodo('d-new',currentBlock)"><button class="btn pri" onclick="addTodo('d-new',currentBlock)">Add</button></div>
+            </div>
+          </div>
+
+          <div class="row" style="margin-top:12px;flex-wrap:wrap">
+            <button class="btn pri">Save Changes</button><button class="btn">Map #1</button><button class="btn">Transition After</button><button class="btn">Block History</button>
+            <span class="sp"></span><button class="btn danger"><svg class="ic sm"><use href="#i-trash"/></svg>Delete</button>
+          </div>
+          <div class="sec plain"><div class="sec-h">Places here<span class="sp"></span><button class="btn" style="padding:2px 8px">Add place</button></div><div class="sec-b"><div class="empty">No places yet — add stores, restaurants or things to do at this stop.</div></div></div>
+        </div>
+      </div>
+
+      <!-- NEW: project-level todo overlay (same card shell as the History overlay) -->
+      <div class="overlay" id="overlay" onclick="if(event.target===this)closePanel()">
+        <div class="card">
+          <div class="card-h">
+            <svg class="ic lg" style="color:var(--a600)"><use href="#i-list"/></svg>
+            <div><h3>Todos <span class="newtag">NEW</span></h3><p>Project-wide or linked to a block · drag ⋮⋮ to reorder</p></div><span class="sp"></span>
+            <button class="ib" onclick="closePanel()"><svg class="ic lg"><use href="#i-x"/></svg></button>
+          </div>
+          <div style="padding:10px 14px;border-bottom:1px solid var(--s100)">
+            <div class="row" style="justify-content:space-between;margin-bottom:5px"><b id="p-sum"></b><span id="p-pct" style="color:var(--s500)"></span></div>
+            <div class="progress"><i id="p-bar"></i></div>
+            <div class="row" style="margin-top:10px;flex-wrap:wrap">
+              <div class="seg" id="seg-f"><button data-v="open" class="on" onclick="setF('open')">Open</button><button data-v="done" onclick="setF('done')">Done</button><button data-v="all" onclick="setF('all')">All</button></div>
+              <span class="sp"></span>
+              <span style="color:var(--s500)">Group by</span>
+              <select class="in" style="width:auto;padding:4px 8px" id="grp" onchange="render()"><option value="block">Block</option><option value="day">Day</option><option value="none">None</option></select>
+            </div>
+          </div>
+          <div class="scroll" id="p-list"></div>
+          <div style="padding:10px 14px;border-top:1px solid var(--s200);background:var(--s50);border-radius:0 0 14px 14px">
+            <div class="row" style="margin-bottom:6px"><input class="in" id="p-new" placeholder="Add a todo…" onkeydown="if(event.key==='Enter')addTodo('p-new',$('p-link').value||null)"><button class="btn pri" onclick="addTodo('p-new',$('p-link').value||null)">Add</button></div>
+            <div class="row"><svg class="ic" style="color:var(--s500)"><use href="#i-link"/></svg><span style="color:var(--s500)">Link to block</span><select class="in" id="p-link" style="flex:1"></select></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <div class="divider"></div>
+
+    <section class="right">
+      <div class="pane-h"><h2 id="m-title">Ordered Visit Map</h2><span class="chip-g" id="m-sel">0 selected</span><span class="sp"></span>
+        <div class="seg"><button>S</button><button>M</button><button>L</button></div>
+        <span class="hbtn" style="height:26px;background:var(--b600);color:#fff;border-color:var(--b600)">Google Maps ↗</span></div>
+      <div class="map" id="map">
+        <svg class="bg" preserveAspectRatio="none" viewBox="0 0 400 300">
+          <rect width="400" height="300" fill="#ece7dc"/>
+          <path d="M0 210 C90 180 150 240 260 200 S360 120 400 130 L400 300 L0 300Z" fill="#bcd3e6" opacity=".55"/>
+          <g stroke="#fff" stroke-width="5" fill="none" opacity=".95"><path d="M0 90 L400 60"/><path d="M120 0 L170 300"/><path d="M0 170 L400 150"/><path d="M280 0 L240 300"/></g>
+          <g stroke="#f2b66a" stroke-width="3" fill="none"><path d="M0 130 C120 120 200 140 400 100"/><path d="M60 0 C90 100 70 200 100 300"/></g>
+          <g stroke="#fff" stroke-width="2" fill="none"><path d="M0 40 L400 20"/><path d="M0 250 L400 240"/><path d="M340 0 L360 300"/><path d="M200 0 L215 300"/></g>
+        </svg>
+        <div class="mc" style="left:12px;top:12px"><button style="font-weight:500;color:var(--s500)">Day</button><button class="on">1</button><button>2</button><button>3</button></div>
+        <div class="mc v" style="right:12px;top:12px"><button>+</button><button>−</button><button>⤢</button><button>↺</button></div>
+        <button class="drawbtn"><svg class="ic"><use href="#i-pen"/></svg>Draw</button>
+      </div>
+      <div class="mapfoot"><span class="chipx" id="m-chip" style="display:none"></span><span class="sp"></span><span style="font-size:11px">Reverse</span><span style="font-size:11px">Clear</span></div>
+    </section>
+  </main>
+
+  <div class="toast" id="toast"><span id="toast-t"></span><button onclick="undo()">Undo</button></div>
+  <div class="home-ind"></div>
+</div>
+
+<script>
+const C={sightseeing:'#2563eb',food:'#d97706',activity:'#7c3aed',hotel:'#e11d48'};
+const DAYS=[{n:1,label:'Sat, Dec 5',iso:'2026-12-05'},{n:2,label:'Sun, Dec 6',iso:'2026-12-06'},{n:3,label:'Mon, Dec 7',iso:'2026-12-07'}];
+const START_H=8;
+const blocks=[
+  {id:'b1',d:0,h:9,dur:1.5,name:'Fushimi Inari Shrine',loc:'Fushimi Ward, Kyoto',cat:'sightseeing',x:62,y:68},
+  {id:'b2',d:0,h:12,dur:1.5,name:'Nishiki Market lunch',loc:'Nakagyo Ward, Kyoto',cat:'food',x:46,y:42},
+  {id:'b3',d:0,h:15,dur:2,name:'Kiyomizu-dera',loc:'Higashiyama, Kyoto',cat:'sightseeing',x:70,y:50},
+  {id:'b4',d:1,h:9,dur:2.5,name:'Arashiyama bamboo grove',loc:'Arashiyama, Kyoto',cat:'sightseeing',x:20,y:30},
+  {id:'b5',d:1,h:18.5,dur:2,name:'Kaiseki dinner at Gion Nanba',loc:'Gion, Kyoto',cat:'food',x:58,y:36},
+  {id:'b6',d:2,h:10,dur:2,name:'Nara Park & Todai-ji',loc:'Nara',cat:'sightseeing',x:80,y:80},
+];
+let todos=[
+  {id:1,t:'Buy ICOCA card at the airport',b:null,done:false},
+  {id:2,t:'Get travel insurance',b:null,done:false},
+  {id:3,t:'Download offline maps for Kyoto',b:null,done:false,src:'agent'},
+  {id:4,t:'Notify bank about travel dates',b:null,done:true,by:'you',at:'5d ago'},
+  {id:5,t:'Start before 8:30 to beat the crowds',b:'b1',done:false},
+  {id:6,t:'Check which stalls are cash-only',b:'b2',done:false,src:'agent'},
+  {id:7,t:'Buy tickets for the Kiyomizu night illumination',b:'b3',done:true,by:'agent',at:'1h ago'},
+  {id:8,t:'Pre-book timed entry for Tenryu-ji garden',b:'b4',done:true,by:'agent',at:'2h ago'},
+  {id:9,t:'Reserve Gion Nanba — party of 2, counter seats',b:'b5',done:false,src:'agent'},
+  {id:10,t:'Confirm dietary restrictions with the restaurant',b:'b5',done:false},
+];
+let editingId=null,flashId=null;
+let nextId=11,filter='open',currentBlock=null,drawerOpen=false,lastAction=null;
+const $=id=>document.getElementById(id),bk=id=>blocks.find(b=>b.id===id);
+const ico=(n,c='')=>`<svg class="ic ${c}"><use href="#i-${n}"/></svg>`;
+const open=b=>todos.filter(t=>t.b===b&&!t.done).length;
+const fmt=h=>{const H=Math.floor(h),M=Math.round((h-H)*60);return String(H).padStart(2,'0')+':'+String(M).padStart(2,'0')};
+const blockNum=id=>blocks.findIndex(b=>b.id===id)+1;
+
+function item(t,{showLink=true}={}){
+  const b=t.b?bk(t.b):null;
+  if(editingId===t.id)return `<div class="todo editing" data-id="${t.id}"><div class="tx">
+    <input class="in e-title" value="${t.t.replace(/"/g,'&quot;')}" onkeydown="if(event.key==='Enter')saveEdit(${t.id});if(event.key==='Escape')cancelEdit()">
+    <div class="row" style="margin-top:6px">${ico('link')}<select class="in e-block">${`<option value="">Not linked (project-wide)</option>`+blocks.map(x=>`<option value="${x.id}" ${x.id===t.b?'selected':''}>${x.name}</option>`).join('')}</select></div>
+    <div class="row" style="margin-top:8px"><button class="btn pri" onclick="saveEdit(${t.id})">Save</button><button class="btn" onclick="cancelEdit()">Cancel</button></div></div></div>`;
+  return `<div class="todo ${t.done?'done':''} ${flashId===t.id?'flash':''}" data-id="${t.id}">
+    <button class="grip" title="Drag to reorder (or ↑/↓ when focused)" aria-label="Reorder" onkeydown="gripKey(event,${t.id})">${ico('grip')}</button>
+    <button class="cb" title="${t.done?'Revert to open':'Mark done'}" onclick="toggle(${t.id})"><svg><use href="#i-check"/></svg></button>
+    <div class="tx"><div class="ttl">${t.t}</div><div class="meta">
+      ${showLink?(b?`<button class="link" onclick="selectBlock('${b.id}')"><span class="dotc" style="background:${C[b.cat]}"></span>${b.name}</button>`:`<span class="link none">${ico('link','sm')}Project-wide</span>`):''}
+      ${t.done?`<span class="${t.by==='agent'?'by-agent':'by-user'}">${ico(t.by==='agent'?'bot':'user','sm')}Done by ${t.by==='agent'?'Claude':'you'}</span><span>${t.at}</span>`
+              :(t.src==='agent'?`<span class="by-agent">${ico('bot','sm')}Added by Claude</span>`:'')}
+    </div></div>
+    <div class="tact"><button class="ib" title="Edit title / change block" onclick="startEdit(${t.id})">${ico('edit')}</button><button class="ib" title="Delete" onclick="del(${t.id})">${ico('trash')}</button></div></div>`;
+}
+
+function render(){
+  const o=todos.filter(t=>!t.done).length;
+  document.querySelectorAll('.hdr-badge').forEach(e=>e.textContent=o);
+
+  // schedule grid
+  let g=`<div class="g-head first">PST</div>`+DAYS.map(d=>{const n=blocks.filter(b=>b.d===DAYS.indexOf(d)).length;
+    return `<div class="g-head"><div><b>${d.label}</b><span class="daychip">Day ${d.n}</span><small>${d.iso} · ${n} stop${n===1?"":"s"}</small></div><button class="ib">${ico('x','sm')}</button></div>`}).join('');
+  g+=`<div class="gutter">${Array.from({length:14},(_,i)=>`<div style="top:${i*56}px">${String(START_H+i).padStart(2,'0')}:00</div>`).join('')}</div>`;
+  g+=DAYS.map((d,di)=>`<div class="col">${blocks.filter(b=>b.d===di).map(b=>{
+    const all=todos.filter(t=>t.b===b.id),op=open(b.id);
+    return `<div class="blk ${currentBlock===b.id?'selected':''}" style="--c:${C[b.cat]};top:${(b.h-START_H)*56}px;height:${b.dur*56-3}px" onclick="selectBlock('${b.id}')">
+      <button class="x">${ico('x','sm')}</button><div class="t">${b.name}</div><div class="tm">${fmt(b.h)}–${fmt(b.h+b.dur)}</div>
+      ${all.length?`<span class="tchip ${op?'':'done'}" title="${op} open todo(s)">${op?ico('sq','sm')+op:ico('check','sm')+'done'}</span>`:''}</div>`}).join('')}</div>`).join('');
+  const sc=$('gridwrap').scrollTop;$('grid').innerHTML=g;$('gridwrap').scrollTop=sc;
+
+  // map pins
+  $('map').querySelectorAll('.pin').forEach(p=>p.remove());
+  blocks.forEach((b,i)=>{const p=document.createElement('div');p.className='pin '+(currentBlock&&currentBlock!==b.id?'dim':'');p.style.left=b.x+'%';p.style.top=b.y+'%';p.onclick=()=>selectBlock(b.id);
+    const op=open(b.id);p.innerHTML=`<span>${i+1}</span>${op?`<i class="td" title="${op} open todo(s)">${op}</i>`:''}`;$('map').appendChild(p)});
+  if(currentBlock){const b=bk(currentBlock);$('m-title').textContent=b.name;$('m-sel').textContent='1 selected';$('m-chip').style.display='inline-flex';$('m-chip').innerHTML=`${b.name} ${ico('x','sm')}`}
+  else{$('m-title').textContent='Ordered Visit Map';$('m-sel').textContent='0 selected';$('m-chip').style.display='none'}
+
+  // drawer
+  $('drawer').classList.toggle('open',drawerOpen&&!!currentBlock);
+  $('dr-dot').className='dot '+(currentBlock?'on':'');
+  $('dr-tog').innerHTML=ico(drawerOpen?'chev':'chevu');
+  if(currentBlock){
+    const b=bk(currentBlock),d=DAYS[b.d];
+    $('dr-sub').textContent=`${b.name} (${fmt(b.h)}–${fmt(b.h+b.dur)} PST)`;
+    $('f-topic').value=b.name;$('f-sd').value=d.iso;$('f-ed').value=d.iso;$('f-st').value=fmt(b.h);$('f-et').value=fmt(b.h+b.dur);$('f-loc').value=b.loc;$('f-cat').selectedIndex=b.cat==='food'?1:0;
+    const list=todos.filter(t=>t.b===currentBlock).sort((a,b)=>a.done-b.done);
+    $('d-badge').textContent=list.filter(t=>!t.done).length+' open';
+    $('d-todos').innerHTML=list.length?list.map(t=>item(t,{showLink:false})).join(''):`<div class="empty">No todos for this block yet.</div>`;
+  }else $('dr-sub').textContent='Click a block, hotel, or time slot to edit';
+
+  // project panel
+  const done=todos.length-o,pct=todos.length?Math.round(done/todos.length*100):0;
+  $('p-sum').textContent=`${done} of ${todos.length} done`;$('p-pct').textContent=pct+'%';$('p-bar').style.width=pct+'%';
+  const list=todos.filter(t=>filter==='all'||(filter==='done')===t.done),mode=$('grp').value;
+  const dayName=t=>t.b?`Day ${bk(t.b).d+1} · ${DAYS[bk(t.b).d].label}`:'Project-wide';
+  const groups=mode==='none'?[['',list]]
+    :mode==='day'?[['Project-wide',list.filter(t=>!t.b)],...DAYS.map((d,i)=>[`Day ${d.n} · ${d.label}`,list.filter(t=>t.b&&bk(t.b).d===i)])]
+    :[['Project-wide',list.filter(t=>!t.b)],...blocks.map(b=>[b.name,list.filter(t=>t.b===b.id),C[b.cat]])];
+  let html='';groups.forEach(([name,items,col])=>{if(!items.length)return;
+    html+=`<div class="grp">${name?`<div class="grp-h">${col?`<span class="dotc" style="background:${col}"></span>`:ico('link','sm')}${name}<span class="cnt">${items.length}</span></div>`:''}<div class="rows">${items.map(t=>item(t,{showLink:mode!=='block'})).join('')}</div></div>`});
+  $('p-list').innerHTML=html||`<div class="empty">${filter==='open'?'Nothing left to do 🎉':'Nothing here.'}</div>`;
+  $('p-link').innerHTML=`<option value="">Not linked (project-wide)</option>`+blocks.map(b=>`<option value="${b.id}">${b.name}</option>`).join('');
+  if(currentBlock)$('p-link').value=currentBlock;
+}
+function toggle(id){const t=todos.find(x=>x.id===id);t.done=!t.done;t.by='you';t.at='just now';lastAction={id,was:!t.done};toast(t.done?'Marked done':'Reverted to open');render()}
+function del(id){const i=todos.findIndex(x=>x.id===id);lastAction={restore:todos[i],i};todos.splice(i,1);toast('Todo deleted');render()}
+function undo(){if(!lastAction)return;if(lastAction.order){todos=lastAction.order;lastAction=null;$('toast').classList.remove('show');render();return}if(lastAction.restore)todos.splice(lastAction.i,0,lastAction.restore);else todos.find(x=>x.id===lastAction.id).done=lastAction.was;lastAction=null;$('toast').classList.remove('show');render()}
+let tt;function toast(m,noUndo){$('toast-t').textContent=m;$('toast').querySelector('button').style.display=noUndo?'none':'';$('toast').classList.add('show');clearTimeout(tt);tt=setTimeout(()=>$('toast').classList.remove('show'),3500)}
+function addTodo(inp,b){const v=$(inp).value.trim();if(!v)return;todos.push({id:nextId++,t:v,b:b||null,done:false});$(inp).value='';render()}
+// ---- reorder: one project-wide sequence; every list is a filtered view of it
+function moveTodo(id,targetId,after){
+  const prev=todos.slice();const it=todos.find(t=>t.id===id);
+  todos=todos.filter(t=>t.id!==id);
+  const i=todos.findIndex(t=>t.id===targetId);todos.splice(after?i+1:i,0,it);
+  if(todos.every((t,k)=>t===prev[k])){render();return}
+  lastAction={order:prev};toast('Reordered');render();
+}
+function gripKey(e,id){
+  if(e.key!=='ArrowUp'&&e.key!=='ArrowDown')return;e.preventDefault();
+  const row=e.target.closest('.todo'),sib=[...row.parentElement.querySelectorAll('.todo')],i=sib.indexOf(row),j=i+(e.key==='ArrowUp'?-1:1);
+  if(j<0||j>=sib.length)return;moveTodo(id,+sib[j].dataset.id,e.key==='ArrowDown');
+  requestAnimationFrame(()=>{const g=document.querySelector(`.todo[data-id="${id}"] .grip`);g&&g.focus()});
+}
+let drag=null;
+document.addEventListener('pointerdown',e=>{
+  const g=e.target.closest&&e.target.closest('.grip');if(!g)return;e.preventDefault();
+  const row=g.closest('.todo'),rows=row.parentElement;
+  drag={id:+row.dataset.id,row,y0:e.clientY,items:[...rows.querySelectorAll('.todo')].filter(r=>r!==row),target:null,after:false,sc:row.closest('.scroll,.drawer-b'),sc0:0};
+  drag.sc0=drag.sc?drag.sc.scrollTop:0;
+  row.classList.add('dragging');document.body.classList.add('dnd');
+});
+document.addEventListener('pointermove',e=>{
+  if(!drag)return;
+  const sc=drag.sc;
+  if(sc){const r=sc.getBoundingClientRect();if(e.clientY<r.top+28)sc.scrollTop-=10;else if(e.clientY>r.bottom-28)sc.scrollTop+=10}
+  drag.row.style.transform=`translateY(${e.clientY-drag.y0+(sc?sc.scrollTop-drag.sc0:0)}px)`;
+  let t=null,after=false;
+  for(const r of drag.items){const b=r.getBoundingClientRect();t=r;if(e.clientY<b.top+b.height/2){after=false;break}after=true}
+  drag.items.forEach(r=>r.classList.remove('drop-before','drop-after'));
+  if(t)t.classList.add(after?'drop-after':'drop-before');
+  drag.target=t;drag.after=after;
+});
+function endDrag(commit){
+  if(!drag)return;const d=drag;drag=null;document.body.classList.remove('dnd');
+  if(commit&&d.target)moveTodo(d.id,+d.target.dataset.id,d.after);else render();
+}
+document.addEventListener('pointerup',()=>endDrag(true));
+document.addEventListener('pointercancel',()=>endDrag(false));
+
+// ---- inline edit (title + block link)
+function visible(sel){return [...document.querySelectorAll(sel)].find(e=>e.offsetParent!==null)}
+function startEdit(id){editingId=id;render();const i=visible('.todo.editing .e-title');i&&(i.focus(),i.select())}
+function cancelEdit(){editingId=null;render()}
+function saveEdit(id){
+  const row=visible(`.todo.editing[data-id="${id}"]`);if(!row)return;
+  const t=todos.find(x=>x.id===id),v=row.querySelector('.e-title').value.trim();
+  if(v)t.t=v;t.b=row.querySelector('.e-block').value||null;editingId=null;toast('Saved',true);render();
+}
+// ---- live update from the agent (what an SSE event would do)
+function simAgent(){
+  const t=todos.find(x=>!x.done&&x.b==='b3')||todos.find(x=>!x.done);if(!t)return;
+  t.done=true;t.by='agent';t.at='just now';flashId=t.id;render();toast(`Claude checked off “${t.t}”`,true);
+  setTimeout(()=>{flashId=null},1700);
+}
+function selectBlock(id){currentBlock=id;drawerOpen=true;closePanel();render()}
+function toggleDrawer(){if(!currentBlock)return;drawerOpen=!drawerOpen;if(!drawerOpen&&document.body.classList.contains('phone'))currentBlock=null;render()}
+function openPanel(){$('overlay').classList.remove('closing');$('overlay').classList.add('open');render()}
+function closePanel(){const o=$('overlay');if(!o.classList.contains('open'))return;
+  if(document.body.classList.contains('phone')){o.classList.add('closing');setTimeout(()=>{o.classList.remove('open','closing')},220)}
+  else o.classList.remove('open')}
+function setF(v){filter=v;document.querySelectorAll('#seg-f button').forEach(b=>b.classList.toggle('on',b.dataset.v===v));render()}
+function setV(v){document.body.classList.toggle('phone',v==='phone');document.querySelectorAll('#seg-v button').forEach(b=>b.classList.toggle('on',b.dataset.v===v))}
+if(innerWidth<700)setV('phone');
+$('gridwrap').scrollTop=0;
+render();
+// start with a block selected so the in-editor todo section is visible
+selectBlock('b5');
+</script>
+</body>
+</html>
