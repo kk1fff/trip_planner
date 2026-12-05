@@ -469,6 +469,14 @@ export function createApp(rt: AppRuntime): express.Express {
     if (base === null) return;
     try {
       const b = (req.body ?? {}) as Record<string, unknown>;
+      if (b.done !== undefined && typeof b.done !== 'boolean') {
+        res.status(400).json({ error: '"done" must be true or false.' });
+        return;
+      }
+      if (b.move === null) {
+        res.status(400).json({ error: '"move" must be an object.' });
+        return;
+      }
       const todo = await store().updateTodo(
         existing.id,
         base,

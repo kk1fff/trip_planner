@@ -238,7 +238,9 @@ function ProjectView({
   const todoVersionsRef = useRef(new Map<string, number>());
   const todoQueueRef = useRef(new SerialQueue());
   const syncTodoVersions = useCallback((todos: Todo[]) => {
-    todoVersionsRef.current = new Map(todos.map((t) => [t.id, t.version]));
+    // Never roll a todo's known version back: a snapshot fetched before our own write landed is stale.
+    const prev = todoVersionsRef.current;
+    todoVersionsRef.current = new Map(todos.map((t) => [t.id, Math.max(t.version, prev.get(t.id) ?? 0)]));
   }, []);
   useEffect(() => {
     setCandidate((c) => (c && c.source === 'locate' ? null : c));

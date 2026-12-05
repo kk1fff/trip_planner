@@ -358,7 +358,7 @@ export const AddTodo: React.FC<{
     if (!v || busy) return;
     setBusy(true);
     try {
-      await onAdd(v);
+      if (!(await onAdd(v))) return;
       setTitle('');
     } finally {
       setBusy(false);

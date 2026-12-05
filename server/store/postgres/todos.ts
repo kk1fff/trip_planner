@@ -25,7 +25,7 @@ import { mapTodo, todoBag } from './rows.js';
 type Orderable = { id: string; key: string };
 
 export async function listTodos(q: Queryable, projectId: string): Promise<Todo[]> {
-  const { rows } = await q.query('SELECT * FROM todos WHERE project_id = $1 ORDER BY sort_key ASC, id ASC', [projectId]);
+  const { rows } = await q.query('SELECT * FROM todos WHERE project_id = $1 ORDER BY sort_key ASC, id COLLATE "C" ASC', [projectId]);
   return rows.map(mapTodo);
 }
 
@@ -53,7 +53,7 @@ async function inTx<T>(pool: pg.Pool, fn: (tx: pg.PoolClient) => Promise<T>): Pr
 
 async function orderedKeys(q: Queryable, projectId: string, excludeId: string | null): Promise<Orderable[]> {
   const { rows } = await q.query(
-    'SELECT id, sort_key FROM todos WHERE project_id = $1 AND ($2::text IS NULL OR id <> $2) ORDER BY sort_key ASC, id ASC',
+    'SELECT id, sort_key FROM todos WHERE project_id = $1 AND ($2::text IS NULL OR id <> $2) ORDER BY sort_key ASC, id COLLATE "C" ASC',
     [projectId, excludeId]
   );
   return rows.map((r) => ({ id: String(r.id), key: String(r.sort_key) }));
@@ -90,7 +90,7 @@ export async function createTodos(
 ): Promise<Todo[]> {
   if (!inputs.length) return [];
   return inTx(pool, async (tx) => {
-    const exists = await tx.query('SELECT 1 FROM projects WHERE id = $1 FOR SHARE', [projectId]);
+    const exists = await tx.query('SELECT 1 FROM projects WHERE id = $1 FOR UPDATE', [projectId]);
     if (!exists.rows[0]) throw new NotFoundError('Project not found.');
     const { rows: cnt } = await tx.query('SELECT count(*)::int AS n FROM todos WHERE project_id = $1', [projectId]);
     if (Number(cnt[0].n) + inputs.length > MAX_TODOS_PER_PROJECT) {
@@ -143,6 +143,8 @@ export async function updateTodo(
     const f = applyTodoPatch(current, patch, actor, now);
     if (patch.blockId !== undefined && f.blockId) await requireBlocksInProject(tx, current.projectId, [f.blockId]);
     if (patch.move !== undefined) {
+      // Serialise key computation with creates and other moves in this project.
+      await tx.query('SELECT 1 FROM projects WHERE id = $1 FOR UPDATE', [current.projectId]);
       const placement = validatePlacement(patch.move);
       if (placement.afterId === todoId || placement.beforeId === todoId) {
         throw new ValidationError('A todo cannot be placed relative to itself.');

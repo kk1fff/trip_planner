@@ -76,7 +76,7 @@ export function buildNewTodo(input: NewTodoInput, actor: VersionActor, sortKey: 
 
 /** Applies title/done/blockId (not `move`; ordering needs the neighbours, so the store does it). */
 export function applyTodoPatch(current: Todo, patch: TodoPatch, actor: VersionActor, now: string): TodoFields {
-  const done = patch.done === undefined ? current.done : Boolean(patch.done);
+  const done = patch.done === undefined ? current.done : patch.done;
   const doneChanged = done !== current.done;
   return {
     blockId: patch.blockId === undefined ? current.blockId : cleanId(patch.blockId),

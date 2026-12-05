@@ -21,8 +21,10 @@ export const TodoPanel: React.FC<{
 
   // Follow the block being edited, unless that block is gone.
   useEffect(() => {
-    setLinkBlock(focusedBlockId && blocks.some((b) => b.id === focusedBlockId) ? focusedBlockId : '');
-  }, [focusedBlockId, blocks]);
+    setLinkBlock(focusedBlockId ?? '');
+  }, [focusedBlockId]);
+  // A chosen block that has since been deleted falls back to project-wide.
+  const effectiveLink = blocks.some((b) => b.id === linkBlock) ? linkBlock : '';
 
   const done = todos.filter((t) => t.done).length;
   const pct = todos.length ? Math.round((done / todos.length) * 100) : 0;
@@ -122,7 +124,7 @@ export const TodoPanel: React.FC<{
       </div>
 
       <div className="shrink-0 px-3.5 py-2.5 border-t border-slate-200 bg-slate-50 space-y-1.5 text-xs">
-        <AddTodo placeholder="Add a todo…" onAdd={(title) => actions.create(title, linkBlock || null)} testId="todo-add" />
+        <AddTodo placeholder="Add a todo…" onAdd={(title) => actions.create(title, effectiveLink || null)} testId="todo-add" />
         <div className="flex items-center gap-1.5">
           <Link2 className="w-3.5 h-3.5 text-slate-500 shrink-0" />
           <label htmlFor="todo-link" className="text-slate-500 shrink-0">
@@ -131,7 +133,7 @@ export const TodoPanel: React.FC<{
           <select
             id="todo-link"
             data-testid="todo-link"
-            value={linkBlock}
+            value={effectiveLink}
             onChange={(e) => setLinkBlock(e.target.value)}
             className="flex-1 min-w-0 px-2 py-1.5 rounded-lg border border-slate-300 bg-white"
           >
