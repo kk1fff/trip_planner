@@ -5,6 +5,7 @@ import cors from 'cors';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { mintVersionToken, sessionFromCookie, setSessionCookie, verifyVersionToken } from './auth.js';
 import { isValidId } from './domain/common.js';
+import type { TodoPlacement } from './domain/todos.js';
 import type { EventHub } from './events.js';
 import { fetchOsrmMultiRoute, geocodeLocation } from './geo.js';
 import { createTripPlannerMcpServer } from './mcp.js';
@@ -13,6 +14,7 @@ import {
   ConflictError,
   NotFoundError,
   StoreUnavailableError,
+  TodoConflictError,
   type ImportReport,
   type Precondition,
   type Store,
@@ -399,6 +401,109 @@ export function createApp(rt: AppRuntime): express.Express {
       res.json({ deleted: true });
     } catch (err) {
       await sendError(res, err, proj.id);
+    }
+  });
+
+  // --- Todos (not project content: no project version, no history; each todo has its own version) ---
+  // PATCH/DELETE must say which todo version they are based on: `If-Match: <version>` (an integer;
+  // forging one only causes a conflict, so it does not need to be signed like the project token).
+
+  function requireTodoVersion(req: express.Request, res: express.Response): number | null {
+    const raw = req.header('if-match');
+    if (!raw) {
+      res.status(428).json({ error: 'This change must state the todo version it is based on (If-Match header).', code: 'version_required' });
+      return null;
+    }
+    const m = /^"?(\d{1,15})"?$/.exec(raw.trim());
+    if (!m) {
+      res.status(400).json({ error: 'If-Match must be the todo version (an integer).' });
+      return null;
+    }
+    return Number(m[1]);
+  }
+
+  async function todoInProject(req: express.Request, res: express.Response) {
+    const proj: Project = res.locals.project;
+    const existing = await store().getTodo(req.params.todoId as string);
+    if (!existing || existing.projectId !== proj.id) {
+      res.status(404).json({ error: 'Todo not found' });
+      return null;
+    }
+    return existing;
+  }
+
+  function sendTodoError(res: express.Response, err: unknown, projectId: string): Promise<void> | void {
+    if (err instanceof TodoConflictError) {
+      res.status(409).json({ error: err.message, code: 'todo_conflict', todo: err.current });
+      return;
+    }
+    return sendError(res, err, projectId);
+  }
+
+  app.get('/api/projects/:projectId/todos', async (_req, res) => {
+    const proj: Project = res.locals.project;
+    res.json({ todos: await store().listTodos(proj.id) });
+  });
+
+  app.post('/api/projects/:projectId/todos', async (req, res) => {
+    const proj: Project = res.locals.project;
+    try {
+      const b = (req.body ?? {}) as Record<string, unknown>;
+      const [todo] = await store().createTodos(
+        proj.id,
+        [{ title: b.title as string, blockId: b.blockId as string | null | undefined, afterId: b.afterId as string | undefined, beforeId: b.beforeId as string | undefined, to: b.to as 'start' | 'end' | undefined }],
+        'user'
+      );
+      void rt.hub.broadcastProjectUpdate(proj.id, 'ui:create_todo');
+      res.status(201).json(todo);
+    } catch (err) {
+      await sendTodoError(res, err, proj.id);
+    }
+  });
+
+  app.patch('/api/projects/:projectId/todos/:todoId', async (req, res) => {
+    const proj: Project = res.locals.project;
+    const existing = await todoInProject(req, res);
+    if (!existing) return;
+    const base = requireTodoVersion(req, res);
+    if (base === null) return;
+    try {
+      const b = (req.body ?? {}) as Record<string, unknown>;
+      if (b.done !== undefined && typeof b.done !== 'boolean') {
+        res.status(400).json({ error: '"done" must be true or false.' });
+        return;
+      }
+      if (b.move === null) {
+        res.status(400).json({ error: '"move" must be an object.' });
+        return;
+      }
+      const todo = await store().updateTodo(
+        existing.id,
+        base,
+        { title: b.title as string | undefined, done: b.done as boolean | undefined, blockId: b.blockId as string | null | undefined, move: b.move as TodoPlacement | undefined },
+        'user'
+      );
+      if (!todo) return res.status(404).json({ error: 'Todo not found' });
+      void rt.hub.broadcastProjectUpdate(proj.id, 'ui:update_todo');
+      res.json(todo);
+    } catch (err) {
+      await sendTodoError(res, err, proj.id);
+    }
+  });
+
+  app.delete('/api/projects/:projectId/todos/:todoId', async (req, res) => {
+    const proj: Project = res.locals.project;
+    const existing = await todoInProject(req, res);
+    if (!existing) return;
+    const base = requireTodoVersion(req, res);
+    if (base === null) return;
+    try {
+      const gone = await store().deleteTodo(existing.id, base);
+      if (!gone) return res.status(404).json({ error: 'Todo not found' });
+      void rt.hub.broadcastProjectUpdate(proj.id, 'ui:delete_todo');
+      res.json({ deleted: true });
+    } catch (err) {
+      await sendTodoError(res, err, proj.id);
     }
   });
 

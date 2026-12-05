@@ -8,7 +8,9 @@ import type {
   ProjectVersionSnapshot,
   ProjectVersionSummary,
   SessionState,
+  Todo,
   TripBlock,
+  VersionActor,
   VersionDiff,
 } from '../../../shared/types.js';
 import { summarizeVersionDiff } from '../../../shared/versioning.js';
@@ -23,6 +25,7 @@ import {
   type ProjectPatch,
 } from '../../domain/projects.js';
 import { applySessionPatch, type SessionPatch } from '../../domain/sessions.js';
+import type { NewTodoInput, TodoPatch } from '../../domain/todos.js';
 import {
   NotFoundError,
   type CreateProjectInput,
@@ -37,6 +40,7 @@ import {
   type WriteResult,
 } from '../types.js';
 import { commit, lockAndCheck } from './commit.js';
+import * as todos from './todos.js';
 import type { Pools } from './pool.js';
 import {
   blockBag,
@@ -115,6 +119,28 @@ export class PostgresStore implements Store {
   async getHotel(id: string): Promise<DayHotel | null> {
     const { rows } = await this.pool.query('SELECT * FROM day_hotels WHERE id = $1', [id]);
     return rows[0] ? mapHotel(rows[0]) : null;
+  }
+
+  // ---------------------------------------------------------------- todos (not versioned content)
+
+  listTodos(projectId: string): Promise<Todo[]> {
+    return todos.listTodos(this.pool, projectId);
+  }
+
+  getTodo(id: string): Promise<Todo | null> {
+    return todos.getTodo(this.pool, id);
+  }
+
+  createTodos(projectId: string, inputs: NewTodoInput[], actor: VersionActor): Promise<Todo[]> {
+    return todos.createTodos(this.pool, projectId, inputs, actor);
+  }
+
+  updateTodo(todoId: string, baseVersion: number, patch: TodoPatch, actor: VersionActor): Promise<Todo | null> {
+    return todos.updateTodo(this.pool, todoId, baseVersion, patch, actor);
+  }
+
+  deleteTodo(todoId: string, baseVersion: number): Promise<Todo | null> {
+    return todos.deleteTodo(this.pool, todoId, baseVersion);
   }
 
   async listVersions(projectId: string, filters?: VersionFilters): Promise<ProjectVersionSummary[]> {
@@ -576,9 +602,13 @@ export class PostgresStore implements Store {
       await tx.query('BEGIN');
       try {
         await this.insertProject(tx, id, f);
+        const blockMap = new Map<string, string>();
         for (const b of snap.blocks) {
-          await insertBlockRow(tx, id, buildNewBlock({ ...b }));
+          blockMap.set(b.id, await insertBlockRow(tx, id, buildNewBlock({ ...b })));
         }
+        // Todos are not versioned: the branch gets the source's todos as they are now, re-linked
+        // to the copied blocks (a todo whose block is not in that version becomes project-wide).
+        await todos.copyTodos(tx, sourceProjectId, id, blockMap);
         for (const h of snap.hotels) {
           await this.upsertHotelTx(tx, id, buildHotel(h, f.homeTimezone));
         }

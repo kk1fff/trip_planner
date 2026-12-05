@@ -12,10 +12,12 @@ import type {
   Project,
   ProjectVersionDetail,
   ProjectVersionSummary,
+  Todo,
   TravelMode,
   TripBlock,
   VersionActor,
 } from '../shared/types';
+import type { TodoPlacement } from '../shared/todoKeys';
 import { projectIdForVersionedWrite, SerialQueue, tokenNumber, VersionTracker } from './versionSync';
 
 const RECENT_KEY = 'tripcanvas_recent_projects';
@@ -91,10 +93,13 @@ export function forgetProject(projectId: string): void {
 export class ApiError extends Error {
   status: number;
   code?: string;
-  constructor(message: string, status: number, code?: string) {
+  /** The rest of the error body (e.g. the current `todo` on a todo conflict). */
+  details?: Record<string, unknown>;
+  constructor(message: string, status: number, code?: string, details?: Record<string, unknown>) {
     super(message);
     this.status = status;
     this.code = code;
+    this.details = details;
   }
 }
 
@@ -170,10 +175,12 @@ async function apiRequest<T>(url: string, init?: RequestInit, retried = false): 
   if (!res.ok) {
     let msg = `Request failed (${res.status})`;
     let code: string | undefined;
+    let details: Record<string, unknown> | undefined;
     try {
-      const body = (await res.json()) as { error?: string; code?: string };
+      const body = (await res.json()) as { error?: string; code?: string } & Record<string, unknown>;
       if (body.error) msg = body.error;
       code = body.code;
+      details = body;
     } catch {
       // ignore
     }
@@ -181,7 +188,7 @@ async function apiRequest<T>(url: string, init?: RequestInit, retried = false): 
       msg = 'Someone else changed this project at the same time, so your change was not applied. The latest version has been loaded.';
       if (projectForVersion) conflictHandler?.(decodeURIComponent(projectForVersion));
     }
-    throw new ApiError(msg, res.status, code);
+    throw new ApiError(msg, res.status, code, details);
   }
   return (await res.json()) as T;
 }
@@ -528,4 +535,33 @@ export function subscribeProjectEvents(
     es.close();
     handlers.onStatus(false);
   };
+}
+
+// --- Todos: not project content, so no project version token; each todo carries its own version ---
+
+export function createTodoApi(
+  projectId: string,
+  input: { title: string; blockId?: string | null } & TodoPlacement
+): Promise<Todo> {
+  return apiJson<Todo>(`${proj(projectId)}/todos`, { method: 'POST', body: JSON.stringify(input) });
+}
+
+export function patchTodoApi(
+  projectId: string,
+  todoId: string,
+  baseVersion: number,
+  patch: { title?: string; done?: boolean; blockId?: string | null; move?: TodoPlacement }
+): Promise<Todo> {
+  return apiJson<Todo>(`${proj(projectId)}/todos/${encodeURIComponent(todoId)}`, {
+    method: 'PATCH',
+    headers: { 'If-Match': String(baseVersion) },
+    body: JSON.stringify(patch),
+  });
+}
+
+export function deleteTodoApi(projectId: string, todoId: string, baseVersion: number): Promise<{ deleted: boolean }> {
+  return apiJson<{ deleted: boolean }>(`${proj(projectId)}/todos/${encodeURIComponent(todoId)}`, {
+    method: 'DELETE',
+    headers: { 'If-Match': String(baseVersion) },
+  });
 }

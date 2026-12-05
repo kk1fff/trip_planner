@@ -191,5 +191,9 @@ test('Only content writes carry a version precondition', () => {
     assert.equal(w(m, tail), null, `${m} ${tail}`);
   }
   assert.equal(projectIdForVersionedWrite('POST', '/api/projects'), null, 'creating a project has nothing to be based on');
+  assert.equal(w('POST', '/todos'), null, 'todos carry their own version, never the project token');
+  assert.equal(w('PATCH', '/todos/todo_abc'), null);
+  assert.equal(w('DELETE', '/todos/todo_abc'), null);
+  assert.equal(w('POST', '/todosnot'), id, 'only the /todos path is exempt');
   assert.equal(projectIdForVersionedWrite('POST', '/api/osrm-route'), null);
 });

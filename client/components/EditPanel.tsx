@@ -6,6 +6,7 @@ import type {
   DayHotel,
   HotelSlot,
   Project,
+  Todo,
   TravelMode,
   TripBlock,
 } from '../../shared/types';
@@ -27,6 +28,8 @@ import {
 import { geocodeApi } from '../api';
 import type { EditorTarget } from './ScheduleGrid';
 import { BlockPlaces } from './BlockPlaces';
+import { BlockTodos } from './BlockTodos';
+import type { TodoActions } from './TodoList';
 import type { MapCandidate } from '../candidate';
 
 interface EditPanelProps {
@@ -90,6 +93,10 @@ interface EditPanelProps {
   onDeleteHotel: (hotelId: string) => Promise<void>;
   onToggleMapNode: (nodeKey: string) => void;
   onOpenBlockHistory?: (block: TripBlock) => void;
+  /** Todos (project-level, optionally linked to a block); the block editor shows the block's own. */
+  todos?: Todo[];
+  todoActions?: TodoActions;
+  onOpenTodos?: () => void;
   /** Draw (or clear) a not-yet-saved located place on the map. */
   onCandidate?: (c: MapCandidate | null) => void;
   embedded?: boolean;
@@ -117,6 +124,9 @@ export const EditPanel: React.FC<EditPanelProps> = ({
   onDeleteHotel,
   onToggleMapNode,
   onOpenBlockHistory,
+  todos,
+  todoActions,
+  onOpenTodos,
   onCandidate,
   embedded = false,
 }) => {
@@ -985,6 +995,15 @@ export const EditPanel: React.FC<EditPanelProps> = ({
           )}
         </div>
       </form>
+      {!isNew && activeBlock && todos && todoActions && (
+        <BlockTodos
+          block={activeBlock}
+          blocks={blocks}
+          todos={todos}
+          actions={todoActions}
+          onOpenAll={() => onOpenTodos?.()}
+        />
+      )}
       {!isNew && activeBlock && activeBlock.kind === 'activity' && (
         <BlockPlaces
           places={activeBlock.places ?? []}

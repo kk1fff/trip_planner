@@ -8,6 +8,7 @@ import type {
   Project,
   ProjectVersionSummary,
   SessionState,
+  Todo,
   TravelMode,
   TripBlock,
 } from '../../../shared/types.js';
@@ -15,6 +16,7 @@ import { normalizeTimezone } from '../../../shared/timezone.js';
 import { normalizePlaces } from '../../../shared/places.js';
 import type { BlockFields } from '../../domain/blocks.js';
 import type { HotelFields } from '../../domain/hotels.js';
+import type { TodoFields } from '../../domain/todos.js';
 import type { ProjectFields } from '../../domain/projects.js';
 import { sanitizeDrawings, sniffSnapshotMimeType } from '../../domain/mapSnapshot.js';
 
@@ -76,6 +78,14 @@ const HotelBag = z.object({
   lat: n(null),
   lng: n(null),
   notes: s(''),
+});
+
+const TodoBag = z.object({
+  v: z.number().catch(SHAPE_VERSION),
+  title: s('Untitled'),
+  createdBy: z.enum(['user', 'agent']).catch('user'),
+  doneBy: z.enum(['user', 'agent']).nullable().catch(null),
+  doneAt: z.string().nullable().catch(null),
 });
 
 const VersionBag = z.object({
@@ -155,7 +165,33 @@ export const hotelBag = (f: HotelFields) => ({
   notes: f.notes,
 });
 
+export const todoBag = (f: TodoFields) => ({
+  v: SHAPE_VERSION,
+  title: f.title,
+  createdBy: f.createdBy,
+  doneBy: f.doneBy,
+  doneAt: f.doneAt,
+});
+
 // --- readers: row -> domain object ---
+
+export function mapTodo(row: Row): Todo {
+  const d = TodoBag.parse(obj(row.data));
+  return {
+    id: String(row.id),
+    projectId: String(row.project_id),
+    blockId: row.block_id === null || row.block_id === undefined ? null : String(row.block_id),
+    title: d.title,
+    done: Boolean(row.done),
+    sortKey: String(row.sort_key),
+    version: Number(row.version),
+    createdBy: d.createdBy,
+    doneBy: d.doneBy,
+    doneAt: d.doneAt,
+    createdAt: String(row.created_at),
+    updatedAt: String(row.updated_at),
+  };
+}
 
 export function mapProject(row: Row): Project {
   const d = ProjectBag.parse(obj(row.data));

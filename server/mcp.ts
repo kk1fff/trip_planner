@@ -1,7 +1,7 @@
 import { McpServer, ResourceTemplate } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import { mintVersionToken, verifyVersionToken } from './auth.js';
-import { ConflictError, type Precondition, type Store } from './store/index.js';
+import { ConflictError, TodoConflictError, type Precondition, type Store } from './store/index.js';
 import type { EventHub } from './events.js';
 import {
   ISO_DATE_RE,
@@ -23,6 +23,7 @@ import type {
   HotelSlot,
   Project,
   SessionState,
+  Todo,
   TravelMode,
   TripBlock,
 } from '../shared/types.js';
@@ -157,6 +158,22 @@ function formatBlockForAgent(
     })),
     googleMapsUrl: placeQuery ? buildGoogleMapsPlaceUrl(placeQuery) : null,
     updatedBy: block.updatedBy,
+  };
+}
+
+/** A todo as the agent sees it; `blockTopic` is null when it is project-wide or its block is gone. */
+function formatTodoForAgent(todo: Todo, blocks: TripBlock[]) {
+  const block = todo.blockId ? blocks.find((b) => b.id === todo.blockId) : undefined;
+  return {
+    id: todo.id,
+    title: todo.title,
+    done: todo.done,
+    blockId: block ? block.id : null,
+    blockTopic: block ? block.topic : null,
+    version: todo.version,
+    createdBy: todo.createdBy,
+    doneBy: todo.doneBy,
+    doneAt: todo.doneAt,
   };
 }
 
@@ -351,6 +368,7 @@ export function createTripPlannerMcpServer(
         '6. Daily optional Start & End Hotels: Each day can have independent morning Start and evening End hotels with flexible departure/arrival times via `set_day_hotel`.',
         '7. Always include accurate `lat` and `lng` coordinates for activity blocks and hotels so map pins and routes render cleanly on Leaflet.',
         '8. Interactive Map Drawings & Viewport Snapshot (`get_map_snapshot`): Users can draw freehand directly on the map (circling preferred areas, marking areas to avoid, or sketching custom routes) as a direct interactive way to collaborate with you geographically. Whenever the user mentions a drawing/sketch/circled area, asks for area-based recommendations, or `get_active_context` reports `mapSnapshot.drawingCount > 0`, call `get_map_snapshot` to download the live map viewport image with their drawings and geo coordinates. You can also proactively invite the user to draw or circle regions on the map using the Draw tool to show you their geographic preferences!',
+        '9. Todos (`list_todos`, `create_todo`, `update_todo`, `set_todo_done`, `move_todo`, `delete_todo`): a project-level checklist, optionally linked to one block. Todos are informational (title only) and are NOT part of the project version/history, so they take no `baseVersion`. Instead every change to an existing todo takes that todo\'s own `version` (from `list_todos` or your last write); if someone changed it meanwhile you get code "todo_conflict" with the current todo: re-read and decide again. Todos you add show as "Added by Claude" in the UI, and ones you check off as "Done by Claude". Only add todos the user would want (bookings, reminders); do not turn every block into a todo.',
       ].join('\n'),
     }
   );
@@ -472,6 +490,10 @@ export function createTripPlannerMcpServer(
             : null;
 
       const mapSnap = sess ? await store.getMapSnapshot(sess.sessionId) : null;
+      const todos = await store.listTodos(project.id);
+      const activeBlockTodos = activeBlock
+        ? todos.filter((t) => t.blockId === activeBlock.id).map((t) => formatTodoForAgent(t, blocks))
+        : [];
 
       return jsonText({
         ...contextMeta(ctx),
@@ -490,6 +512,8 @@ export function createTripPlannerMcpServer(
           ? formatBlockForAgent(project, blocks, hotels, activeBlock, displayTz)
           : null,
         orderedSelectedNodes,
+        todoCounts: { open: todos.filter((t) => !t.done).length, done: todos.filter((t) => t.done).length },
+        activeBlockTodos,
         multiStopGoogleMapsUrl,
         mapSnapshot: mapSnap
           ? {
@@ -715,12 +739,14 @@ export function createTripPlannerMcpServer(
       const blocks = await store.listBlocks(project.id);
       const hotels = await store.listHotels(project.id);
       const mapSnap = sess ? await store.getMapSnapshot(sess.sessionId) : null;
+      const todos = await store.listTodos(project.id);
       return jsonText({
         ...contextMeta(ctx),
         projectVersion: versionAtRead,
         displayTimezone: displayTz,
         project,
         hotels,
+        todos: todos.map((t) => formatTodoForAgent(t, blocks)),
         blocks: blocks.map((b) => formatBlockForAgent(project, blocks, hotels, b, displayTz)),
         mapSnapshot: mapSnap
           ? {
@@ -996,6 +1022,211 @@ export function createTripPlannerMcpServer(
         });
       } catch (err) {
         return failure(err, ctx.project.id);
+      }
+    }
+  );
+
+  // --- Todo Tools (NOT versioned with the project: each todo has its own `version`) ---
+
+  const TODO_VERSION_SCHEMA = z
+    .number()
+    .int()
+    .min(1)
+    .describe('REQUIRED. The todo\'s `version` from list_todos (or from your previous write to it). If it changed meanwhile you get code "todo_conflict" with the current todo.');
+  const TODO_TITLE_SCHEMA = z.string().describe('Short todo title (max 200 characters). Title only: todos have no notes or due dates.');
+  const TODO_BLOCK_SCHEMA = z.string().optional().describe('Block id this todo is about. Omit for a project-wide todo.');
+
+  function todoFailure(err: unknown, blocks: TripBlock[]) {
+    if (err instanceof TodoConflictError) {
+      return jsonText({
+        error: err.message,
+        code: 'todo_conflict',
+        todo: formatTodoForAgent(err.current, blocks),
+      });
+    }
+    return jsonText({ error: (err as Error).message });
+  }
+
+  /** Resolves a todo that must belong to the target project, or an error result. */
+  async function todoInContext(
+    ctx: ResolvedMcpContext,
+    todoId: string
+  ): Promise<{ fail: ReturnType<typeof jsonText> } | { fail?: undefined; todo: Todo }> {
+    const todo = await store.getTodo(todoId);
+    if (!todo || todo.projectId !== ctx.project.id) {
+      return { fail: jsonText({ error: `Todo "${todoId}" not found in project "${ctx.project.id}".` }) };
+    }
+    return { todo };
+  }
+
+  server.tool(
+    'list_todos',
+    'List the project\'s todos in display order, each with its `version`, optional linked block and who created / completed it. Filter by block or status.',
+    {
+      sessionId: z.string().optional().describe('Optional Session ID shown in TripCanvas (implies the project; adds user context)'),
+      projectId: z.string().optional().describe('Optional Project ID (project mode: no user context)'),
+      blockId: z.string().optional().describe('Only todos linked to this block'),
+      status: z.enum(['open', 'done', 'all']).optional().describe('Default: all'),
+    },
+    async ({ sessionId, projectId, blockId, status }) => {
+      const ctx = await resolveTargetContext({ sessionId, projectId });
+      if ('error' in ctx) return jsonText({ error: ctx.error });
+      const [blocks, all] = await Promise.all([store.listBlocks(ctx.project.id), store.listTodos(ctx.project.id)]);
+      const todos = all.filter(
+        (t) => (!blockId || t.blockId === blockId) && (status === 'open' ? !t.done : status === 'done' ? t.done : true)
+      );
+      return jsonText({
+        ...contextMeta(ctx),
+        total: all.length,
+        open: all.filter((t) => !t.done).length,
+        todos: todos.map((t) => formatTodoForAgent(t, blocks)),
+      });
+    }
+  );
+
+  server.tool(
+    'create_todo',
+    'Add a todo, optionally linked to one block. It is appended to the end of the list unless you place it with afterTodoId / beforeTodoId / position.',
+    {
+      sessionId: z.string().optional().describe('Optional Session ID shown in TripCanvas (implies the project; adds user context)'),
+      projectId: z.string().optional().describe('Optional Project ID (project mode: no user context)'),
+      title: TODO_TITLE_SCHEMA,
+      blockId: TODO_BLOCK_SCHEMA,
+      afterTodoId: z.string().optional().describe('Place right after this todo'),
+      beforeTodoId: z.string().optional().describe('Place right before this todo'),
+      position: z.enum(['start', 'end']).optional().describe('Place at the start or end of the list (default end)'),
+    },
+    async ({ sessionId, projectId, title, blockId, afterTodoId, beforeTodoId, position }) => {
+      const ctx = await resolveTargetContext({ sessionId, projectId });
+      if ('error' in ctx) return jsonText({ error: ctx.error });
+      const blocks = await store.listBlocks(ctx.project.id);
+      try {
+        const [todo] = await store.createTodos(
+          ctx.project.id,
+          [{ title, blockId, afterId: afterTodoId, beforeId: beforeTodoId, to: position }],
+          'agent'
+        );
+        broadcastProjectUpdate(ctx.project.id, 'mcp:create_todo');
+        return jsonText({ ...contextMeta(ctx), todo: formatTodoForAgent(todo, blocks) });
+      } catch (err) {
+        return todoFailure(err, blocks);
+      }
+    }
+  );
+
+  server.tool(
+    'update_todo',
+    'Change a todo\'s title and/or the block it is linked to (blockId: null makes it project-wide). To check it off use set_todo_done; to reorder use move_todo.',
+    {
+      sessionId: z.string().optional().describe('Optional Session ID shown in TripCanvas (implies the project; adds user context)'),
+      projectId: z.string().optional().describe('Optional Project ID (project mode: no user context)'),
+      todoId: z.string().describe('Todo id'),
+      version: TODO_VERSION_SCHEMA,
+      title: TODO_TITLE_SCHEMA.optional(),
+      blockId: z.string().nullable().optional().describe('New block id, or null for project-wide. Omit to keep.'),
+    },
+    async ({ sessionId, projectId, todoId, version, title, blockId }) => {
+      const ctx = await resolveTargetContext({ sessionId, projectId });
+      if ('error' in ctx) return jsonText({ error: ctx.error });
+      const found = await todoInContext(ctx, todoId);
+      if (found.fail) return found.fail;
+      const blocks = await store.listBlocks(ctx.project.id);
+      try {
+        const todo = await store.updateTodo(todoId, version, { title, blockId }, 'agent');
+        if (!todo) return jsonText({ error: `Todo "${todoId}" not found.` });
+        broadcastProjectUpdate(ctx.project.id, 'mcp:update_todo');
+        return jsonText({ ...contextMeta(ctx), todo: formatTodoForAgent(todo, blocks) });
+      } catch (err) {
+        return todoFailure(err, blocks);
+      }
+    }
+  );
+
+  server.tool(
+    'set_todo_done',
+    'Check a todo off (done: true) or revert it to open (done: false).',
+    {
+      sessionId: z.string().optional().describe('Optional Session ID shown in TripCanvas (implies the project; adds user context)'),
+      projectId: z.string().optional().describe('Optional Project ID (project mode: no user context)'),
+      todoId: z.string().describe('Todo id'),
+      version: TODO_VERSION_SCHEMA,
+      done: z.boolean(),
+    },
+    async ({ sessionId, projectId, todoId, version, done }) => {
+      const ctx = await resolveTargetContext({ sessionId, projectId });
+      if ('error' in ctx) return jsonText({ error: ctx.error });
+      const found = await todoInContext(ctx, todoId);
+      if (found.fail) return found.fail;
+      const blocks = await store.listBlocks(ctx.project.id);
+      try {
+        const todo = await store.updateTodo(todoId, version, { done }, 'agent');
+        if (!todo) return jsonText({ error: `Todo "${todoId}" not found.` });
+        broadcastProjectUpdate(ctx.project.id, 'mcp:set_todo_done');
+        return jsonText({ ...contextMeta(ctx), todo: formatTodoForAgent(todo, blocks) });
+      } catch (err) {
+        return todoFailure(err, blocks);
+      }
+    }
+  );
+
+  server.tool(
+    'move_todo',
+    'Reorder a todo: place it after / before another todo, or at the start / end of the list. The order is one project-wide sequence.',
+    {
+      sessionId: z.string().optional().describe('Optional Session ID shown in TripCanvas (implies the project; adds user context)'),
+      projectId: z.string().optional().describe('Optional Project ID (project mode: no user context)'),
+      todoId: z.string().describe('Todo id to move'),
+      version: TODO_VERSION_SCHEMA,
+      afterTodoId: z.string().optional().describe('Place right after this todo'),
+      beforeTodoId: z.string().optional().describe('Place right before this todo'),
+      position: z.enum(['start', 'end']).optional(),
+    },
+    async ({ sessionId, projectId, todoId, version, afterTodoId, beforeTodoId, position }) => {
+      const ctx = await resolveTargetContext({ sessionId, projectId });
+      if ('error' in ctx) return jsonText({ error: ctx.error });
+      const found = await todoInContext(ctx, todoId);
+      if (found.fail) return found.fail;
+      if (!afterTodoId && !beforeTodoId && !position) {
+        return jsonText({ error: 'Give afterTodoId, beforeTodoId or position.' });
+      }
+      const blocks = await store.listBlocks(ctx.project.id);
+      try {
+        const todo = await store.updateTodo(
+          todoId,
+          version,
+          { move: { afterId: afterTodoId, beforeId: beforeTodoId, to: position } },
+          'agent'
+        );
+        if (!todo) return jsonText({ error: `Todo "${todoId}" not found.` });
+        broadcastProjectUpdate(ctx.project.id, 'mcp:move_todo');
+        return jsonText({ ...contextMeta(ctx), todo: formatTodoForAgent(todo, blocks) });
+      } catch (err) {
+        return todoFailure(err, blocks);
+      }
+    }
+  );
+
+  server.tool(
+    'delete_todo',
+    'Delete a todo.',
+    {
+      sessionId: z.string().optional().describe('Optional Session ID shown in TripCanvas (implies the project; adds user context)'),
+      projectId: z.string().optional().describe('Optional Project ID (project mode: no user context)'),
+      todoId: z.string().describe('Todo id'),
+      version: TODO_VERSION_SCHEMA,
+    },
+    async ({ sessionId, projectId, todoId, version }) => {
+      const ctx = await resolveTargetContext({ sessionId, projectId });
+      if ('error' in ctx) return jsonText({ error: ctx.error });
+      const found = await todoInContext(ctx, todoId);
+      if (found.fail) return found.fail;
+      const blocks = await store.listBlocks(ctx.project.id);
+      try {
+        const gone = await store.deleteTodo(todoId, version);
+        if (gone) broadcastProjectUpdate(ctx.project.id, 'mcp:delete_todo');
+        return jsonText({ ...contextMeta(ctx), deleted: Boolean(gone), todoId });
+      } catch (err) {
+        return todoFailure(err, blocks);
       }
     }
   );

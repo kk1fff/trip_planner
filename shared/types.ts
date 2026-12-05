@@ -172,11 +172,36 @@ export interface ProjectVersionDetail extends ProjectVersionSummary {
   diff: VersionDiff;
 }
 
+/**
+ * A to-do item. Todos are NOT part of project versioning/history: each one carries its own
+ * `version` (optimistic concurrency per todo), so checking items off never produces a project
+ * version and two people editing different todos never conflict.
+ */
+export interface Todo {
+  id: string;
+  projectId: string;
+  /** The block this todo is about, or null for project-wide. May name a block that no longer exists. */
+  blockId: string | null;
+  title: string;
+  done: boolean;
+  /** Fractional ordering key: todos sort by (sortKey, id) over the whole project. */
+  sortKey: string;
+  /** Bumped on every change; writes must state the version they are based on. */
+  version: number;
+  createdBy: VersionActor;
+  doneBy: VersionActor | null;
+  doneAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface AppSnapshot {
   session: SessionState;
   project: Project;
   blocks: TripBlock[];
   hotels: DayHotel[];
+  /** In display order (see Todo.sortKey). */
+  todos: Todo[];
   currentVersionNum: number;
   latestVersionActor: VersionActor | null;
   latestVersionAt: string | null;

@@ -3,7 +3,9 @@ import {
   ArrowRight,
   BedDouble,
   Car,
+  Check,
   Footprints,
+  ListChecks,
   MapPin,
   Moon,
   Plus,
@@ -62,6 +64,8 @@ interface ScheduleGridProps {
   draftBlockId?: string | null;
   previewDiff?: VersionDiff | null;
   onChangeZoomPct?: (nextPct: number) => void;
+  /** Open / total todos per block, shown as a small chip on the block. */
+  todoCounts?: Map<string, { open: number; total: number }>;
   onSelectBlock: (block: TripBlock, additive: boolean) => void;
   onDoubleClickBlock?: (block: TripBlock) => void;
   onSelectHotel: (hotel: DayHotel, additive: boolean) => void;
@@ -231,6 +235,7 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
   draftBlockId = null,
   previewDiff = null,
   onChangeZoomPct,
+  todoCounts,
   onSelectBlock,
   onDoubleClickBlock,
   onSelectHotel,
@@ -1770,6 +1775,24 @@ export const ScheduleGrid: React.FC<ScheduleGridProps> = ({
                                   {laneLayout.info.get(`${b.id}_${seg.part}_${seg.dateStr}`)?.overlaps}
                                 </span>
                               )}
+                            {(() => {
+                              const c = todoCounts?.get(b.id);
+                              if (!c) return null;
+                              return (
+                                <span
+                                  data-testid={`block-todo-chip-${b.id}`}
+                                  title={c.open ? `${c.open} open todo${c.open === 1 ? '' : 's'}` : 'All todos done'}
+                                  className={`inline-flex items-center gap-0.5 text-[10px] px-1 rounded border font-bold ${
+                                    c.open
+                                      ? 'bg-amber-50 text-amber-700 border-amber-200'
+                                      : 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                  }`}
+                                >
+                                  {c.open ? <ListChecks className="w-2.5 h-2.5" /> : <Check className="w-2.5 h-2.5" />}
+                                  {c.open || 'done'}
+                                </span>
+                              );
+                            })()}
                             {contBadge && (
                               <span className="text-[10px] px-1 rounded bg-blue-50 text-blue-700 font-semibold">
                                 {contBadge}
