@@ -96,3 +96,22 @@ test('R-DB-1 #4: the schema migrates, imports and serves as a non-superuser that
     await tdb.drop();
   }
 });
+
+test('Startup: while Postgres is unreachable the reason is logged, not swallowed', async () => {
+  const { waitForDatabase } = await import('./store/postgres/pool.js');
+  const pool = new pg.Pool({ connectionString: 'postgres://trip:secretpw@127.0.0.1:1/trip', max: 1 });
+  const lines: string[] = [];
+  const orig = console.warn;
+  console.warn = (...a: unknown[]) => void lines.push(a.join(' '));
+  try {
+    await assert.rejects(
+      waitForDatabase(pool, { databaseUrl: 'postgres://trip:secretpw@127.0.0.1:1/trip', directUrl: '', poolMax: 1, connectTimeoutMs: 600 }),
+      /Cannot reach Postgres/
+    );
+  } finally {
+    console.warn = orig;
+    await pool.end();
+  }
+  assert.ok(lines.some((l) => /not reachable yet at postgres:\/\/trip@127\.0\.0\.1:1\/trip: .*ECONNREFUSED/.test(l)), lines.join('\n'));
+  assert.ok(!lines.join('\n').includes('secretpw'), 'the password is never logged');
+});
