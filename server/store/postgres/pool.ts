@@ -23,10 +23,26 @@ export interface Pools {
   close(): Promise<void>;
 }
 
+/**
+ * node-postgres lets values parsed from the connection string override explicit options, so a
+ * separately supplied password (DATABASE_PASSWORD / _FILE) would be replaced by "no password" if
+ * the URL has none. Put it into the URL instead (unless the URL already carries one).
+ */
+export function withPassword(url: string, password: string | undefined): string {
+  if (!password) return url;
+  try {
+    const u = new URL(url);
+    if (u.password) return url;
+    u.password = password;
+    return u.toString();
+  } catch {
+    return url;
+  }
+}
+
 function makePool(url: string, cfg: StoreConfig, max: number): pg.Pool {
   const pool = new pg.Pool({
-    connectionString: url,
-    ...(cfg.password ? { password: cfg.password } : {}),
+    connectionString: withPassword(url, cfg.password),
     max,
     connectionTimeoutMillis: 10_000,
   });
