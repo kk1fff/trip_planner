@@ -48,7 +48,7 @@ test('MCP tools: block/hotel/plan/version tools, places semantics, validation, c
 
     // tool surface
     const names = (await m.client.listTools()).tools.map((t) => t.name).sort();
-    for (const n of ['augment_block', 'build_full_plan', 'create_block', 'create_project', 'delete_block', 'get_active_context', 'get_map_snapshot', 'get_project_plan', 'get_session_info', 'list_project_versions', 'remove_day_hotel', 'restore_project_version', 'set_day_hotel']) {
+    for (const n of ['augment_block', 'build_full_plan', 'create_block', 'create_project', 'delete_block', 'get_active_context', 'get_map_snapshot', 'get_project_plan', 'get_session_info', 'list_project_versions', 'point_at', 'remove_day_hotel', 'restore_project_version', 'set_day_hotel']) {
       assert.ok(names.includes(n), `tool ${n} is registered`);
     }
 

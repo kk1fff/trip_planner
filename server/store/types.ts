@@ -189,6 +189,8 @@ export interface SessionStore {
    * Records that an agent just used this session. Throttled to one write per 10 s and never
    * touches `expires_at`. Returns true when it wrote (so the caller can tell the phone).
    */
+  /** Highlights items on the user's screen (null clears). Not project content: no version, no history. */
+  setAgentFocus(sessionId: string, focus: { nodeKeys: string[]; message: string } | null): Promise<void>;
   markAgentSeen(sessionId: string): Promise<boolean>;
   setSessionPresence(sessionId: string, presence: Presence): Promise<void>;
   getSessionPresence(sessionId: string): Promise<StoredPresence | null>;

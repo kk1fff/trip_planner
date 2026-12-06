@@ -84,6 +84,13 @@ export interface DayHotel {
   updatedAt: string;
 }
 
+export interface AgentFocus {
+  /** Node keys (`blk:<id>` / `hotel:<id>`) to highlight. */
+  nodeKeys: string[];
+  message: string;
+  setAt: string;
+}
+
 export interface SessionState {
   sessionId: string;
   /** The single project this session is bound to (for its whole life). */
@@ -103,6 +110,8 @@ export interface SessionState {
   lastUserSeenAt: string;
   /** Last time an agent resolved this session over MCP (null if never). Does not extend the session. */
   lastAgentSeenAt: string | null;
+  /** What the agent is pointing at on this user's screen ("this is the one I mean"); null when nothing. */
+  agentFocus: AgentFocus | null;
   /** ISO time after which the session is purged. Only browser activity extends it. */
   expiresAt: string;
 }

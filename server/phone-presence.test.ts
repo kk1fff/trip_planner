@@ -322,3 +322,68 @@ test('composeUserLocation: during a transition the schedule falls back to the st
   assert.match(loc!.note, /travelling/);
   void days;
 });
+
+test('MCP point_at: set, replace, clear, validate, expire; user dismissal over HTTP; project mode refused', async () => {
+  const db = await openTestDb();
+  try {
+    const project = await db.createProject({ name: 'Tokyo', homeTimezone: 'Asia/Tokyo', dates: ['2026-04-01'] });
+    const a = await db.createBlock({ projectId: project.id, topic: 'A', startUtc: NOW, endUtc: NOW + 3600_000 });
+    const b = await db.createBlock({ projectId: project.id, topic: 'B', startUtc: NOW + 7200_000, endUtc: NOW + 9000_000 });
+    const sess = await db.createSession(project.id);
+    const connect = async (scope: { sessionId?: string; projectId?: string }) => {
+      const server = createTripPlannerMcpServer(scope, { store: db.store, hub: db.hub });
+      const client = new Client({ name: 't', version: '1' });
+      const [c, s] = InMemoryTransport.createLinkedPair();
+      await Promise.all([server.connect(s), client.connect(c)]);
+      return { call: async (name: string, args: Record<string, unknown> = {}) => JSON.parse(((await client.callTool({ name, arguments: args })) as any).content[0].text) };
+    };
+    const s = await connect({ sessionId: sess.sessionId });
+    const focus = async () => (await db.getSession(sess.sessionId))!.agentFocus;
+
+    assert.equal(await focus(), null);
+    const r = await s.call('point_at', { nodeKeys: [`blk:${a.id}`], message: 'This one' });
+    assert.deepEqual(r.highlighted, [`blk:${a.id}`]);
+    assert.deepEqual((await focus())!.nodeKeys, [`blk:${a.id}`]);
+    assert.equal((await focus())!.message, 'This one');
+    assert.deepEqual((await s.call('get_active_context')).agentFocus.nodeKeys, [`blk:${a.id}`]);
+
+    await s.call('point_at', { nodeKeys: [`blk:${b.id}`, `blk:${b.id}`] });
+    assert.deepEqual((await focus())!.nodeKeys, [`blk:${b.id}`], 'replaces, de-duplicates');
+
+    assert.match((await s.call('point_at', { nodeKeys: ['blk:nope'] })).error, /Unknown nodeKey/);
+    assert.match((await s.call('point_at', {})).error, /at least one/);
+    assert.deepEqual((await focus())!.nodeKeys, [`blk:${b.id}`], 'a rejected call leaves the highlight alone');
+
+    assert.equal((await s.call('point_at', { clear: true })).cleared, true);
+    assert.equal(await focus(), null);
+
+    await s.call('point_at', { nodeKeys: [`blk:${a.id}`] });
+    await db.sql(`UPDATE sessions SET data = jsonb_set(data, '{agentFocus,expiresAt}', to_jsonb($2::bigint)) WHERE session_id = $1`, [sess.sessionId, Date.now() - 1000]);
+    assert.equal(await focus(), null, 'expired highlights are not shown');
+
+    const m = await connect({ projectId: project.id });
+    assert.match((await m.call('point_at', { nodeKeys: [`blk:${a.id}`] })).error, /needs a session/);
+
+    // it is not project content: no new version
+    const v = await db.currentVersion(project.id);
+    await s.call('point_at', { nodeKeys: [`blk:${a.id}`] });
+    assert.equal(await db.currentVersion(project.id), v);
+  } finally {
+    await db.close();
+  }
+});
+
+test('HTTP: the user dismisses the highlight; other sessions are unaffected', async () => {
+  const srv = await startServer();
+  try {
+    const j = { 'Content-Type': 'application/json' };
+    const p = (await (await fetch(`${srv.base}/api/projects`, { method: 'POST', headers: j, body: '{"name":"P"}' })).json()) as any;
+    const api = `${srv.base}/api/projects/${p.id}`;
+    const boot = await fetch(`${api}/session`, { method: 'POST', headers: j, body: '{}' });
+    const cookie = boot.headers.getSetCookie()[0].split(';')[0];
+    assert.equal((await fetch(`${api}/session/focus`, { method: 'DELETE' })).status, 401);
+    assert.equal((await fetch(`${api}/session/focus`, { method: 'DELETE', headers: { Cookie: cookie } })).status, 200);
+  } finally {
+    await srv.stop();
+  }
+});

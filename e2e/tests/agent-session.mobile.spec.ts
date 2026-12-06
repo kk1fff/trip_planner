@@ -235,3 +235,64 @@ test('connected status, and reset disconnects the old id', async ({ page, api })
     await mcp.close();
   }
 });
+
+test('point_at: the agent highlights an item; the user or the agent can remove it', async ({ page, api }) => {
+  const { id, senso } = await seedTrip(api);
+  await openPhone(page, id);
+  const sid = await sessionIdFromSheet(page);
+  await page.getByTestId('agent-close').click();
+  const mcp = await connectMcp({ sessionId: sid });
+  try {
+    const skytree = page.getByLabel('Tokyo Skytree, 13:00–14:00');
+    await mcp.call('point_at', { nodeKeys: [`blk:${senso.id}`], message: 'This is the one I mean' });
+    const banner = page.getByTestId('agent-focus-banner');
+    await expect(banner).toContainText('This is the one I mean');
+    await expect(page.getByLabel('Senso-ji, 10:00–11:30')).toHaveAttribute('data-agent-focus', 'true');
+    await expect(skytree).not.toHaveAttribute('data-agent-focus', 'true');
+    expect((await mcp.call('get_active_context')).agentFocus.message).toBe('This is the one I mean');
+
+    // the user dismisses it
+    await page.getByTestId('agent-focus-dismiss').click();
+    await expect(banner).toBeHidden();
+    await expect.poll(async () => (await mcp.call('get_active_context')).agentFocus, { timeout: 10_000 }).toBeNull();
+
+    // the agent removes it
+    await mcp.call('point_at', { nodeKeys: [`blk:${senso.id}`] });
+    await expect(banner).toBeVisible();
+    await mcp.call('point_at', { clear: true });
+    await expect(banner).toBeHidden();
+
+    // tapping the highlighted card dismisses it too
+    await mcp.call('point_at', { nodeKeys: [`blk:${senso.id}`] });
+    await expect(banner).toBeVisible();
+    await page.getByLabel('Senso-ji, 10:00–11:30').click();
+    await expect(banner).toBeHidden();
+    await expect(page).toHaveScreenshot('agent-point-at.png', { mask: [page.getByTestId('sync-line')] });
+  } finally {
+    await mcp.close();
+  }
+});
+
+test('changed by the agent: a toast and an "Updated by Claude" marker that clears when tapped', async ({ page, api }) => {
+  const { id, senso } = await seedTrip(api);
+  await openPhone(page, id);
+  const sid = await sessionIdFromSheet(page);
+  await page.getByTestId('agent-close').click();
+  const mcp = await connectMcp({ sessionId: sid });
+  try {
+    await expect(page.getByTestId(`changed-blk:${senso.id}`)).toHaveCount(0);
+    await mcp.call('augment_block', { blockId: senso.id, notes: 'Arrive before 9 to beat the crowds' });
+    await expect(page.getByTestId('agent-toast')).toContainText('Claude updated 1 item');
+    const chip = page.getByTestId(`changed-blk:${senso.id}`);
+    await expect(chip).toBeVisible();
+
+    await page.reload();
+    await expect(page.getByTestId('phone-list')).toBeVisible();
+    await expect(chip).toBeVisible(); // remembered across a reload
+
+    await page.getByLabel('Senso-ji, 10:00–11:30').click();
+    await expect(chip).toHaveCount(0);
+  } finally {
+    await mcp.close();
+  }
+});

@@ -282,6 +282,11 @@ export function resetSession(projectId: string): Promise<{ session: AppSnapshot[
   return apiJson(`${proj(projectId)}/session/reset`, { method: 'POST', body: '{}' });
 }
 
+/** The user dismisses the agent's highlight. */
+export function dismissAgentFocus(projectId: string): Promise<unknown> {
+  return apiJson(`${proj(projectId)}/session/focus`, { method: 'DELETE' });
+}
+
 export function putSessionPresence(projectId: string, report: unknown): Promise<unknown> {
   return apiJson(`${proj(projectId)}/session/presence`, {
     method: 'PUT',

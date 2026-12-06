@@ -415,3 +415,23 @@ test('chooseFix: jitter near a boundary keeps the last reported fix; a real move
   const later = at(35.70001, 139.7, 61_000);
   assert.equal(chooseFix(a, later, 61_000), later, 'refreshes after a minute');
 });
+
+import { CHANGED_TTL_MS, agentChangedKeys, changeToast, mergeChanged } from './phone/changes.js';
+
+test('agentChangedKeys: only blocks an agent wrote that are new or newer than our copy', () => {
+  const b = (id: string, by: 'user' | 'agent', at: string) => ({ id, updatedBy: by, updatedAt: at }) as unknown as TripBlock;
+  const prev = [b('a', 'user', '1'), b('b', 'agent', '1'), b('c', 'agent', '1')];
+  const next = [b('a', 'agent', '2'), b('b', 'agent', '1'), b('c', 'user', '2'), b('d', 'agent', '1'), b('e', 'user', '1')];
+  assert.deepEqual(agentChangedKeys(prev, next), ['blk:a', 'blk:d']);
+  assert.deepEqual(agentChangedKeys(prev, prev), []);
+  assert.equal(changeToast(1), 'Claude updated 1 item');
+  assert.equal(changeToast(3), 'Claude updated 3 items');
+});
+
+test('mergeChanged: adds, expires after a day, forgets items that no longer exist', () => {
+  const now = 10 * CHANGED_TTL_MS;
+  const exists = (k: string) => k !== 'blk:gone';
+  const m = mergeChanged({ 'blk:old': now - CHANGED_TTL_MS - 1, 'blk:keep': now - 1000, 'blk:gone': now - 5 }, ['blk:new', 'blk:gone'], now, exists);
+  assert.deepEqual(Object.keys(m).sort(), ['blk:keep', 'blk:new']);
+  assert.equal(m['blk:new'], now);
+});

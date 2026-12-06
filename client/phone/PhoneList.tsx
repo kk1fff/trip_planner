@@ -34,6 +34,10 @@ interface Props {
   phoneTz: string | null;
   todoCounts: Map<string, TodoCount>;
   onTap: (key: string) => void;
+  /** Items the agent is pointing at (pulsing outline). */
+  focusKeys: Set<string>;
+  /** Items an agent changed since the user last looked ("Updated by Claude"). */
+  changedKeys: Set<string>;
   scrollRef: React.RefObject<HTMLElement | null>;
   onScroll: () => void;
   /** CSS length of the space the open sheet covers at the bottom. */
@@ -95,7 +99,7 @@ function NowBadge({ now, nowMs, phoneTz }: { now: Extract<NowPosition, { status:
   );
 }
 
-export const PhoneList: React.FC<Props> = ({ days, selKey, now, nowMs, tripTz, phoneTz, todoCounts, onTap, scrollRef, onScroll, bottomPad }) => {
+export const PhoneList: React.FC<Props> = ({ days, selKey, now, nowMs, tripTz, phoneTz, todoCounts, onTap, focusKeys, changedKeys, scrollRef, onScroll, bottomPad }) => {
   const inKey = now.status === 'in' ? now.nodeKey : null;
   const nextTitle = (() => {
     if (now.status !== 'gap' || !now.nextKey) return null;
@@ -106,6 +110,10 @@ export const PhoneList: React.FC<Props> = ({ days, selKey, now, nowMs, tripTz, p
   const renderNode = (n: PhoneNode) => {
     const sel = n.key === selKey;
     const isNow = n.key === inKey && now.status === 'in';
+    const focus = focusKeys.has(n.key);
+    const changed = changedKeys.has(n.key);
+    const focusAttr = focus ? { 'data-agent-focus': 'true' } : {};
+    const focusCls = focus ? 'phone-pulse ring-4 ring-amber-400' : '';
     const nowInfo = isNow ? (now as Extract<NowPosition, { status: 'in' }>) : null;
 
     if (n.kind === 'transition' && n.block) {
@@ -119,16 +127,18 @@ export const PhoneList: React.FC<Props> = ({ days, selKey, now, nowMs, tripTz, p
           <button
             type="button"
             data-key={n.key}
+            {...focusAttr}
             aria-pressed={sel}
             aria-label={`Transition: ${n.title}, ${n.startLabel}–${n.endLabel}, ${label}`}
             onClick={() => onTap(n.key)}
-            className={`relative ml-5 flex min-h-11 w-full min-w-0 items-center gap-1.5 border-0 border-l-2 border-dashed bg-transparent py-1.5 pl-3 text-left text-[11.5px] cursor-pointer ${
+            className={`relative ml-5 flex min-h-11 w-full min-w-0 items-center gap-1.5 border-0 border-l-2 border-dashed bg-transparent py-1.5 pl-3 text-left text-[11.5px] cursor-pointer ${focusCls} ${
               sel ? 'border-emerald-500 font-semibold text-emerald-700' : isNow ? 'font-bold' : 'border-slate-300 text-slate-600'
             }`}
             style={isNow ? { color: NOW_RED, borderColor: NOW_RED, borderStyle: 'solid' } : undefined}
           >
             <ModeIcon mode={b.travelMode} className="w-3.5 h-3.5 shrink-0 text-indigo-600" />
             <span className="min-w-0 truncate">{label}</span>
+            {changed && <span data-testid={`changed-${n.key}`} className="shrink-0 rounded-full bg-violet-100 px-1.5 text-[10px] font-bold text-violet-700">Updated by Claude</span>}
             {nowInfo && <span className="shrink-0 text-[10px] font-extrabold">· {nowInfo.minutesLeft} min left</span>}
           </button>
         </div>
@@ -146,10 +156,11 @@ export const PhoneList: React.FC<Props> = ({ days, selKey, now, nowMs, tripTz, p
           <button
             type="button"
             data-key={n.key}
+            {...focusAttr}
             aria-pressed={sel}
             aria-label={`${slot} hotel: ${n.title}${n.startLabel ? `, ${n.startLabel}` : ''}`}
             onClick={() => onTap(n.key)}
-            className={`my-[3px] min-h-11 flex-1 min-w-0 rounded-[11px] border border-l-4 bg-slate-50 px-2.5 py-2 text-left text-[12.5px] font-semibold cursor-pointer ${
+            className={`my-[3px] min-h-11 flex-1 min-w-0 rounded-[11px] border border-l-4 bg-slate-50 px-2.5 py-2 text-left text-[12.5px] font-semibold cursor-pointer ${focusCls} ${
               sel ? 'border-emerald-500 ring-2 ring-emerald-500/20' : 'border-slate-200'
             }`}
             style={{ borderLeftColor: CATEGORY_COLOR.hotel }}
@@ -176,11 +187,12 @@ export const PhoneList: React.FC<Props> = ({ days, selKey, now, nowMs, tripTz, p
         <button
           type="button"
           data-key={n.key}
+          {...focusAttr}
           {...(isNow ? { 'data-now-target': true } : {})}
           aria-pressed={sel}
           aria-label={`${n.title}, ${n.startLabel}–${n.endLabel}`}
           onClick={() => onTap(n.key)}
-          className={`relative my-[3px] block min-h-11 flex-1 min-w-0 overflow-hidden rounded-[11px] border border-l-4 bg-white px-2.5 py-2 text-left shadow-xs cursor-pointer ${
+          className={`relative my-[3px] block min-h-11 flex-1 min-w-0 overflow-hidden rounded-[11px] border border-l-4 bg-white px-2.5 py-2 text-left shadow-xs cursor-pointer ${focusCls} ${
             sel ? 'border-emerald-500 ring-[3px] ring-emerald-500/20' : isNow ? '' : 'border-slate-200'
           }`}
           style={{ borderLeftColor: color, ...(isNow && !sel ? { borderColor: NOW_RED, borderLeftColor: color, boxShadow: '0 0 0 2px #ef444433' } : {}) }}
@@ -195,6 +207,11 @@ export const PhoneList: React.FC<Props> = ({ days, selKey, now, nowMs, tripTz, p
             {[b.location, `${n.startLabel}–${n.endLabel}`].filter(Boolean).join(' · ')}
           </span>
           <span className="mt-1.5 flex flex-wrap gap-1.5">
+            {changed && (
+              <span data-testid={`changed-${n.key}`} className="inline-flex items-center rounded-full bg-violet-100 px-1.5 py-0.5 text-[10.5px] font-bold text-violet-700">
+                Updated by Claude
+              </span>
+            )}
             <Chip>{CATEGORY_LABEL[b.category] ?? 'Other'}</Chip>
             {b.places.length > 0 && (
               <Chip>
