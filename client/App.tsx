@@ -91,6 +91,8 @@ import { TodoPanel } from './components/TodoPanel';
 import type { TodoActions } from './components/TodoList';
 import { moveTodoLocal, setDoneLocal, sortTodos, todoCountsByBlock } from './todos';
 import { SerialQueue } from './versionSync';
+import { PhoneApp } from './phone/PhoneApp';
+import { useIsPhone } from './phone/useIsPhone';
 
 function ProjectView({
   projectId,
@@ -2600,6 +2602,7 @@ function ProjectView({
 }
 
 export default function App() {
+  const isPhone = useIsPhone();
   const [path, setPath] = useState(() => window.location.pathname + window.location.search);
   const legacyKey = useMemo(
     () => new URLSearchParams(window.location.search).get('session'),
@@ -2654,6 +2657,7 @@ export default function App() {
     );
   }
   void path;
+  if (projectId && isPhone) return <PhoneApp key={projectId} projectId={projectId} />;
   if (projectId) return <ProjectView key={projectId} projectId={projectId} onNavigate={navigate} />;
   return <Landing onNavigate={navigate} legacyFailed={legacyState === 'failed'} />;
 }
