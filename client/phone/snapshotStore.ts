@@ -86,8 +86,24 @@ export function loadTrip(projectId: string, store: KV | null = browserStore()): 
     const p = o.project;
     if (!isObj(p) || p.id !== projectId || typeof p.name !== 'string' || typeof p.homeTimezone !== 'string' || !Array.isArray(p.dates)) return null;
     if (!Array.isArray(o.blocks) || !Array.isArray(o.hotels) || !Array.isArray(o.todos)) return null;
-    if (!o.blocks.every((b) => isObj(b) && typeof b.id === 'string' && typeof b.startUtc === 'number' && typeof b.endUtc === 'number')) return null;
-    if (!o.hotels.every((h) => isObj(h) && typeof h.id === 'string' && typeof h.localDate === 'string')) return null;
+    if (!p.dates.every((d) => typeof d === 'string')) return null;
+    if (
+      !o.blocks.every(
+        (b) =>
+          isObj(b) &&
+          typeof b.id === 'string' &&
+          (b.kind === 'activity' || b.kind === 'transition') &&
+          typeof b.startUtc === 'number' &&
+          typeof b.endUtc === 'number' &&
+          typeof b.topic === 'string' &&
+          typeof b.category === 'string' &&
+          typeof b.travelMode === 'string' &&
+          Array.isArray(b.places)
+      )
+    )
+      return null;
+    if (!o.hotels.every((h) => isObj(h) && typeof h.id === 'string' && typeof h.localDate === 'string' && typeof h.name === 'string' && (h.slot === 'start' || h.slot === 'end'))) return null;
+    if (!o.todos.every((t) => isObj(t) && typeof t.id === 'string' && typeof t.title === 'string')) return null;
     return o as unknown as StoredTrip;
   } catch {
     return null;

@@ -27,6 +27,21 @@ function placementStart(n: PhoneNode): number {
  * day are handled by the instants themselves.
  */
 export function computeNowPosition(days: PhoneDay[], nowMs: number, tripTz: string): NowPosition {
+  // A block that runs past midnight is still in progress after its day is over (and after the
+  // trip's last day), so look at every block before deciding by date.
+  const all = days.flatMap((d) => d.nodes).filter((n) => n.kind === 'activity' || n.kind === 'transition');
+  const current = all.find((n) => n.startUtc !== null && n.endUtc !== null && n.startUtc <= nowMs && nowMs < n.endUtc);
+  if (current && current.startUtc !== null && current.endUtc !== null) {
+    const span = current.endUtc - current.startUtc;
+    return {
+      status: 'in',
+      dayIndex: current.dayIndex,
+      nodeKey: current.key,
+      minutesLeft: Math.max(1, Math.ceil((current.endUtc - nowMs) / 60000)),
+      progress: span > 0 ? Math.min(1, Math.max(0, (nowMs - current.startUtc) / span)) : 0,
+    };
+  }
+
   const today = utcMsToZonedParts(nowMs, tripTz).dateStr;
   const day = days.find((d) => d.date === today);
   if (!day) {
@@ -34,19 +49,6 @@ export function computeNowPosition(days: PhoneDay[], nowMs: number, tripTz: stri
     const last = days[days.length - 1]?.date;
     const relation = !first || today < first ? 'before' : last && today > last ? 'after' : 'between';
     return { status: 'outside', relation };
-  }
-
-  const timed = day.nodes.filter((n) => n.kind === 'activity' || n.kind === 'transition');
-  const current = timed.find((n) => n.startUtc !== null && n.endUtc !== null && n.startUtc <= nowMs && nowMs < n.endUtc);
-  if (current && current.startUtc !== null && current.endUtc !== null) {
-    const span = current.endUtc - current.startUtc;
-    return {
-      status: 'in',
-      dayIndex: day.index,
-      nodeKey: current.key,
-      minutesLeft: Math.max(1, Math.ceil((current.endUtc - nowMs) / 60000)),
-      progress: span > 0 ? Math.min(1, Math.max(0, (nowMs - current.startUtc) / span)) : 0,
-    };
   }
 
   const before = day.nodes.find((n) => placementStart(n) > nowMs);

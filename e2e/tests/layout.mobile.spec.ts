@@ -28,7 +28,9 @@ const jstMs = (date: string, hhmm: string) => {
   return Date.UTC(y, m - 1, d, h - 9, mi);
 };
 
-async function openPhone(page: Page, id: string) {
+/** Opens the phone view with a frozen clock (default: before the trip starts, so no now pointer). */
+async function openPhone(page: Page, id: string, at = jstMs('2026-03-20', '12:00')) {
+  await page.clock.setFixedTime(at);
   await page.goto(`/p/${id}`);
   await expect(page.getByTestId('phone-list')).toBeVisible();
   await expect(page.getByTestId('sync-line')).toContainText('Saved · synced');
@@ -36,8 +38,7 @@ async function openPhone(page: Page, id: string) {
 
 test('phone view: linear days, view-only header, folded map, no horizontal overflow', async ({ page, api }) => {
   const { id } = await seedTrip(api);
-  await page.clock.setFixedTime(jstMs('2026-03-20', '12:00')); // trip not started: no now pointer
-  await openPhone(page, id);
+  await openPhone(page, id, jstMs('2026-03-20', '12:00'));
 
   await expect(page.getByTestId('view-only-tag')).toBeVisible();
   await expect(page.getByTestId('schedule-grid-body')).toHaveCount(0); // desktop tree is not mounted
@@ -176,8 +177,19 @@ test('phone view: day chips jump and scroll-spy keeps the active chip in sync', 
   await page.getByTestId('day-chip-1').click();
   await expect(page.getByTestId('day-chip-1')).toHaveAttribute('aria-current', 'true');
   await expect(page.getByLabel('Meiji Jingu, 09:00–10:30')).toBeInViewport();
+  await page.waitForTimeout(1000); // past the scroll-spy lock: the chip must stay on Day 2
+  await expect(page.getByTestId('day-chip-1')).toHaveAttribute('aria-current', 'true');
   await page.getByTestId('phone-list').evaluate((el) => el.scrollTo({ top: 0 }));
   await expect(page.getByTestId('day-chip-0')).toHaveAttribute('aria-current', 'true');
+});
+
+test('phone view: a last day shorter than the screen still becomes the active day', async ({ page, api }) => {
+  const { id } = await seedTrip(api); // Day 3 has no blocks
+  await openPhone(page, id);
+  await page.getByTestId('day-chip-2').click();
+  await expect(page.getByTestId('day-chip-2')).toHaveAttribute('aria-current', 'true');
+  await page.waitForTimeout(1000);
+  await expect(page.getByTestId('day-chip-2')).toHaveAttribute('aria-current', 'true');
 });
 
 test('phone view: renders from localStorage when the server is unreachable; offline map has pins but no tiles', async ({ page, api, context }) => {
@@ -192,9 +204,11 @@ test('phone view: renders from localStorage when the server is unreachable; offl
   await expect(page.getByLabel('Senso-ji, 10:00–11:30')).toBeVisible();
   await expect(page.getByTestId('offline-banner')).toContainText('Offline');
   await expect(page.getByTestId('sync-line')).toContainText('Offline · saved copy');
+  await context.setOffline(true); // the phone itself reports being offline: Refresh is disabled
   await page.getByTestId('phone-menu-btn').click();
   await expect(page.getByTestId('refresh-now')).toBeDisabled();
   await page.getByTestId('phone-menu-btn').click();
+  await context.setOffline(false);
 
   await page.getByLabel('Senso-ji, 10:00–11:30').click();
   await page.getByTestId('sheet-up').click();
@@ -204,12 +218,39 @@ test('phone view: renders from localStorage when the server is unreachable; offl
   await expect(page.locator('[data-testid="phone-map-canvas"] path.leaflet-interactive, [data-testid="phone-map-canvas"] svg path').first()).toBeAttached();
   await expect(page).toHaveScreenshot('phone-offline-map.png', { mask: [page.getByTestId('sync-line')] });
 
-  // Back online: banner goes away and Refresh is enabled again.
+  // The server is reachable again: the real Refresh action (no synthetic events) brings the live copy back.
   await page.unroute('**/api/**');
-  await context.setOffline(false);
-  await page.evaluate(() => window.dispatchEvent(new Event('online')));
+  await page.getByTestId('phone-menu-btn').click();
+  await expect(page.getByTestId('refresh-now')).toBeEnabled();
+  await page.getByTestId('refresh-now').click();
   await expect(page.getByTestId('offline-banner')).toHaveCount(0);
   await expect(page.getByTestId('sync-line')).toContainText('Saved · synced');
+});
+
+test('phone view: a saved copy with the wrong shape is ignored and the trip loads from the network', async ({ page, api }) => {
+  const { id } = await seedTrip(api);
+  await openPhone(page, id);
+  await page.evaluate((pid) => {
+    const k = `tripcanvas_phone_snapshot_v1:${pid}`;
+    const o = JSON.parse(localStorage.getItem(k)!);
+    delete o.blocks[0].places;
+    localStorage.setItem(k, JSON.stringify(o));
+  }, id);
+  await page.reload();
+  await expect(page.getByLabel('Senso-ji, 10:00–11:30')).toBeVisible();
+  await expect(page.getByTestId('sync-line')).toContainText('Saved · synced');
+});
+
+test('phone view: a transient server error recovers by itself', async ({ page, api }) => {
+  const { id } = await seedTrip(api);
+  await openPhone(page, id);
+  let fail = true;
+  await page.route('**/api/projects/*/snapshot', (r) => (fail ? r.abort() : r.continue()));
+  await page.reload();
+  await expect(page.getByTestId('offline-banner')).toBeVisible();
+  await expect(page.getByLabel('Senso-ji, 10:00–11:30')).toBeVisible(); // from the saved copy meanwhile
+  fail = false;
+  await expect(page.getByTestId('offline-banner')).toHaveCount(0, { timeout: 15000 }); // 5 s retry
 });
 
 test('phone view: a broken or missing localStorage never stops the app', async ({ page, api }) => {
@@ -217,6 +258,7 @@ test('phone view: a broken or missing localStorage never stops the app', async (
   await page.addInitScript(() => {
     Object.defineProperty(window, 'localStorage', { get() { throw new DOMException('denied', 'SecurityError'); } });
   });
+  await page.clock.setFixedTime(jstMs('2026-03-20', '12:00'));
   await page.goto(`/p/${id}`);
   await expect(page.getByLabel('Senso-ji, 10:00–11:30')).toBeVisible();
   await expect(page.getByTestId('sync-line')).toContainText('not saved on this phone');
@@ -224,8 +266,7 @@ test('phone view: a broken or missing localStorage never stops the app', async (
 
 test('phone view: selection, day and sheet level are restored on reopen', async ({ page, api }) => {
   const { id } = await seedTrip(api);
-  await page.clock.setFixedTime(jstMs('2026-03-20', '12:00'));
-  await openPhone(page, id);
+  await openPhone(page, id, jstMs('2026-03-20', '12:00'));
   await page.getByLabel('Tokyo Skytree, 13:00–14:00').click();
   await page.getByTestId('sheet-up').click();
   await expect(page.getByTestId('phone-sheet')).toHaveAttribute('data-level', '2');
@@ -237,8 +278,7 @@ test('phone view: selection, day and sheet level are restored on reopen', async 
 test.describe('now pointer', () => {
   test('in a gap: red line before the next item, Now button, timezone strip with both clocks', async ({ page, api }) => {
     const { id } = await seedTrip(api);
-    await page.clock.setFixedTime(jstMs(D1, '12:20')); // phone (UTC) says 03:20
-    await openPhone(page, id);
+      await openPhone(page, id, jstMs(D1, '12:20'));
     const line = page.getByTestId('now-line');
     await expect(line).toBeVisible();
     await expect(line).toContainText('NOW 12:20');
@@ -259,8 +299,7 @@ test.describe('now pointer', () => {
 
   test('in progress: badge, minutes left and progress replace the line; button hidden at details level', async ({ page, api }) => {
     const { id } = await seedTrip(api);
-    await page.clock.setFixedTime(jstMs(D1, '10:30'));
-    await openPhone(page, id);
+      await openPhone(page, id, jstMs(D1, '10:30'));
     await expect(page.getByTestId('now-line')).toHaveCount(0);
     await expect(page.getByTestId('now-badge')).toContainText('NOW · 60 min left');
     await expect(page).toHaveScreenshot('phone-now-in-progress.png', { mask: [page.getByTestId('sync-line')] });
@@ -273,8 +312,7 @@ test.describe('now pointer', () => {
 
   test('uses the trip timezone: 20:30Z on Apr 1 is already Apr 2 in Tokyo', async ({ page, api }) => {
     const { id } = await seedTrip(api);
-    await page.clock.setFixedTime(Date.UTC(2026, 3, 1, 20, 30)); // 05:30 JST Apr 2, 20:30 UTC Apr 1
-    await openPhone(page, id);
+      await openPhone(page, id, Date.UTC(2026, 3, 1, 20, 30));
     await expect(page.getByTestId('now-line')).toContainText('NOW 05:30');
     await expect(page.getByTestId('day-chip-1').getByTestId('day-chip-now')).toBeVisible();
     await expect(page.getByTestId('now-line')).toBeInViewport();
@@ -282,8 +320,7 @@ test.describe('now pointer', () => {
 
   test('outside the trip there is no pointer and no button', async ({ page, api }) => {
     const { id } = await seedTrip(api);
-    await page.clock.setFixedTime(jstMs('2026-05-01', '12:00'));
-    await openPhone(page, id);
+      await openPhone(page, id, jstMs('2026-05-01', '12:00'));
     await expect(page.getByTestId('now-line')).toHaveCount(0);
     await expect(page.getByTestId('now-btn')).toBeHidden();
     await expect(page.getByTestId('day-chip-now')).toHaveCount(0);

@@ -442,3 +442,9 @@ body.todo-dnd { user-select: none; -webkit-user-select: none; cursor: grabbing; 
   .todo-overlay-sheet,
   .todo-backdrop { transition: none; }
 }
+
+@media (prefers-reduced-motion: reduce) {
+  .phone-motion {
+    transition: none !important;
+  }
+}

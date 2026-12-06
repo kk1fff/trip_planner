@@ -194,7 +194,8 @@ export const PhoneSheet: React.FC<Props> = ({ level, node, dayNodes, hasPrev, ha
   useEffect(() => {
     if (level === 0) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') dispatch({ type: 'down' });
+      // Escape closes an open menu or todo list first; only then does it step the sheet back.
+      if (e.key === 'Escape' && !document.querySelector('[data-testid="phone-menu"], [data-testid="phone-todos"]')) dispatch({ type: 'down' });
     };
     document.addEventListener('keydown', onKey);
     return () => document.removeEventListener('keydown', onKey);
@@ -248,7 +249,7 @@ export const PhoneSheet: React.FC<Props> = ({ level, node, dayNodes, hasPrev, ha
       inert={folded}
       data-testid="phone-sheet"
       data-level={level}
-      className="absolute inset-x-0 bottom-0 z-40 flex flex-col overflow-hidden rounded-t-[18px] border-t border-slate-200 bg-white shadow-[0_-6px_24px_rgba(15,23,42,.15)]"
+      className="phone-motion absolute inset-x-0 bottom-0 z-40 flex flex-col overflow-hidden rounded-t-[18px] border-t border-slate-200 bg-white shadow-[0_-6px_24px_rgba(15,23,42,.15)]"
       style={{
         height: SHEET_HEIGHT[level === 0 ? 1 : level],
         transform: folded ? 'translateY(100%)' : 'none',
@@ -313,7 +314,7 @@ export const PhoneSheet: React.FC<Props> = ({ level, node, dayNodes, hasPrev, ha
 
           <div
             data-testid="phone-map-wrap"
-            className="relative min-h-0 overflow-hidden border-t border-slate-200 bg-slate-200"
+            className="phone-motion relative min-h-0 overflow-hidden border-t border-slate-200 bg-slate-200"
             style={{ flex: level === 3 ? '0 0 170px' : level === 2 ? '1 1 0' : '0 0 0', transition: 'flex-basis .28s ease' }}
           >
             {level >= 2 && (

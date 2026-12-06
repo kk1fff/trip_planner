@@ -226,7 +226,14 @@ export const PhoneList: React.FC<Props> = ({ days, selKey, now, nowMs, tripTz, p
       {days.map((d) => {
         const gapHere = now.status === 'gap' && now.dayIndex === d.index ? now : null;
         return (
-          <section key={d.date} data-day={d.index} data-testid={`day-${d.index}`} aria-label={`Day ${d.index + 1}`}>
+          <section
+            key={d.date}
+            data-day={d.index}
+            data-testid={`day-${d.index}`}
+            aria-label={`Day ${d.index + 1}`}
+            // the last day always fills the screen, so a short one can still scroll up under its header
+            className={d.index === days.length - 1 ? 'min-h-full' : undefined}
+          >
             <h2 className="sticky top-0 z-[5] m-0 flex items-baseline gap-2 border-b border-slate-200 bg-white/95 px-3 pb-2 pt-2.5 backdrop-blur">
               <b className="text-sm">Day {d.index + 1}</b>
               <span className="text-xs font-normal text-slate-500">{formatNiceDate(d.date)}</span>
@@ -247,7 +254,7 @@ export const PhoneList: React.FC<Props> = ({ days, selKey, now, nowMs, tripTz, p
           </section>
         );
       })}
-      <div aria-hidden style={{ height: bottomPad, transition: 'height .28s ease' }} />
+      <div aria-hidden className="phone-motion" style={{ height: bottomPad, transition: 'height .28s ease' }} />
     </main>
   );
 };

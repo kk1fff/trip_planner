@@ -136,6 +136,20 @@ test('now: DST fall-back day (New York 2026-11-01) keeps the 01:30 hour that hap
   assert.equal(computeNowPosition(days, second, NY).status, 'gap'); // the same wall-clock 01:30, an hour later
 });
 
+test('now: an overnight block is still in progress after midnight, and after the last day ends', () => {
+  const days = buildPhoneDays(project(TOKYO, ['2026-04-01', '2026-04-02']), [
+    blk('night', TOKYO, '2026-04-01', '23:00', '23:30', { endUtc: at('2026-04-02', '02:00', TOKYO) }),
+    blk('last', TOKYO, '2026-04-02', '22:00', '23:00', { endUtc: at('2026-04-03', '01:00', TOKYO) }),
+  ], []);
+  const a = computeNowPosition(days, T('2026-04-02', '01:00'), TOKYO);
+  assert.equal(a.status === 'in' && a.nodeKey, 'blk:night');
+  assert.equal(a.status === 'in' && a.dayIndex, 0);
+  assert.equal(a.status === 'in' && a.minutesLeft, 60);
+  const b = computeNowPosition(days, T('2026-04-03', '00:30'), TOKYO); // trip-local date is past the last day
+  assert.equal(b.status === 'in' && b.nodeKey, 'blk:last');
+  assert.equal(computeNowPosition(days, T('2026-04-03', '01:00'), TOKYO).status, 'outside');
+});
+
 test('timezone notice: only when offsets differ; names both zones and the gap', () => {
   const now = Date.UTC(2026, 3, 1, 12, 0);
   const n = timezoneNotice(TOKYO, 'America/Los_Angeles', now)!;
@@ -229,6 +243,15 @@ test('snapshot store: quota error evicts other trips and retries; a failed save 
   saveTrip('p1', trip(), 1, alwaysFull);
   assert.deepEqual(saveTrip('p1', { ...trip(), currentVersionNum: 7 }, 2, alwaysFull), { ok: false, reason: 'quota' });
   assert.equal(loadTrip('p1', alwaysFull)!.currentVersionNum, 3, 'old copy still readable');
+});
+
+test('snapshot store: a copy with missing block fields is rejected rather than crashing the render', () => {
+  const s = memStore();
+  saveTrip('p1', trip(), 1, s);
+  const raw = JSON.parse(s.getItem('tripcanvas_phone_snapshot_v1:p1')!);
+  delete raw.blocks[0].places;
+  s.setItem('tripcanvas_phone_snapshot_v1:p1', JSON.stringify(raw));
+  assert.equal(loadTrip('p1', s), null);
 });
 
 test('snapshot store: corrupt or foreign data is rejected', () => {

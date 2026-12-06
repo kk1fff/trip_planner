@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState } from 'react';
+import React, { Component, useCallback, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState } from 'react';
 import { ArrowDown, ArrowUp, Clock, Crosshair, ListChecks, MoreVertical, RefreshCw, Eye, WifiOff, X, Check } from 'lucide-react';
 import type { AppSnapshot, DayHotel, Project, Todo, TripBlock } from '../../shared/types';
 import { formatNiceDate } from '../../shared/timezone';
@@ -22,9 +22,34 @@ interface TripData {
 }
 
 const NOW_TICK_MS = 30_000;
+const FETCH_TIMEOUT_MS = 20_000;
+const RETRY_DELAYS_MS = [5_000, 15_000, 60_000];
+const STALE_AFTER_MS = 60_000;
+
+/** A hung request on a half-dead connection must not leave the app "loading" forever. */
+function withTimeout<T>(p: Promise<T>, ms: number): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const id = window.setTimeout(() => reject(new Error('Timed out')), ms);
+    p.then(
+      (v) => {
+        window.clearTimeout(id);
+        resolve(v);
+      },
+      (e) => {
+        window.clearTimeout(id);
+        reject(e);
+      }
+    );
+  });
+}
 const NOW_RED = '#ef4444';
 
 function ReadOnlyTodos({ data, onClose }: { data: TripData; onClose: () => void }) {
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => e.key === 'Escape' && onClose();
+    document.addEventListener('keydown', onKey);
+    return () => document.removeEventListener('keydown', onKey);
+  }, [onClose]);
   const titleOf = useMemo(() => new Map(data.blocks.map((b) => [b.id, b.topic])), [data.blocks]);
   const groups = useMemo(() => {
     const m = new Map<string, Todo[]>();
@@ -39,7 +64,7 @@ function ReadOnlyTodos({ data, onClose }: { data: TripData; onClose: () => void 
       <div className="flex h-11 shrink-0 items-center gap-2 border-b border-slate-200 px-3">
         <b className="flex-1 text-sm">Todos</b>
         <span className="rounded-md border border-slate-200 bg-slate-100 px-1.5 text-[10px] font-bold text-slate-600">View only</span>
-        <button type="button" aria-label="Close todos" onClick={onClose} className="grid h-10 w-10 place-items-center rounded-lg border-0 bg-transparent text-slate-600 cursor-pointer">
+        <button type="button" aria-label="Close todos" autoFocus onClick={onClose} className="grid h-10 w-10 place-items-center rounded-lg border-0 bg-transparent text-slate-600 cursor-pointer">
           <X className="w-5 h-5" />
         </button>
       </div>
@@ -81,6 +106,9 @@ export function PhoneApp({ projectId }: { projectId: string }) {
   const [menuOpen, setMenuOpen] = useState(false);
   const [todosOpen, setTodosOpen] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
+  const failures = useRef(0);
+  const expiredCount = useRef(0);
+  const lastSyncRef = useRef(0);
 
   const offline = !online || fetchFailed;
 
@@ -96,14 +124,22 @@ export function PhoneApp({ projectId }: { projectId: string }) {
       const next = { project: snap.project, blocks: snap.blocks, hotels: snap.hotels, todos: snap.todos ?? [], currentVersionNum: snap.currentVersionNum };
       setData({ ...next, savedAt: now });
       setFetchFailed(false);
+      failures.current = 0;
+      expiredCount.current = 0;
+      lastSyncRef.current = now;
       setPersistFailed(!saveTrip(projectId, next, now).ok);
       rememberProject({ id: snap.project.id, name: snap.project.name }, false);
     };
 
     (async () => {
       try {
-        await bootstrapSession(projectId);
-        const snap = await fetchSnapshot(projectId);
+        const snap = await withTimeout(
+          (async () => {
+            await bootstrapSession(projectId);
+            return fetchSnapshot(projectId);
+          })(),
+          FETCH_TIMEOUT_MS
+        );
         if (cancelled) return;
         apply(snap);
         setLoading(false);
@@ -111,9 +147,10 @@ export function PhoneApp({ projectId }: { projectId: string }) {
           onSnapshot: apply,
           onStatus: () => {},
           onSessionExpired: () => {
+            const delay = Math.min(60_000, 1500 * 2 ** expiredCount.current++);
             window.setTimeout(() => {
               if (!cancelled && navigator.onLine) setBootNonce((n) => n + 1);
-            }, 1500);
+            }, delay);
           },
           onProjectDeleted: () => {
             if (cancelled) return;
@@ -143,6 +180,15 @@ export function PhoneApp({ projectId }: { projectId: string }) {
     };
   }, [projectId, bootNonce]);
 
+  // A failure that is not "the phone is offline" (server restart, captive portal, timeout) retries by itself.
+  useEffect(() => {
+    if (!fetchFailed || !online) return;
+    const delay = RETRY_DELAYS_MS[Math.min(failures.current, RETRY_DELAYS_MS.length - 1)];
+    failures.current += 1;
+    const id = window.setTimeout(() => setBootNonce((n) => n + 1), delay);
+    return () => window.clearTimeout(id);
+  }, [fetchFailed, online, bootNonce]);
+
   useEffect(() => {
     const on = () => {
       setOnline(true);
@@ -162,7 +208,10 @@ export function PhoneApp({ projectId }: { projectId: string }) {
     const tick = () => setNowMs(Date.now());
     const id = window.setInterval(tick, NOW_TICK_MS);
     const vis = () => {
-      if (document.visibilityState === 'visible') tick();
+      if (document.visibilityState !== 'visible') return;
+      tick();
+      // Resumed from sleep: the live stream may be dead, so pull the latest if our copy is old.
+      if (navigator.onLine && Date.now() - lastSyncRef.current > STALE_AFTER_MS) setBootNonce((n) => n + 1);
     };
     document.addEventListener('visibilitychange', vis);
     return () => {
@@ -222,6 +271,16 @@ export function PhoneApp({ projectId }: { projectId: string }) {
     saveView(projectId, { sel: sheet.sel, level: sheet.level, dayIndex: Math.min(activeDay, Math.max(0, days.length - 1)) });
   }, [projectId, data, sheet.sel, sheet.level, activeDay, days.length]);
 
+  const prevSel = useRef<string | null>(null);
+  useEffect(() => {
+    const was = prevSel.current;
+    prevSel.current = sheet.sel;
+    if (was && !sheet.sel) {
+      // the sheet just went inert: hand focus back to the row the user came from
+      listRef.current?.querySelector<HTMLElement>(`[data-key="${CSS.escape(was)}"]`)?.focus({ preventScroll: true });
+    }
+  }, [sheet.sel]);
+
   const selNode = sheet.sel ? (byKey.get(sheet.sel) ?? null) : null;
   const selIndex = selNode ? flat.indexOf(selNode) : -1;
 
@@ -250,11 +309,13 @@ export function PhoneApp({ projectId }: { projectId: string }) {
     const list = listRef.current;
     if (!list) return;
     // scroll-spy: the last day whose header has reached the top
-    if (Date.now() >= spyLockUntil.current) {
+    if (performance.now() >= spyLockUntil.current) {
+      const sections = list.querySelectorAll<HTMLElement>('section[data-day]');
       let cur = 0;
-      list.querySelectorAll<HTMLElement>('section[data-day]').forEach((s, i) => {
+      sections.forEach((s, i) => {
         if (s.offsetTop - list.scrollTop <= 48) cur = i;
       });
+      if (sections.length > 0 && list.scrollTop > 0 && list.scrollTop + list.clientHeight >= list.scrollHeight - 2) cur = sections.length - 1;
       setActiveDay((d) => (d === cur ? d : cur));
     }
     const target = list.querySelector<HTMLElement>('[data-now-target]');
@@ -287,7 +348,7 @@ export function PhoneApp({ projectId }: { projectId: string }) {
     const sec = list?.querySelector<HTMLElement>(`section[data-day="${i}"]`);
     if (!list || !sec) return;
     setActiveDay(i);
-    spyLockUntil.current = Date.now() + 700;
+    spyLockUntil.current = performance.now() + 700;
     window.setTimeout(measure, 720);
     list.scrollTo({ top: sec.offsetTop, behavior: smooth() });
   };
@@ -301,7 +362,7 @@ export function PhoneApp({ projectId }: { projectId: string }) {
       const r = target.getBoundingClientRect();
       const header = list.querySelector<HTMLElement>('h2')?.getBoundingClientRect().height ?? 40;
       const visible = lr.height - sheetPx() - header;
-      spyLockUntil.current = Date.now() + 700;
+      spyLockUntil.current = performance.now() + 700;
       window.setTimeout(measure, 720);
       list.scrollTo({ top: list.scrollTop + (r.top - lr.top) - header - Math.max(0, (visible - r.height) / 3), behavior });
     },
@@ -363,7 +424,9 @@ export function PhoneApp({ projectId }: { projectId: string }) {
   const closeMenu = () => setMenuOpen(false);
   useEffect(() => {
     if (!menuOpen) return;
-    const onKey = (e: KeyboardEvent) => e.key === 'Escape' && setMenuOpen(false);
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setMenuOpen(false);
+    };
     document.addEventListener('keydown', onKey);
     return () => document.removeEventListener('keydown', onKey);
   }, [menuOpen]);
@@ -438,9 +501,10 @@ export function PhoneApp({ projectId }: { projectId: string }) {
             type="button"
             role="menuitem"
             data-testid="refresh-now"
-            disabled={offline}
+            disabled={!online}
             onClick={() => {
               closeMenu();
+              failures.current = 0;
               setBootNonce((n) => n + 1);
             }}
             className="flex min-h-11 w-full items-start gap-2 rounded-lg border-0 bg-transparent p-2 text-left text-[12.5px] cursor-pointer disabled:cursor-default disabled:opacity-45"
@@ -448,7 +512,7 @@ export function PhoneApp({ projectId }: { projectId: string }) {
             <RefreshCw className={`mt-0.5 h-4 w-4 shrink-0 ${loading ? 'animate-spin' : ''}`} />
             <span>
               Refresh now
-              <small className="block text-[11px] text-slate-500">{offline ? 'Needs a connection' : 'Pull the latest from the server'}</small>
+              <small className="block text-[11px] text-slate-500">{!online ? 'Needs a connection' : fetchFailed ? 'Server unreachable: tap to retry' : 'Pull the latest from the server'}</small>
             </span>
           </button>
           <button
@@ -536,7 +600,7 @@ export function PhoneApp({ projectId }: { projectId: string }) {
           data-testid="now-btn"
           data-dir={nowDir}
           onClick={() => jumpToNow(window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth')}
-          className={`absolute right-3 z-[35] inline-flex h-11 items-center gap-1.5 rounded-full px-3.5 text-[12.5px] font-bold cursor-pointer ${
+          className={`phone-motion absolute right-3 z-[35] inline-flex h-11 items-center gap-1.5 rounded-full px-3.5 text-[12.5px] font-bold cursor-pointer ${
             nowDir === 'here' ? 'border border-red-200 bg-white text-red-500 shadow-md' : 'border-0 text-white shadow-lg'
           }`}
           style={{ bottom: nowBottom, transition: 'bottom .28s ease', ...(nowDir === 'here' ? {} : { background: NOW_RED }) }}
@@ -562,4 +626,31 @@ export function PhoneApp({ projectId }: { projectId: string }) {
       {todosOpen && <ReadOnlyTodos data={data} onClose={() => setTodosOpen(false)} />}
     </div>
   );
+}
+
+/**
+ * A saved copy that no longer matches what the code expects must not brick the phone view:
+ * drop it and start from the network.
+ */
+export class PhoneBoundary extends Component<{ projectId: string }, { failed: boolean; attempt: number }> {
+  state = { failed: false, attempt: 0 };
+  static getDerivedStateFromError() {
+    return { failed: true };
+  }
+  componentDidCatch() {
+    forgetTrip(this.props.projectId);
+  }
+  render() {
+    if (this.state.failed) {
+      return (
+        <div data-testid="phone-crashed" className="flex h-dvh flex-col items-center justify-center gap-3 bg-slate-50 px-6 text-center text-sm text-slate-600">
+          <p className="m-0">Something went wrong showing this trip. The saved copy was cleared.</p>
+          <button type="button" onClick={() => this.setState((s) => ({ failed: false, attempt: s.attempt + 1 }))} className="h-11 rounded-xl border border-slate-300 bg-white px-4 font-semibold cursor-pointer">
+            Reload trip
+          </button>
+        </div>
+      );
+    }
+    return <PhoneApp key={this.state.attempt} projectId={this.props.projectId} />;
+  }
 }
