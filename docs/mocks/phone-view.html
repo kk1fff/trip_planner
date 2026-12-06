@@ -1,0 +1,633 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>TripCanvas – Phone view (UI mock)</title>
+<!--
+  UI mock only. Palette mirrors the real app (Tailwind slate/blue/emerald, category left-border colours from
+  ScheduleGrid.tsx). Interactive: tap items, drag/tap the bottom sheet, toggle offline from the left panel
+  (on a real phone the left panel is hidden and the app fills the screen).
+-->
+<style>
+  :root{
+    --s50:#f8fafc;--s100:#f1f5f9;--s200:#e2e8f0;--s300:#cbd5e1;--s400:#94a3b8;--s500:#64748b;--s600:#475569;--s700:#334155;--s900:#0f172a;
+    --b50:#eff6ff;--b100:#dbeafe;--b500:#3b82f6;--b600:#2563eb;--b700:#1d4ed8;
+    --e50:#ecfdf5;--e200:#a7f3d0;--e500:#10b981;--e700:#047857;
+    --a50:#fffbeb;--a100:#fef3c7;--a200:#fde68a;--a500:#f59e0b;--a700:#b45309;
+    --v500:#8b5cf6;--r500:#f43f5e;--i600:#4f46e5;
+    --bar:60px;
+  }
+  *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+  html,body{height:100%;margin:0}
+  body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Inter,sans-serif;font-size:13px;color:var(--s900);background:#0b1220;display:flex;gap:32px;align-items:center;justify-content:center;padding:20px}
+  button{font:inherit;color:inherit;cursor:pointer}
+  .ic{width:16px;height:16px;stroke:currentColor;fill:none;stroke-width:2;stroke-linecap:round;stroke-linejoin:round;flex-shrink:0}
+  .ic.sm{width:13px;height:13px}
+  .mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace}
+
+  /* ================= mock chrome (not part of the app) ================= */
+  #notes{width:340px;max-height:calc(100vh - 40px);overflow-y:auto;padding-right:6px;color:#cbd5e1;font-size:12.5px;line-height:1.5;align-self:center}
+  #notes h1{font-size:16px;margin:0 0 4px;color:#fff}
+  #notes p{margin:0 0 12px;color:#94a3b8}
+  #notes .grp{margin:14px 0 6px;font-size:10.5px;letter-spacing:.08em;text-transform:uppercase;color:#64748b;font-weight:700}
+  #notes .st{display:flex;gap:6px;flex-wrap:wrap}
+  #notes .st button,#notes .tg{background:#1e293b;border:1px solid #334155;color:#cbd5e1;border-radius:8px;padding:5px 10px;font-size:12px}
+  #notes .st button.on,#notes .tg.on{background:#fff;color:var(--s900);border-color:#fff}
+  #notes ol{margin:0;padding:0;list-style:none;counter-reset:n}
+  #notes li{counter-increment:n;position:relative;padding:0 0 9px 28px}
+  #notes li::before{content:counter(n);position:absolute;left:0;top:1px;width:19px;height:19px;border-radius:50%;background:#334155;color:#fff;font-size:11px;font-weight:700;display:grid;place-items:center}
+  #notes li b{color:#fff}
+  #notes code{background:#1e293b;padding:0 4px;border-radius:4px;font-size:11.5px}
+
+  /* ================= phone frame ================= */
+  #phone{width:390px;height:800px;max-height:calc(100vh - 40px);background:#fff;border-radius:38px;border:10px solid #1e293b;box-shadow:0 20px 60px #0008;overflow:hidden;position:relative;display:flex;flex-direction:column;flex-shrink:0}
+  @media (max-width:760px){
+    body{padding:0;display:block;background:#fff}
+    #notes{display:none}
+    #phone{width:100vw;height:100dvh;max-height:none;border:0;border-radius:0;box-shadow:none}
+  }
+
+  /* ---------- app header ---------- */
+  header{height:44px;flex-shrink:0;border-bottom:1px solid var(--s200);padding:0 10px;display:flex;align-items:center;gap:8px;background:#fff;z-index:30}
+  .brand-i{width:24px;height:24px;border-radius:7px;background:linear-gradient(135deg,#4f46e5,#2563eb);display:grid;place-items:center;color:#fff;flex-shrink:0}
+  .ttl{min-width:0;flex:1;line-height:1.15}
+  .ttl b{display:block;font-size:14px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .ttl small{display:flex;align-items:center;gap:4px;font-size:10.5px;color:var(--s500);white-space:nowrap}
+  .ttl small .dot{width:6px;height:6px;border-radius:50%;background:var(--e500)}
+  .offline .ttl small .dot{background:var(--a500)}
+  .viewonly{font-size:10px;font-weight:700;letter-spacing:.03em;color:var(--s600);background:var(--s100);border:1px solid var(--s200);border-radius:6px;padding:2px 6px;display:inline-flex;align-items:center;gap:3px;flex-shrink:0}
+  .hib{width:32px;height:32px;border-radius:8px;border:0;background:transparent;display:grid;place-items:center;color:var(--s600)}
+  .hib:active{background:var(--s100)}
+  #menu{position:absolute;right:8px;top:48px;width:250px;background:#fff;border:1px solid var(--s200);border-radius:12px;box-shadow:0 10px 30px #0f172a30;z-index:60;padding:6px;display:none}
+  #menu.open{display:block}
+  #menu .mi{display:flex;gap:8px;align-items:flex-start;padding:8px;border-radius:8px;font-size:12.5px;width:100%;border:0;background:none;text-align:left}
+  #menu .mi:active{background:var(--s100)}
+  #menu .mi small{display:block;color:var(--s500);font-size:11px}
+  #menu hr{border:0;border-top:1px solid var(--s100);margin:4px 0}
+  #menu .mi[disabled]{opacity:.45}
+
+  #offbanner{display:none;background:var(--a50);border-bottom:1px solid var(--a200);color:var(--a700);font-size:11.5px;padding:5px 12px;align-items:center;gap:6px;flex-shrink:0}
+  .offline #offbanner{display:flex}
+
+  /* ---------- day strip (jump + scroll-spy) ---------- */
+  #days{height:44px;flex-shrink:0;display:flex;gap:6px;overflow-x:auto;padding:7px 10px;border-bottom:1px solid var(--s200);background:var(--s50);scrollbar-width:none;z-index:20}
+  #days::-webkit-scrollbar{display:none}
+  .dchip{flex-shrink:0;border:1px solid var(--s300);background:#fff;border-radius:999px;padding:0 12px;height:28px;font-weight:600;font-size:12px;color:var(--s600);display:inline-flex;align-items:center;gap:6px}
+  .dchip small{font-weight:500;color:var(--s500);font-size:11px}
+  .dchip.on{background:var(--s900);border-color:var(--s900);color:#fff}
+  .dchip.on small{color:#cbd5e1}
+
+  /* ---------- linear schedule ---------- */
+  #list{flex:1;overflow-y:auto;overflow-x:hidden;position:relative;background:#fff;scroll-behavior:smooth;overscroll-behavior:contain}
+  #list .pad{transition:height .28s ease;height:var(--bar)}
+  .day-h{position:sticky;top:0;z-index:5;background:#fffffff2;backdrop-filter:blur(6px);border-bottom:1px solid var(--s200);padding:9px 12px 8px;display:flex;align-items:baseline;gap:8px}
+  .day-h b{font-size:14px}
+  .day-h span{color:var(--s500);font-size:12px}
+  .day-h em{margin-left:auto;font-style:normal;font-size:11px;color:var(--s500)}
+  .tl{padding:8px 10px 14px 10px}
+  .row{display:flex;gap:8px;align-items:stretch}
+  .tcol{width:42px;flex-shrink:0;text-align:right;font-family:ui-monospace,Menlo,monospace;font-size:11px;color:var(--s500);padding-top:9px;line-height:1.25}
+  .tcol i{display:block;font-style:normal;color:var(--s400);font-size:10px}
+  .card{flex:1;min-width:0;text-align:left;background:#fff;border:1px solid var(--s200);border-left:4px solid var(--c);border-radius:11px;padding:8px 10px;box-shadow:0 1px 2px #0f172a0d;margin:3px 0;display:block}
+  .card:active{background:var(--s50)}
+  .card.sel{border-color:var(--e500);border-left-color:var(--c);box-shadow:0 0 0 3px #10b98133}
+  .card .t{font-weight:600;font-size:13.5px;line-height:1.25;display:flex;gap:6px;align-items:flex-start}
+  .card .t span{flex:1;min-width:0}
+  .card .t span.num{flex:none}
+  .card .loc{color:var(--s500);font-size:11.5px;margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .chips{display:flex;gap:5px;margin-top:6px;flex-wrap:wrap}
+  .chip{display:inline-flex;align-items:center;gap:3px;font-size:10.5px;font-weight:600;border-radius:999px;padding:1px 7px;background:var(--s100);color:var(--s600);border:1px solid var(--s200)}
+  .chip.t-amber{background:var(--a50);color:var(--a700);border-color:var(--a200)}
+  .chip.t-green{background:var(--e50);color:var(--e700);border-color:var(--e200)}
+  .num{width:18px;height:18px;border-radius:50%;background:var(--c);color:#fff;font-size:10px;font-weight:700;display:grid;place-items:center;flex-shrink:0;margin-top:1px}
+  /* transitions: slim connector, same list column */
+  .trans{display:flex;gap:8px;align-items:center;margin:0}
+  .trans .tcol{padding:0;font-size:10px}
+  .trans .rail{flex:1;border-left:2px dashed var(--s300);margin-left:20px;padding:5px 0 5px 12px;color:var(--s600);font-size:11.5px;display:flex;align-items:center;gap:6px;text-align:left;background:none;border-top:0;border-right:0;border-bottom:0;width:100%}
+  .trans .rail.sel{border-left-color:var(--e500);color:var(--e700);font-weight:600}
+  .trans .rail .ic{color:var(--i600)}
+  .hotelrow .card{background:var(--s50);border-left-color:var(--r500)}
+  .hotelrow .t{font-weight:600;font-size:12.5px}
+  .end-cap{height:1px}
+
+  /* ================= bottom sheet: map → details ================= */
+  #sheet{position:absolute;left:0;right:0;bottom:0;background:#fff;border-top:1px solid var(--s200);border-radius:18px 18px 0 0;box-shadow:0 -6px 24px #0f172a26;z-index:40;display:flex;flex-direction:column;overflow:hidden;height:var(--bar);transition:height .28s ease,transform .28s ease;touch-action:none}
+  #sheet.s0{transform:translateY(100%)}                 /* nothing selected: fully folded away */
+  #sheet.s1{height:var(--bar)}                          /* selected: peek bar only */
+  #sheet.s2{height:56%}                                 /* map expanded */
+  #sheet.s3{height:92%}                                 /* map shrinks, details open */
+  #sheet.dragging{transition:none}
+  #bar{height:var(--bar);flex-shrink:0;display:flex;align-items:center;gap:8px;padding:8px 10px 0;position:relative;cursor:grab}
+  #grab{position:absolute;top:5px;left:50%;width:38px;height:4px;border-radius:9px;background:var(--s300);transform:translateX(-50%)}
+  #bar .who{flex:1;min-width:0;line-height:1.2;text-align:left;background:none;border:0;padding:0;display:block}
+  #bar .who b{display:flex;gap:6px;align-items:center;font-size:13.5px}
+  #bar .who b span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  #bar .who small{color:var(--s500);font-size:11px;white-space:nowrap}
+  #bar .dot{width:9px;height:9px;border-radius:50%;background:var(--c);flex-shrink:0}
+  .sb{height:34px;min-width:34px;border-radius:10px;border:1px solid var(--s300);background:#fff;display:inline-flex;align-items:center;justify-content:center;gap:4px;padding:0 8px;font-weight:600;font-size:12px;color:var(--s700)}
+  .sb:active{background:var(--s100)}
+  .sb.pri{background:var(--b600);border-color:var(--b600);color:#fff}
+  .sb[disabled]{opacity:.35}
+  #mapwrap{position:relative;flex:1 1 0;min-height:0;overflow:hidden;background:#e8eef3;border-top:1px solid var(--s200)}
+  #sheet.s1 #mapwrap{flex-basis:0}
+  #sheet.s3 #mapwrap{flex:0 0 170px}
+  #map{position:absolute;inset:0;width:100%;height:100%;display:block}
+  #mapg{transition:transform .35s ease}
+  .tilesoff{position:absolute;left:8px;top:8px;background:#fffffff0;border:1px solid var(--a200);color:var(--a700);font-size:10.5px;border-radius:8px;padding:3px 8px;display:none;gap:4px;align-items:center}
+  .offline .tilesoff{display:inline-flex}
+  .offline #mapbg{display:none}
+  .mapbtn{position:absolute;right:8px;top:8px;display:flex;flex-direction:column;gap:6px}
+  .mapbtn button{width:34px;height:34px;border-radius:10px;border:1px solid var(--s300);background:#fffffff2;display:grid;place-items:center;color:var(--s700)}
+  #gmaps{position:absolute;right:8px;bottom:8px;height:36px;border-radius:999px;background:#fff;border:1px solid var(--s300);box-shadow:0 2px 8px #0f172a2a;display:inline-flex;align-items:center;gap:6px;padding:0 13px 0 10px;font-weight:700;font-size:12.5px;color:var(--b700);text-decoration:none}
+  #gmaps:active{background:var(--s100)}
+  .attrib{position:absolute;left:6px;bottom:4px;font-size:9px;color:var(--s500);background:#ffffffb0;padding:0 4px;border-radius:4px}
+  #details{flex:1 1 0;min-height:0;overflow-y:auto;padding:0 14px 20px;display:none;background:#fff;overscroll-behavior:contain;touch-action:pan-y}
+  #sheet.s3 #details{display:block}
+  #mapnext{display:none;flex-shrink:0;border-top:1px solid var(--s100);padding:6px 10px;background:var(--s50)}
+  #sheet.s2 #mapnext{display:flex}
+  #mapnext button{flex:1;height:36px;border-radius:10px;border:1px solid var(--s300);background:#fff;font-weight:600;color:var(--s700);display:flex;align-items:center;justify-content:center;gap:6px}
+  /* details content */
+  .dh{padding:12px 0 8px}
+  .dh h2{margin:0;font-size:18px;line-height:1.25}
+  .dh .meta{display:flex;gap:6px;flex-wrap:wrap;margin-top:8px}
+  .dsec{margin-top:14px}
+  .dsec h3{margin:0 0 6px;font-size:10.5px;letter-spacing:.07em;text-transform:uppercase;color:var(--s500)}
+  .kv{display:flex;gap:10px;padding:7px 0;border-bottom:1px solid var(--s100);font-size:13px}
+  .kv .k{width:70px;color:var(--s500);flex-shrink:0}
+  .kv .v{flex:1;min-width:0}
+  .notes{white-space:pre-wrap;font-size:13px;line-height:1.5;color:var(--s700);background:var(--s50);border:1px solid var(--s200);border-radius:10px;padding:9px 11px}
+  .place{display:flex;gap:9px;padding:8px 0;border-bottom:1px solid var(--s100)}
+  .place:last-child{border:0}
+  .place .pi{width:28px;height:28px;border-radius:8px;background:var(--b50);color:var(--b700);display:grid;place-items:center;flex-shrink:0}
+  .place b{display:block;font-size:13px}.place small{color:var(--s500);font-size:11.5px}
+  .todo{display:flex;gap:8px;align-items:center;padding:6px 0;font-size:13px}
+  .todo .cb{width:16px;height:16px;border-radius:5px;border:1.5px solid var(--s400);display:grid;place-items:center;flex-shrink:0}
+  .todo.done{color:var(--s500);text-decoration:line-through}
+  .todo.done .cb{background:var(--e500);border-color:var(--e500);color:#fff}
+  .ro{font-size:11px;color:var(--s500);margin-top:6px;display:flex;gap:4px;align-items:center}
+  a.link{color:var(--b700);text-decoration:none;display:inline-flex;gap:4px;align-items:center}
+
+  /* ---------- now pointer + jump button ---------- */
+  :root{--now:#ef4444}
+  .nowline{display:flex;align-items:center;gap:6px;margin:6px 0 6px 50px;position:relative;color:var(--now);font-size:11px;font-weight:700}
+  .nowline::before{content:"";position:absolute;left:-6px;right:0;top:50%;border-top:2px solid var(--now);z-index:0}
+  .nowline i{width:10px;height:10px;border-radius:50%;background:var(--now);box-shadow:0 0 0 4px #ef444433;position:relative;z-index:1;margin-left:-6px;animation:pulse 2s infinite}
+  .nowline span{position:relative;z-index:1;background:var(--now);color:#fff;border-radius:999px;padding:1px 8px;white-space:nowrap}
+  .nowline small{position:relative;z-index:1;background:#fff;padding:0 5px;color:var(--s600);font-weight:500;font-size:10.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
+  @keyframes pulse{50%{box-shadow:0 0 0 7px #ef444411}}
+  .card.now{border-color:var(--now);box-shadow:0 0 0 2px #ef444433;overflow:hidden;position:relative}
+  .card.now.sel{box-shadow:0 0 0 3px #10b98133,0 0 0 1px var(--now)}
+  .nowbadge{display:inline-flex;align-items:center;gap:4px;font-size:10px;font-weight:800;letter-spacing:.04em;color:#fff;background:var(--now);border-radius:999px;padding:1px 7px;margin-top:6px}
+  .nowbadge::before{content:"";width:6px;height:6px;border-radius:50%;background:#fff;animation:pulse 2s infinite}
+  .prog{position:absolute;left:0;right:0;bottom:0;height:3px;background:#ef444422}.prog b{display:block;height:100%;background:var(--now)}
+  .rail.now{color:var(--now);font-weight:700;border-left:2px solid var(--now)}
+  .tcol.nowt{color:var(--now);font-weight:700}
+  .dchip .nd{width:6px;height:6px;border-radius:50%;background:var(--now);display:inline-block}
+  #tzbar{display:none;background:#eef2ff;border-bottom:1px solid #c7d2fe;color:#3730a3;font-size:11px;padding:4px 12px;flex-shrink:0;gap:6px;align-items:center}
+  #tzbar.on{display:flex}
+  #nowbtn{position:absolute;right:12px;bottom:76px;z-index:35;height:38px;border-radius:999px;border:0;background:var(--now);color:#fff;font-weight:700;font-size:12.5px;padding:0 14px 0 11px;display:inline-flex;gap:6px;align-items:center;box-shadow:0 4px 14px #ef444466;transition:bottom .28s ease,opacity .2s}
+  #nowbtn:active{transform:scale(.97)}
+  #nowbtn.hide{opacity:0;pointer-events:none}
+  #nowbtn.near{background:#fff;color:var(--now);box-shadow:0 2px 8px #0f172a2a;border:1px solid #fecaca}
+  .flash{animation:flash 1.2s}
+  @keyframes flash{0%,60%{background:#fee2e255}100%{background:transparent}}
+  #notes input,#notes select{background:#1e293b;border:1px solid #334155;color:#e2e8f0;border-radius:8px;padding:4px 8px;font-size:12px}
+  #notes label{display:flex;gap:8px;align-items:center;margin-bottom:6px}
+  #notes label span{width:92px;color:#94a3b8}
+</style>
+</head>
+<body>
+
+<!-- ================= mock chrome ================= -->
+<aside id="notes">
+  <h1>TripCanvas · phone view</h1>
+  <p>Read-only companion for use on the road. Everything renders from a copy saved on the phone.</p>
+
+  <div class="grp">Jump to a state</div>
+  <div class="st" id="states">
+    <button data-s="0">① Folded</button>
+    <button data-s="1">② Item selected</button>
+    <button data-s="2">③ Map open</button>
+    <button data-s="3">④ Details open</button>
+  </div>
+  <div class="grp">Clock (simulated)</div>
+  <label><span>Trip-local day</span><select id="simday"></select></label>
+  <label><span>Trip-local time</span><input type="time" id="simtime" value="12:20"></label>
+  <label><span>Phone is set to</span><select id="devtz"><option value="Asia/Tokyo">Tokyo (same as trip)</option><option value="America/Los_Angeles" selected>Los Angeles (PDT)</option><option value="Europe/London">London (BST)</option></select></label>
+  <div class="grp">Network</div>
+  <div class="st"><button class="tg" id="offtg">Simulate offline</button></div>
+
+  <div class="grp">What changed vs. today's phone layout</div>
+  <ol>
+    <li><b>View only.</b> No drag, resize, edit drawer, add/delete, Undo, History, MCP, or settings. Todos show as read-only. The header carries a "View only" tag.</li>
+    <li><b>Works offline.</b> The whole trip (days, blocks, hotels, places, todos) is saved in <code>localStorage</code> on every successful load. Selection, current day and sheet state are saved too, so reopening restores where you were. The header shows "Saved · synced 14:02", and a banner appears when offline.</li>
+    <li><b>Linear days.</b> One vertical list: Day 1 → Day 2 → Day 3. A sticky day header, plus a chip strip to jump between days (scroll-spy keeps the active chip in sync). No time grid, no columns.</li>
+    <li><b>Map folded by default.</b> With nothing selected the map is not on screen at all. Tapping an item reveals a peek bar at the bottom (name, time, prev/next, <em>Map ▲</em>). Swipe up or tap to open the map; the map re-centres on the item and its day route.</li>
+    <li><b>Google Maps button.</b> The map has an <em>Open in Google Maps</em> pill (bottom-right) for the selected item; for a transition it becomes <em>Directions</em> between the two neighbouring stops using that travel mode. It hands off to the phone's Maps app, which works offline if the area is downloaded there.</li>
+    <li><b>Details after the map.</b> Only from the open map can you go further up: <em>Details ▲</em> shrinks the map to a strip and opens the full detail sheet (address, notes, places, todos). ▼ steps back one level at a time; at the peek bar it becomes ✕, which (like tapping the selected item again) folds everything.</li>
+    <li><b>Now pointer + jump button.</b> A red line marks the current time on the list; a block in progress gets a red <em>NOW</em> badge and progress bar instead. A floating <em>Now</em> button (↑ / ↓ when the pointer is off-screen) scrolls to it. It is hidden while the sheet is at details level.</li>
+    <li><b>Timezone-aware.</b> "Now" is computed in the <em>trip's</em> timezone (Asia/Tokyo), never the phone's. If the phone is set elsewhere, a blue strip says so and the pointer shows both clocks. Try the "Phone is set to" selector.</li>
+  </ol>
+
+  <div class="grp">Offline map note</div>
+  <p>Map tiles need network. Offline, the map falls back to a plain background with pins and route lines (all from saved coordinates); tiles already viewed stay cached by the browser.</p>
+</aside>
+
+<!-- ================= the phone ================= -->
+<div id="phone">
+  <header>
+    <div class="brand-i"><svg class="ic" viewBox="0 0 24 24"><path d="M3 11l18-8-8 18-2-8-8-2z"/></svg></div>
+    <div class="ttl"><b id="tripname">Tokyo · Spring</b><small><i class="dot"></i><span id="syncline">Saved · synced 14:02</span></small></div>
+    <span class="viewonly"><svg class="ic sm" viewBox="0 0 24 24"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8S1 12 1 12z"/><circle cx="12" cy="12" r="3"/></svg>View only</span>
+    <button class="hib" id="menubtn" aria-label="Menu"><svg class="ic" viewBox="0 0 24 24"><circle cx="12" cy="5" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="12" cy="19" r="1"/></svg></button>
+  </header>
+  <div id="menu">
+    <button class="mi"><svg class="ic" viewBox="0 0 24 24"><path d="M3 12a9 9 0 0115-6.7L21 8M21 3v5h-5M21 12a9 9 0 01-15 6.7L3 16M3 21v-5h5"/></svg><span>Refresh now<small id="rfsub">Pull the latest from the server</small></span></button>
+    <button class="mi"><svg class="ic" viewBox="0 0 24 24"><path d="M3 7h18M3 12h18M3 17h18"/></svg><span>Saved trips<small>Tokyo · Spring (active), Kyoto weekend</small></span></button>
+    <hr>
+    <button class="mi" disabled><svg class="ic" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="3"/></svg><span>Stored on this phone<small>38 KB · cleared if you remove the site data</small></span></button>
+    <button class="mi" disabled><svg class="ic" viewBox="0 0 24 24"><path d="M12 20h9M16.5 3.5a2.1 2.1 0 013 3L7 19l-4 1 1-4z"/></svg><span>Editing<small>Open on a computer to edit</small></span></button>
+  </div>
+  <div id="offbanner"><svg class="ic sm" viewBox="0 0 24 24"><path d="M1 1l22 22M16.7 11.1A11 11 0 0121 13M5 13a10.9 10.9 0 015.2-2.9M8.5 16.4a5 5 0 017 0M12 20h.01M10.7 5.1A16 16 0 0123 9M1 9a16 16 0 014.7-3"/></svg>Offline — showing the copy saved at 14:02</div>
+
+  <div id="tzbar"></div>
+  <nav id="days"></nav>
+  <main id="list"></main>
+
+  <button id="nowbtn" aria-label="Scroll to now"></button>
+
+  <section id="sheet" class="s0" aria-label="Map and details">
+    <div id="bar">
+      <i id="grab"></i>
+      <button class="sb" id="prev" aria-label="Previous item"><svg class="ic" viewBox="0 0 24 24"><path d="M15 18l-6-6 6-6"/></svg></button>
+      <button class="who" id="who"><b><i class="dot"></i><span id="wtitle"></span></b><small id="wsub"></small></button>
+      <button class="sb" id="next" aria-label="Next item"><svg class="ic" viewBox="0 0 24 24"><path d="M9 18l6-6-6-6"/></svg></button>
+      <button class="sb pri" id="up"><span id="uplabel">Map</span><svg class="ic sm" viewBox="0 0 24 24"><path d="M18 15l-6-6-6 6"/></svg></button>
+      <button class="sb" id="down" aria-label="Back one level"><svg class="ic" viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></svg></button>
+    </div>
+    <div id="mapwrap">
+      <svg id="map" xmlns="http://www.w3.org/2000/svg"><g id="mapg"></g></svg>
+      <span class="tilesoff"><svg class="ic sm" viewBox="0 0 24 24"><path d="M1 1l22 22M12 20h.01"/></svg>Map tiles unavailable offline — pins &amp; route only</span>
+      <div class="mapbtn"><button id="fit" aria-label="Fit day"><svg class="ic" viewBox="0 0 24 24"><path d="M8 3H5a2 2 0 00-2 2v3M21 8V5a2 2 0 00-2-2h-3M3 16v3a2 2 0 002 2h3M16 21h3a2 2 0 002-2v-3"/></svg></button><button id="locate" aria-label="Show my location"><svg class="ic" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3"/></svg></button></div>
+      <a id="gmaps" href="#" target="_blank" rel="noopener"><svg class="ic" viewBox="0 0 24 24"><path d="M12 21s7-6.2 7-11a7 7 0 10-14 0c0 4.8 7 11 7 11z"/><circle cx="12" cy="10" r="2.5"/></svg><span id="gmlabel">Google Maps</span><svg class="ic sm" viewBox="0 0 24 24"><path d="M14 3h7v7M10 14L21 3M19 14v5a2 2 0 01-2 2H5a2 2 0 01-2-2V7a2 2 0 012-2h5"/></svg></a>
+      <span class="attrib">© OpenStreetMap</span>
+    </div>
+    <div id="mapnext"><button id="more"><svg class="ic" viewBox="0 0 24 24"><path d="M18 15l-6-6-6 6"/></svg>Details</button></div>
+    <div id="details"></div>
+  </section>
+</div>
+
+<script>
+/* ===================== sample data (mirrors shared/types.ts, simplified) ===================== */
+const CAT = {sightseeing:'#3b82f6', food:'#f59e0b', activity:'#8b5cf6', hotel:'#f43f5e', other:'#94a3b8'};
+const CATNAME = {sightseeing:'Sightseeing', food:'Food', activity:'Activity', hotel:'Hotel', other:'Other'};
+const MODE = {walking:'Walk', transit:'Train', driving:'Taxi', bicycling:'Bike'};
+const DAYS = [
+  {date:'2026-04-01', label:'Wed Apr 1', area:'Asakusa · Skytree · Shibuya',
+   start:{name:'Hotel Gracery Shinjuku',address:'1-19-1 Kabukicho, Shinjuku',time:'08:45',x:60,y:230,notes:'Breakfast included until 09:30.'},
+   end:{name:'Hotel Gracery Shinjuku',address:'1-19-1 Kabukicho, Shinjuku',time:'',x:60,y:230,notes:''},
+   items:[
+    {k:'a',s:'10:00',e:'11:30',topic:'Senso-ji',loc:'Asakusa',addr:'2-3-1 Asakusa, Taito City',cat:'sightseeing',x:300,y:110,notes:'Enter through Kaminarimon. Omikuji fortunes are ¥100.\nQuieter before 10:30.',places:[{t:'Nakamise-dori',ty:'shop',a:'Asakusa 1-36'},{t:'Asakusa Shrine',ty:'sight',a:'2-3-1 Asakusa'}],todos:[{t:'Buy omamori for Mom',d:0}]},
+    {k:'t',s:'11:30',e:'11:45',mode:'walking',dur:'12 min',cost:'Free',topic:'Walk to lunch',notes:'Head south on Kaminarimon-dori, turn right after the Family Mart.'},
+    {k:'a',s:'11:45',e:'13:00',topic:'Unagi Komagata Maekawa',loc:'Asakusa',addr:'2-1-29 Komagata, Taito City',cat:'food',x:340,y:160,notes:'Unaju set about ¥4,200. Reservation for 2 at 11:45 under "Wang".',places:[],todos:[{t:'Confirm lunch reservation',d:1}]},
+    {k:'t',s:'13:00',e:'13:40',mode:'transit',dur:'28 min',cost:'¥210',topic:'To Skytree',notes:'Tobu Skytree Line from Asakusa → Tokyo Skytree (1 stop). Exit via East Gate.'},
+    {k:'a',s:'13:40',e:'15:30',topic:'Tokyo Skytree',loc:'Oshiage',addr:'1-1-2 Oshiage, Sumida City',cat:'sightseeing',x:470,y:150,notes:'Tembo Deck tickets pre-booked, QR code in email (Apr 1, 14:00 slot).',places:[{t:'Solamachi Mall',ty:'shop',a:'Skytree Town 1F–5F'}],todos:[{t:'Save e-ticket offline',d:0}]},
+    {k:'t',s:'15:30',e:'16:20',mode:'transit',dur:'48 min',cost:'¥260',topic:'To Shibuya',notes:'Hanzomon Line direct from Oshiage → Shibuya. Exit B6.'},
+    {k:'a',s:'17:30',e:'19:00',topic:'Shibuya Sky',loc:'Shibuya Scramble Square',addr:'2-24-12 Shibuya',cat:'sightseeing',x:200,y:380,notes:'Sunset 17:55 — arrive early for the rooftop.',places:[{t:'Shibuya Crossing',ty:'sight',a:'Shibuya Station Hachiko exit'}],todos:[]},
+    {k:'a',s:'19:30',e:'21:00',topic:'Izakaya Gonpachi',loc:'Nishi-Azabu',addr:'1-13-11 Nishi-Azabu',cat:'food',x:160,y:440,notes:'The "Kill Bill" restaurant. Cash or card.',places:[],todos:[]}
+   ]},
+  {date:'2026-04-02', label:'Thu Apr 2', area:'Harajuku · Omotesando',
+   start:{name:'Hotel Gracery Shinjuku',address:'1-19-1 Kabukicho, Shinjuku',time:'',x:60,y:230,notes:''},
+   end:{name:'Hotel Gracery Shinjuku',address:'1-19-1 Kabukicho, Shinjuku',time:'',x:60,y:230,notes:''},
+   items:[
+    {k:'a',s:'09:00',e:'10:30',topic:'Meiji Jingu',loc:'Harajuku',addr:'1-1 Yoyogikamizonocho',cat:'sightseeing',x:130,y:300,notes:'Forest path from the south gate; ~15 min walk to the main shrine.',places:[],todos:[]},
+    {k:'t',s:'10:30',e:'11:00',mode:'walking',dur:'20 min',cost:'Free',topic:'Walk to Takeshita St.',notes:'Back out the south gate; Takeshita is straight across from Harajuku Station.'},
+    {k:'a',s:'11:00',e:'12:30',topic:'Takeshita Street',loc:'Harajuku',addr:'1 Jingumae, Shibuya',cat:'activity',x:210,y:330,notes:'',places:[{t:'Marion Crepes',ty:'cafe',a:'1-6-15 Jingumae'},{t:'Daiso Harajuku',ty:'shop',a:'1-19-24 Jingumae'}],todos:[]},
+    {k:'a',s:'12:45',e:'13:45',topic:'Afuri Ramen',loc:'Harajuku',addr:'3-63-1 Jingumae',cat:'food',x:280,y:350,notes:'Yuzu shio ramen. Ticket machine at the entrance.',places:[],todos:[]},
+    {k:'a',s:'14:30',e:'16:00',topic:'Nezu Museum',loc:'Minami-Aoyama',addr:'6-5-1 Minami-Aoyama',cat:'sightseeing',x:380,y:400,notes:'Garden café open until 16:30.',places:[],todos:[{t:'Check the garden is open',d:0}]}
+   ]},
+  {date:'2026-04-03', label:'Fri Apr 3', area:'Toyosu · Odaiba',
+   start:{name:'Hotel Gracery Shinjuku',address:'1-19-1 Kabukicho, Shinjuku',time:'',x:60,y:230,notes:''},
+   end:{name:'Narita Airport (Terminal 2)',address:'1-1 Furugome, Narita',time:'19:30',x:560,y:80,notes:'Check-in closes 20:50.'},
+   items:[
+    {k:'a',s:'08:00',e:'09:30',topic:'Tsukiji Outer Market',loc:'Tsukiji',addr:'4 Chome Tsukiji, Chuo City',cat:'food',x:330,y:330,notes:'Tamagoyaki on a stick, tuna sushi. Many stalls cash only.',places:[{t:'Yamacho Tamagoyaki',ty:'restaurant',a:'Tsukiji 4-10-10'}],todos:[]},
+    {k:'t',s:'09:30',e:'10:15',mode:'driving',dur:'18 min',cost:'¥1,900',topic:'Taxi to Toyosu',notes:'Show the driver "teamLab Planets".'},
+    {k:'a',s:'10:30',e:'12:30',topic:'teamLab Planets',loc:'Toyosu',addr:'6-1-16 Toyosu, Koto City',cat:'activity',x:420,y:420,notes:'Barefoot, bring shorts. Lockers ¥300.',places:[],todos:[{t:'Print tickets',d:1}]},
+    {k:'a',s:'13:00',e:'14:00',topic:'Lunch at LaLaport',loc:'Toyosu',addr:'2-4-9 Toyosu',cat:'food',x:470,y:445,notes:'',places:[],todos:[]}
+   ]}
+];
+
+/* ===================== state + localStorage ===================== */
+const KEY='tripcanvas_phone_view_v1';
+const LS = (()=>{ try{ return JSON.parse(localStorage.getItem(KEY)||'{}'); }catch{ return {}; } })();
+let state = {sel: LS.sel ?? null, level: LS.level ?? 0, offline:false};
+const save = ()=>{ try{ localStorage.setItem(KEY, JSON.stringify({sel:state.sel, level:state.level, day:curDay, trip:'tokyo-spring', syncedAt:'14:02', data:'(trip snapshot lives here)'})); }catch{} };
+
+/* flatten into one linear node list per day: hotel(start), blocks…, hotel(end) */
+const NODES=[]; // {id, day, kind:'hotel'|'a'|'t', ...}
+DAYS.forEach((d,di)=>{
+  NODES.push({id:`h${di}s`,day:di,kind:'hotel',slot:'Start',...d.start,cat:'hotel',topic:d.start.name,s:d.start.time,e:''});
+  d.items.forEach((it,ii)=>NODES.push({id:`b${di}_${ii}`,day:di,kind:it.k,...it}));
+  NODES.push({id:`h${di}e`,day:di,kind:'hotel',slot:'End',...d.end,cat:'hotel',topic:d.end.name,s:d.end.time,e:''});
+});
+const byId = id=>NODES.find(n=>n.id===id);
+let curDay = LS.day ?? 0;
+
+/* ===================== clock: always the TRIP timezone ===================== */
+const TRIP_TZ='Asia/Tokyo', TZ_ABBR={'Asia/Tokyo':'JST','America/Los_Angeles':'PDT','Europe/London':'BST'}, TZ_OFF={'Asia/Tokyo':9,'America/Los_Angeles':-7,'Europe/London':1};
+let devTz='America/Los_Angeles';
+let nowUtc = Date.UTC(2026,3,1,12-9,20);          // simulated; the real app uses Date.now()
+const fmt=(tz,o)=>new Intl.DateTimeFormat('en-GB',{timeZone:tz,hourCycle:'h23',...o});
+function tripNow(){ const p=Object.fromEntries(fmt(TRIP_TZ,{year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit'}).formatToParts(new Date(nowUtc)).map(x=>[x.type,x.value]));
+  return {date:`${p.year}-${p.month}-${p.day}`, mins:(+p.hour)*60+(+p.minute), hhmm:`${p.hour}:${p.minute}`}; }
+const devHHMM=()=>fmt(devTz,{hour:'2-digit',minute:'2-digit'}).format(new Date(nowUtc));
+const toMin=t=>{const [h,m]=t.split(':').map(Number);return h*60+m;};
+/* where is "now"? → {state, day, inId, beforeId} */
+function computeNow(){
+  const t=tripNow(), di=DAYS.findIndex(d=>d.date===t.date);
+  if(di<0) return {state:t.date<DAYS[0].date?'before':'after',t};
+  const nodes=NODES.filter(n=>n.day===di);
+  const inN=nodes.find(n=>n.kind!=='hotel'&&toMin(n.s)<=t.mins&&t.mins<toMin(n.e));
+  if(inN) return {state:'in',day:di,inId:inN.id,t,left:toMin(inN.e)-t.mins,pct:(t.mins-toMin(inN.s))/(toMin(inN.e)-toMin(inN.s))};
+  const nxt=nodes.find(n=>n.kind!=='hotel'&&toMin(n.s)>t.mins);
+  const before=nodes.find(n=>(n.s?toMin(n.s):n.slot==='End'?99999:-1)>t.mins);
+  return {state:'gap',day:di,beforeId:before?before.id:'END',next:nxt,t,inMin:nxt?toMin(nxt.s)-t.mins:null};
+}
+let NOW=computeNow();
+const nowLabel=()=>{ const same=devTz===TRIP_TZ; return `NOW ${NOW.t.hhmm} ${TZ_ABBR[TRIP_TZ]}`; };
+const nowExtra=()=> devTz===TRIP_TZ?'':` · phone ${devHHMM()}`;
+const durTxt=m=>m>=60?`${Math.floor(m/60)}h${m%60?` ${m%60}m`:''}`:`${m} min`;
+function nowLineHtml(){
+  const nx = NOW.next ? `next: ${esc(NOW.next.topic)} in ${durTxt(NOW.inMin)}` : 'nothing more today';
+  return `<div class="nowline" id="nowline"><i></i><span>${nowLabel()}</span><small>${nx}${nowExtra()}</small></div>`;
+}
+
+const I = {
+  walking:'<path d="M13 4a1 1 0 100-2 1 1 0 000 2zM9 22l2-7-2-3 1-5 4 2 2 3M7 12l2-4"/>',
+  transit:'<rect x="4" y="3" width="16" height="14" rx="3"/><path d="M4 11h16M8 21l2-4M16 21l-2-4"/>',
+  driving:'<path d="M5 17h14M3 13l2-6h14l2 6v4H3zM7 17v2M17 17v2"/>',
+  bicycling:'<circle cx="6" cy="16" r="3.5"/><circle cx="18" cy="16" r="3.5"/><path d="M6 16l4-8h5l3 8M10 8H8"/>',
+  bed:'<path d="M3 18V6M3 14h18v4M21 14v-3a3 3 0 00-3-3h-7v6"/>',
+  pin:'<path d="M12 21s7-6.2 7-11a7 7 0 10-14 0c0 4.8 7 11 7 11z"/><circle cx="12" cy="10" r="2.5"/>',
+  list:'<path d="M9 6h11M9 12h11M9 18h11M4 6h.01M4 12h.01M4 18h.01"/>',
+  check:'<path d="M5 12l5 5 9-10"/>',
+  ext:'<path d="M14 3h7v7M10 14L21 3M19 14v5a2 2 0 01-2 2H5a2 2 0 01-2-2V7a2 2 0 012-2h5"/>'
+};
+const ico=(n,c='ic sm')=>`<svg class="${c}" viewBox="0 0 24 24">${I[n]}</svg>`;
+const dur=(a,b)=>{ if(!a||!b) return ''; const m=(h=>h[0]*60+h[1]); const x=m(b.split(':').map(Number))-m(a.split(':').map(Number)); return x>=60?`${Math.floor(x/60)}h${x%60?` ${x%60}m`:''}`:`${x}m`; };
+const esc=s=>String(s).replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
+
+/* ===================== render: linear list ===================== */
+const listEl=document.getElementById('list'), daysEl=document.getElementById('days');
+function renderList(){
+  let h='';
+  DAYS.forEach((d,di)=>{
+    const stops=d.items.filter(i=>i.k==='a').length;
+    h+=`<section data-day="${di}"><div class="day-h"><b>Day ${di+1}</b><span>${d.label}</span><em>${stops} stops</em></div><div class="tl">`;
+    NODES.filter(n=>n.day===di).forEach(n=>{
+      if(NOW.state==='gap'&&NOW.day===di&&NOW.beforeId===n.id) h+=nowLineHtml();
+      const isNow = NOW.state==='in'&&NOW.inId===n.id;
+      const sel = (state.sel===n.id ? ' sel':'')+(isNow?' now':'');
+      if(n.kind==='t'){
+        h+=`<div class="trans"><div class="tcol${isNow?' nowt':''}">${isNow?'NOW':''}</div><button class="rail${sel}" data-id="${n.id}">${ico(n.mode)}${MODE[n.mode]} · ${n.dur}${n.cost&&n.cost!=='Free'?` · ${n.cost}`:''}</button></div>`;
+      }else if(n.kind==='hotel'){
+        h+=`<div class="row hotelrow"><div class="tcol">${n.s||''}<i>${n.slot}</i></div><button class="card${sel}" style="--c:${CAT.hotel}" data-id="${n.id}"><div class="t">${ico('bed')}<span>${esc(n.topic)}</span></div></button></div>`;
+      }else{
+        const idx=DAYS[di].items.filter(i=>i.k==='a').indexOf(DAYS[di].items[+n.id.split('_')[1]])+1;
+        h+=`<div class="row"><div class="tcol">${n.s}<i>${dur(n.s,n.e)}</i></div><button class="card${sel}" style="--c:${CAT[n.cat]}" data-id="${n.id}">
+          <div class="t"><span class="num">${idx}</span><span>${esc(n.topic)}</span></div>
+          <div class="loc">${esc(n.loc)} · ${n.s}–${n.e}</div>
+          <div class="chips"><span class="chip">${CATNAME[n.cat]}</span>${n.places.length?`<span class="chip">${ico('pin')}${n.places.length}</span>`:''}${n.todos.length?`<span class="chip ${n.todos.every(t=>t.d)?'t-green':'t-amber'}">${ico('check')}${n.todos.filter(t=>t.d).length}/${n.todos.length}</span>`:''}</div>${isNow?`<div class="nowbadge">NOW · ${durTxt(NOW.left)} left${nowExtra()}</div><div class="prog"><b style="width:${Math.round(NOW.pct*100)}%"></b></div>`:''}</button></div>`;
+      }
+    });
+    if(NOW.state==='gap'&&NOW.day===di&&NOW.beforeId==='END') h+=nowLineHtml();
+    h+='</div></section>';
+  });
+  h+='<div class="pad"></div>';
+  listEl.innerHTML=h;
+  updateTz(); updateNowBtn();
+  daysEl.innerHTML=DAYS.map((d,di)=>`<button class="dchip${di===curDay?' on':''}" data-d="${di}">Day ${di+1}${NOW.day===di?'<i class="nd"></i>':''}<small>${d.label.split(' ').slice(1).join(' ')}</small></button>`).join('');
+}
+listEl.addEventListener('click',e=>{
+  const b=e.target.closest('[data-id]'); if(!b) return;
+  select(state.sel===b.dataset.id ? null : b.dataset.id);   // tapping the selected item again folds everything
+});
+daysEl.addEventListener('click',e=>{
+  const b=e.target.closest('[data-d]'); if(!b) return;
+  const sec=listEl.querySelector(`section[data-day="${b.dataset.d}"]`);
+  listEl.scrollTo({top:sec.offsetTop-0,behavior:'smooth'});
+});
+listEl.addEventListener('scroll',()=>{
+  let cur=0;
+  listEl.querySelectorAll('section').forEach((s,i)=>{ if(s.offsetTop-listEl.scrollTop<=40) cur=i; });
+  if(cur!==curDay){ curDay=cur; daysEl.querySelectorAll('.dchip').forEach((c,i)=>c.classList.toggle('on',i===cur)); daysEl.children[cur].scrollIntoView({inline:'center',block:'nearest',behavior:'smooth'}); save(); if(state.sel===null) drawMap(); }
+});
+
+/* ===================== sheet levels: 0 folded · 1 peek · 2 map · 3 details ===================== */
+const sheet=document.getElementById('sheet');
+function setLevel(l){
+  if(state.sel===null) l=0; else l=Math.max(1,Math.min(3,l||1));
+  state.level=l; applyLevel(); save();
+}
+function applyLevel(){
+  sheet.className=`s${state.level}`;
+  sheet.style.setProperty('--c', state.sel?CAT[byId(state.sel).cat]:'#94a3b8');
+  document.getElementById('uplabel').textContent = state.level===1?'Map':'Details';
+  document.getElementById('up').style.display = state.level===3?'none':'';
+  document.getElementById('down').style.display = '';
+  document.getElementById('down').innerHTML = state.level===1 ? '<svg class="ic" viewBox="0 0 24 24"><path d="M18 6L6 18M6 6l12 12"/></svg>' : '<svg class="ic" viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></svg>';
+  document.getElementById('more').parentElement.style.display='';
+  document.querySelectorAll('#states button').forEach(b=>b.classList.toggle('on',+b.dataset.s===state.level));
+  /* list bottom padding = sheet bar so last item stays reachable; when map is open, lift the selected card above it */
+  document.querySelector('#list .pad').style.height = state.level===0?'0px': state.level===1?'60px': state.level===2?'56%':'60px';
+  updateNowBtn();
+  setTimeout(()=>{ drawMap(); scrollToSel(); updateNowBtn(); },300);
+}
+function scrollToSel(){
+  if(!state.sel||state.level===3) return;
+  const el=listEl.querySelector(`[data-id="${state.sel}"]`); if(!el) return;
+  const r=el.getBoundingClientRect(), lr=listEl.getBoundingClientRect();
+  const visibleBottom = lr.bottom - (state.level===2? sheet.getBoundingClientRect().height : 60) - 8;
+  if(r.bottom>visibleBottom) listEl.scrollBy({top:r.bottom-visibleBottom+8,behavior:'smooth'});
+  else if(r.top<lr.top+48) listEl.scrollBy({top:r.top-lr.top-56,behavior:'smooth'});
+}
+function select(id){
+  state.sel=id;
+  renderList(); listEl.scrollTop=listEl.scrollTop;
+  if(id===null){ setLevel(0); return; }
+  const n=byId(id); curDay=n.day;
+  renderBar(); renderDetails();
+  setLevel(state.level===0?1:state.level);
+}
+function step(dir){
+  const days=NODES.filter(n=>n.day===byId(state.sel).day||true);
+  const i=NODES.findIndex(n=>n.id===state.sel), j=i+dir;
+  if(j<0||j>=NODES.length) return;
+  select(NODES[j].id);
+}
+function renderBar(){
+  const n=byId(state.sel);
+  const g=document.getElementById('gmaps'); g.href=gmapsUrl(n);
+  document.getElementById('gmlabel').textContent = n.kind==='t' ? 'Directions' : 'Google Maps';
+  document.getElementById('wtitle').textContent = n.kind==='t' ? n.topic : n.topic;
+  document.getElementById('wsub').textContent = n.kind==='hotel' ? `${n.slot} hotel${n.s?' · '+n.s:''} · Day ${n.day+1}` : n.kind==='t' ? `${MODE[n.mode]} · ${n.dur} · ${n.s}–${n.e}` : `Day ${n.day+1} · ${n.s}–${n.e} · ${dur(n.s,n.e)}`;
+  document.getElementById('prev').disabled = NODES[0].id===state.sel;
+  document.getElementById('next').disabled = NODES[NODES.length-1].id===state.sel;
+}
+document.getElementById('up').onclick=()=>setLevel(state.level+1);
+document.getElementById('more').onclick=()=>setLevel(3);
+document.getElementById('down').onclick=()=>state.level===1?select(null):setLevel(state.level-1);
+document.getElementById('who').onclick=()=>setLevel(state.level===1?2:state.level===2?3:2);
+document.getElementById('prev').onclick=()=>step(-1);
+document.getElementById('next').onclick=()=>step(1);
+/* drag the bar: swipe up = next level, down = previous (last level down = fold selection) */
+(()=>{ const bar=document.getElementById('bar'); let y0=null;
+  bar.addEventListener('pointerdown',e=>{ if(e.target.closest('button.sb')) return; y0=e.clientY; bar.setPointerCapture(e.pointerId); });
+  bar.addEventListener('pointerup',e=>{ if(y0===null) return; const dy=e.clientY-y0; y0=null;
+    if(dy<-24) setLevel(state.level+1); else if(dy>24){ state.level===1? select(null) : setLevel(state.level-1);} });
+})();
+
+/* ===================== Google Maps deep link ===================== */
+/* Real app: use lat/lng when set, else name + address. Transitions open directions between the neighbouring stops. */
+const GM='https://www.google.com/maps';
+const gmQ=n=>encodeURIComponent([n.topic,n.addr||n.address].filter(Boolean).join(', '));
+const GMMODE={walking:'walking',transit:'transit',driving:'driving',bicycling:'bicycling'};
+function gmapsUrl(n){
+  if(n.kind==='t'){ const i=NODES.findIndex(x=>x.id===n.id), a=NODES[i-1], b=NODES[i+1];
+    return `${GM}/dir/?api=1&origin=${gmQ(a)}&destination=${gmQ(b)}&travelmode=${GMMODE[n.mode]}`; }
+  return `${GM}/search/?api=1&query=${gmQ(n)}`;
+}
+
+/* ===================== details ===================== */
+function renderDetails(){
+  const n=byId(state.sel), c=CAT[n.cat]||CAT.other; let h='';
+  if(n.kind==='t'){
+    const prev=NODES[NODES.findIndex(x=>x.id===n.id)-1], next=NODES[NODES.findIndex(x=>x.id===n.id)+1];
+    h+=`<div class="dh"><h2>${esc(n.topic)}</h2><div class="meta"><span class="chip">${ico(n.mode)}${MODE[n.mode]}</span><span class="chip">${n.s}–${n.e}</span><span class="chip">${n.dur}</span><span class="chip">${n.cost}</span></div></div>
+      <div class="dsec"><h3>Route</h3><div class="kv"><span class="k">From</span><span class="v">${esc(prev.topic)}</span></div><div class="kv"><span class="k">To</span><span class="v">${esc(next.topic)}</span></div></div>
+      <div class="dsec"><h3>Directions</h3><div class="notes">${esc(n.notes)}</div></div>`;
+  }else if(n.kind==='hotel'){
+    h+=`<div class="dh"><h2>${esc(n.topic)}</h2><div class="meta"><span class="chip">${n.slot} of day ${n.day+1}</span>${n.s?`<span class="chip">${n.s}</span>`:'<span class="chip">Flexible time</span>'}</div></div>
+      <div class="dsec"><h3>Where</h3><div class="kv"><span class="k">Address</span><span class="v">${esc(n.address)}</span></div><div class="kv"><span class="k">Map</span><span class="v"><a class="link" href="${gmapsUrl(n)}" target="_blank" rel="noopener">${ico('ext')}Open in Google Maps</a></span></div></div>
+      ${n.notes?`<div class="dsec"><h3>Notes</h3><div class="notes">${esc(n.notes)}</div></div>`:''}`;
+  }else{
+    h+=`<div class="dh"><h2>${esc(n.topic)}</h2><div class="meta"><span class="chip" style="border-color:${c};color:${c}">${CATNAME[n.cat]}</span><span class="chip">${n.s}–${n.e}</span><span class="chip">${dur(n.s,n.e)}</span></div></div>
+      <div class="dsec"><h3>Where</h3><div class="kv"><span class="k">Place</span><span class="v">${esc(n.loc)}</span></div><div class="kv"><span class="k">Address</span><span class="v">${esc(n.addr)}</span></div><div class="kv"><span class="k">Map</span><span class="v"><a class="link" href="${gmapsUrl(n)}" target="_blank" rel="noopener">${ico('ext')}Open in Google Maps</a></span></div></div>
+      ${n.notes?`<div class="dsec"><h3>Notes</h3><div class="notes">${esc(n.notes)}</div></div>`:''}
+      ${n.places.length?`<div class="dsec"><h3>Places to visit here</h3>${n.places.map(p=>`<div class="place"><div class="pi">${ico('pin')}</div><div><b>${esc(p.t)}</b><small>${p.ty} · ${esc(p.a)}</small></div></div>`).join('')}</div>`:''}
+      ${n.todos.length?`<div class="dsec"><h3>Todos</h3>${n.todos.map(t=>`<div class="todo${t.d?' done':''}"><span class="cb">${t.d?ico('check'):''}</span>${esc(t.t)}</div>`).join('')}<div class="ro">View only — tick these off on a computer.</div></div>`:''}`;
+  }
+  document.getElementById('details').innerHTML=h;
+  document.getElementById('details').scrollTop=0;
+}
+
+/* ===================== fake map (SVG): pins + route for the active day ===================== */
+const mapg=document.getElementById('mapg'), mapEl=document.getElementById('map');
+function drawMap(){
+  const n=state.sel?byId(state.sel):null, di=n?n.day:curDay;
+  const pts=NODES.filter(x=>x.day===di&&x.kind!=='t'&&x.x!=null);
+  const w=mapEl.clientWidth||340, hgt=mapEl.clientHeight||240;
+  let g=`<g id="mapbg"><rect x="-400" y="-300" width="1600" height="1200" fill="#eef2e9"/>
+    <path d="M-400 520 C 100 470 260 560 420 500 S 800 460 1200 520 L1200 900 L-400 900Z" fill="#cfe3f1"/>
+    <path d="M400 -300 C 420 80 380 200 440 330 S 520 480 500 900" stroke="#cfe3f1" stroke-width="34" fill="none"/>
+    <rect x="90" y="270" width="110" height="90" rx="30" fill="#d3e6c8"/><rect x="520" y="30" width="130" height="80" rx="30" fill="#d3e6c8"/>
+    <g stroke="#fff" stroke-width="9" fill="none" stroke-linecap="round"><path d="M-400 200H1200M-400 330H1200M-400 440H1200M100 -300V900M250 -300V900M560 -300V900"/></g>
+    <g stroke="#f9d9a0" stroke-width="5" fill="none"><path d="M-400 120L1200 260M180 -300L330 900"/></g></g>`;
+  const route=pts.map(p=>`${p.x},${p.y}`).join(' ');
+  g+=`<polyline points="${route}" fill="none" stroke="#4f46e5" stroke-width="3.5" stroke-dasharray="1 7" stroke-linecap="round" opacity=".8"/>`;
+  let k=0;
+  pts.forEach(p=>{
+    const sel=p.id===state.sel, hotel=p.kind==='hotel', col=CAT[p.cat]; k+= hotel?0:1;
+    g+=`<g class="pin" data-id="${p.id}" transform="translate(${p.x},${p.y})" style="cursor:pointer">
+      ${sel?`<circle r="24" fill="${col}" opacity=".22"/>`:''}
+      <circle r="${sel?15:11}" fill="${col}" stroke="${sel?'#10b981':'#fff'}" stroke-width="${sel?3.5:2.5}"/>
+      <text y="4" text-anchor="middle" font-size="${sel?12:10}" font-weight="700" fill="#fff">${hotel?'H':k}</text></g>`;
+  });
+  /* selected transition: highlight segment between neighbours */
+  if(n&&n.kind==='t'){ const i=NODES.findIndex(x=>x.id===n.id), a=NODES[i-1], b=NODES[i+1]; if(a.x!=null&&b.x!=null) g+=`<line x1="${a.x}" y1="${a.y}" x2="${b.x}" y2="${b.y}" stroke="#10b981" stroke-width="5" stroke-linecap="round"/>`; }
+  mapg.innerHTML=g;
+  /* centre: selected pin, or the day's bounding-box centre */
+  let cx,cy,ct;
+  if(n&&n.x!=null){ cx=n.x; cy=n.y; ct=1; }
+  else if(n&&n.kind==='t'){ const i=NODES.findIndex(x=>x.id===n.id), a=NODES[i-1], b=NODES[i+1]; cx=(a.x+b.x)/2; cy=(a.y+b.y)/2; ct=1; }
+  else { const xs=pts.map(p=>p.x), ys=pts.map(p=>p.y); cx=(Math.min(...xs)+Math.max(...xs))/2; cy=(Math.min(...ys)+Math.max(...ys))/2; ct=1; }
+  const sc = state.level===3 ? .8 : 1;
+  mapg.style.transform=`translate(${w/2 - cx*sc}px,${hgt/2 - cy*sc}px) scale(${sc})`;
+}
+mapg.addEventListener('click',e=>{ const p=e.target.closest('.pin'); if(p) select(p.dataset.id); });
+new ResizeObserver(()=>drawMap()).observe(mapEl);
+document.getElementById('fit').onclick=()=>{ const keep=state.sel; state.sel=null; drawMap(); state.sel=keep; };
+document.getElementById('locate').onclick=()=>{};
+
+/* ===================== header menu, offline, mock-chrome controls ===================== */
+const menu=document.getElementById('menu');
+document.getElementById('menubtn').onclick=e=>{ e.stopPropagation(); menu.classList.toggle('open'); };
+document.addEventListener('click',()=>menu.classList.remove('open'));
+function setOffline(v){
+  state.offline=v; document.getElementById('phone').classList.toggle('offline',v);
+  document.getElementById('offtg').classList.toggle('on',v);
+  document.getElementById('syncline').textContent = v?'Offline · saved copy 14:02':'Saved · synced 14:02';
+  document.getElementById('rfsub').textContent = v?'Needs a connection':'Pull the latest from the server';
+  menu.querySelector('.mi').disabled=v;
+}
+document.getElementById('offtg').onclick=()=>setOffline(!state.offline);
+document.getElementById('states').onclick=e=>{
+  const b=e.target.closest('button'); if(!b) return; const s=+b.dataset.s;
+  if(s===0){ select(null); return; }
+  if(!state.sel) select('b0_0'); else { renderBar(); renderDetails(); }
+  setLevel(s);
+};
+
+/* ===================== Now button ===================== */
+const nowBtn=document.getElementById('nowbtn');
+function nowTarget(){
+  if(NOW.state==='in') return listEl.querySelector(`[data-id="${NOW.inId}"]`);
+  if(NOW.state==='gap') return document.getElementById('nowline');
+  return null;                                   // trip not in progress: button hidden
+}
+function updateTz(){
+  const bar=document.getElementById('tzbar'), diff=TZ_OFF[TRIP_TZ]-TZ_OFF[devTz];
+  bar.classList.toggle('on',diff!==0);
+  bar.innerHTML=`<svg class="ic sm" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>Times are Tokyo time (${TZ_ABBR[TRIP_TZ]}). Your phone is on ${TZ_ABBR[devTz]}, ${Math.abs(diff)}h ${diff>0?'behind':'ahead of'} the trip.`;
+}
+function updateNowBtn(){
+  const t=nowTarget();
+  if(!t||state.level===3){ nowBtn.classList.add('hide'); return; }
+  nowBtn.classList.remove('hide');
+  const lr=listEl.getBoundingClientRect(), r=t.getBoundingClientRect();
+  const sheetH = state.level===0?0:sheet.getBoundingClientRect().height;
+  const visBottom=lr.bottom-sheetH, off = r.bottom<lr.top+44 ? 'up' : r.top>visBottom ? 'down' : 'here';
+  const arrow={up:'<path d="M12 19V5M5 12l7-7 7 7"/>',down:'<path d="M12 5v14M19 12l-7 7-7-7"/>',here:'<circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3"/>'}[off];
+  nowBtn.className = off==='here'?'near':'';
+  nowBtn.innerHTML=`<svg class="ic" viewBox="0 0 24 24">${arrow}</svg>Now · ${NOW.t.hhmm}`;
+  nowBtn.style.bottom=(sheetH+12)+'px';
+}
+function jumpToNow(smooth=true){
+  const t=nowTarget(); if(!t) return;
+  const lr=listEl.getBoundingClientRect(), r=t.getBoundingClientRect();
+  const sheetH = state.level===0?0:sheet.getBoundingClientRect().height;
+  const visH=lr.height-sheetH-44;                        // minus sticky day header
+  listEl.scrollTo({top:listEl.scrollTop + r.top-lr.top-44-Math.max(0,(visH-r.height)/3), behavior:smooth?'smooth':'instant'});
+  t.classList.add('flash'); setTimeout(()=>t.classList.remove('flash'),1300);
+}
+nowBtn.onclick=()=>jumpToNow();
+listEl.addEventListener('scroll',updateNowBtn);
+function setClock(){
+  const [y,m,d]=document.getElementById('simday').value.split('-').map(Number), [hh,mm]=document.getElementById('simtime').value.split(':').map(Number);
+  nowUtc=Date.UTC(y,m-1,d,hh-TZ_OFF[TRIP_TZ],mm); devTz=document.getElementById('devtz').value;
+  NOW=computeNow(); const top=listEl.scrollTop; renderList(); listEl.scrollTop=top; applyLevel(); updateNowBtn();
+}
+document.getElementById('simday').innerHTML=DAYS.map((d,i)=>`<option value="${d.date}">Day ${i+1} · ${d.label}</option>`).join('')+'<option value="2026-03-30">Before trip (Mar 30)</option>';
+['simday','simtime','devtz'].forEach(id=>document.getElementById(id).onchange=setClock);
+setInterval(()=>{/* real app: re-run computeNow() every 30 s and re-render only the pointer */},30000);
+
+/* ===================== boot ===================== */
+renderList();
+if(state.sel&&!byId(state.sel)) state.sel=null;
+if(state.sel){ renderBar(); renderDetails(); }
+setLevel(state.sel?state.level||1:0);
+if(nowTarget()) jumpToNow(false); else listEl.scrollTo({top:listEl.querySelector(`section[data-day="${curDay}"]`).offsetTop,behavior:'instant'});
+</script>
+</body>
+</html>
