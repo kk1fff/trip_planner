@@ -241,6 +241,19 @@ export function createApp(rt: AppRuntime): express.Express {
     }
   });
 
+  // The user dismisses the agent's highlight.
+  app.delete('/api/projects/:projectId/session/focus', async (req, res) => {
+    const session = requireSession(res);
+    if (!session) return;
+    try {
+      await store().setAgentFocus(session.sessionId, null);
+      void rt.hub.broadcastSessionUpdate(session.projectId, session.sessionId, 'agent:focus'); // other tabs on this session
+      res.json({ ok: true });
+    } catch (err) {
+      await sendError(res, err);
+    }
+  });
+
   // --- SSE Live Sync (per browser session, broadcast per project) ---
   app.get('/api/projects/:projectId/events', (req, res) => {
     const session = requireSession(res);

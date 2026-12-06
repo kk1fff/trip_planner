@@ -1,8 +1,8 @@
 import React, { Component, useCallback, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState } from 'react';
 import { ArrowDown, ArrowUp, Clock, Crosshair, ListChecks, MessageSquare, MoreVertical, RefreshCw, Eye, WifiOff, X, Check } from 'lucide-react';
-import type { AppSnapshot, DayHotel, Project, Todo, TripBlock } from '../../shared/types';
+import type { AgentFocus, AppSnapshot, DayHotel, Project, Todo, TripBlock } from '../../shared/types';
 import { formatNiceDate } from '../../shared/timezone';
-import { ApiError, bootstrapSession, fetchSnapshot, resetSession, forgetProject, rememberProject, subscribeProjectEvents } from '../api';
+import { ApiError, bootstrapSession, dismissAgentFocus, fetchSnapshot, resetSession, forgetProject, rememberProject, subscribeProjectEvents } from '../api';
 import { TripCanvasIcon } from '../components/TripCanvasIcon';
 import { buildPhoneDays, flattenNodes } from '../../shared/phoneModel.js';
 import { clockLabel, computeNowPosition, deviceTimezone, isTripInProgress, timezoneNotice } from '../../shared/tripNow.js';
@@ -14,6 +14,7 @@ import { AgentSheet } from './AgentSheet';
 import { clearCopiedId, loadCopiedId, loadSessionId, saveCopiedId, saveSessionId } from './agentSession';
 import { usePhoneReporting } from './usePresence';
 import { useLocationSharing } from './useLocation';
+import { agentChangedKeys, changeToast, loadChanged, mergeChanged, saveChanged, type ChangedMap } from './changes';
 import type { MapView } from './presence';
 
 interface TripData {
@@ -121,6 +122,16 @@ export function PhoneApp({ projectId }: { projectId: string }) {
   // Age of the last agent visit when the snapshot arrived (server clock), and when it arrived (ours).
   const [agentSeen, setAgentSeen] = useState<{ ageMs: number; at: number } | null>(null);
   const loc = useLocationSharing(projectId);
+  const [focus, setFocus] = useState<AgentFocus | null>(null);
+  const [changed, setChanged] = useState<ChangedMap>(() => loadChanged(projectId));
+  const [toast, setToast] = useState<{ text: string; n: number } | null>(null);
+  // The highlight the user dismissed here: a snapshot still carrying it (composed before the
+  // delete landed, or while offline) must not bring it back.
+  const dismissedFocus = useRef<string | null>(null);
+  const changedRef = useRef<ChangedMap>(changed);
+  const focusRef = useRef<AgentFocus | null>(null);
+  focusRef.current = focus;
+  const blocksRef = useRef<TripBlock[] | null>(data?.blocks ?? null);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const failures = useRef(0);
   const expiredCount = useRef(0);
@@ -139,8 +150,24 @@ export function PhoneApp({ projectId }: { projectId: string }) {
       const now = Date.now();
       const seen = snap.session?.lastAgentSeenAt ? Date.parse(snap.session.lastAgentSeenAt) : NaN;
       setAgentSeen(Number.isFinite(seen) && snap.serverNow ? { ageMs: Math.max(0, snap.serverNow - seen), at: now } : null);
+      const f = snap.session?.agentFocus ?? null;
+      setFocus(f && f.setAt === dismissedFocus.current ? null : f);
       // An agent visit changes nothing in the trip: skip re-rendering and re-saving it.
       if (reason === 'agent:seen') return;
+      // What an agent wrote since the copy we had (also catches edits made while the app was closed).
+      const prevBlocks = blocksRef.current;
+      blocksRef.current = snap.blocks;
+      if (prevBlocks && snap.latestVersionActor === 'agent') {
+        const keys = agentChangedKeys(prevBlocks, snap.blocks);
+        if (keys.length > 0) {
+          const exists = new Set(snap.blocks.map((b) => `blk:${b.id}`));
+          const m = mergeChanged(changedRef.current, keys, now, (k) => exists.has(k));
+          changedRef.current = m;
+          saveChanged(projectId, m);
+          setChanged(m);
+          setToast({ text: changeToast(keys.length), n: now });
+        }
+      }
       const next = { project: snap.project, blocks: snap.blocks, hotels: snap.hotels, todos: snap.todos ?? [], currentVersionNum: snap.currentVersionNum };
       setData({ ...next, savedAt: now });
       setFetchFailed(false);
@@ -462,6 +489,37 @@ export function PhoneApp({ projectId }: { projectId: string }) {
       ? `Synced ${syncedAt} · not saved on this phone`
       : `Saved · synced ${syncedAt}`;
 
+  useEffect(() => {
+    if (!toast) return;
+    const id = window.setTimeout(() => setToast(null), 6000);
+    return () => window.clearTimeout(id);
+  }, [toast]);
+
+  // A highlight past its expiry disappears here too, not only when the next snapshot arrives.
+  const focusLive = focus && Date.parse(focus.expiresAt) > nowMs ? focus : null;
+  const focusKeys = useMemo(() => new Set((focusLive?.nodeKeys ?? []).filter((k) => byKey.has(k))), [focusLive, byKey]);
+  const changedKeys = useMemo(() => new Set(Object.keys(changed).filter((k) => byKey.has(k))), [changed, byKey]);
+  const dismissFocus = useCallback(() => {
+    dismissedFocus.current = focusRef.current?.setAt ?? null;
+    setFocus(null);
+    void dismissAgentFocus(projectId).catch(() => {});
+  }, [projectId]);
+  const onTapItem = (key: string) => {
+    dispatch({ type: 'tap', key });
+    if (focusKeys.has(key)) dismissFocus();
+    if (changed[key] !== undefined) {
+      const { [key]: _gone, ...rest } = changedRef.current;
+      changedRef.current = rest;
+      saveChanged(projectId, rest);
+      setChanged(rest);
+    }
+  };
+  const showFocus = () => {
+    const first = flat.find((n) => focusKeys.has(n.key))?.key; // first in list order, not the agent's order
+    const el = first ? listRef.current?.querySelector<HTMLElement>(`[data-key="${CSS.escape(first)}"]`) : null;
+    el?.scrollIntoView({ block: 'center', behavior: smooth() });
+  };
+
   const closeMenu = () => setMenuOpen(false);
   useEffect(() => {
     if (!menuOpen) return;
@@ -628,6 +686,21 @@ export function PhoneApp({ projectId }: { projectId: string }) {
         </div>
       )}
 
+      {focusKeys.size > 0 && (
+        <div data-testid="agent-focus-banner" role="status" className="flex shrink-0 items-center gap-2 border-b border-amber-200 bg-amber-50 px-3 py-1.5 text-[12px] text-amber-900">
+          <Crosshair className="w-3.5 h-3.5 shrink-0" />
+          <span className="min-w-0 flex-1">
+            <b>Claude:</b> {focusLive?.message || 'this is the one I mean.'}
+          </span>
+          <button type="button" data-testid="agent-focus-show" onClick={showFocus} className="h-9 shrink-0 rounded-lg border border-amber-300 bg-white px-2.5 text-[11.5px] font-semibold cursor-pointer">
+            Show
+          </button>
+          <button type="button" aria-label="Dismiss highlight" data-testid="agent-focus-dismiss" onClick={dismissFocus} className="grid h-9 w-9 shrink-0 place-items-center rounded-lg border-0 bg-transparent cursor-pointer">
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
+
       <nav
         ref={chipsRef}
         aria-label="Days"
@@ -666,7 +739,9 @@ export function PhoneApp({ projectId }: { projectId: string }) {
         tripTz={tripTz}
         phoneTz={phoneTz}
         todoCounts={todoCounts}
-        onTap={(key) => dispatch({ type: 'tap', key })}
+        onTap={onTapItem}
+        focusKeys={focusKeys}
+        changedKeys={changedKeys}
         scrollRef={listRef}
         onScroll={onScroll}
         bottomPad={bottomPad}
@@ -726,6 +801,11 @@ export function PhoneApp({ projectId }: { projectId: string }) {
             setCopiedId(id);
           }}
         />
+      )}
+      {toast && (
+        <div data-testid="agent-toast" role="status" className="absolute left-3 right-3 top-14 z-[65] rounded-xl bg-slate-900 px-3 py-2 text-center text-[12.5px] font-semibold text-white shadow-lg">
+          {toast.text}
+        </div>
       )}
       {todosOpen && <ReadOnlyTodos data={data} onClose={() => setTodosOpen(false)} />}
     </div>

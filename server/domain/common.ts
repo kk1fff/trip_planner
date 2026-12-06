@@ -6,6 +6,9 @@ import crypto from 'node:crypto';
 export const SESSION_TTL_MS =
   Math.max(1, Number(process.env.SESSION_TTL_DAYS) || 30) * 24 * 60 * 60 * 1000;
 
+/** A highlight the agent set expires on its own after this long, so a forgotten one cannot linger. */
+export const AGENT_FOCUS_TTL_MS = 2 * 60 * 60 * 1000;
+
 export function nowIso(): string {
   return new Date().toISOString();
 }

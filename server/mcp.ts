@@ -1,7 +1,7 @@
 import { McpServer, ResourceTemplate } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import { mintVersionToken, verifyVersionToken } from './auth.js';
-import { ConflictError, TodoConflictError, type Precondition, type Store } from './store/index.js';
+import { ConflictError, NotFoundError, TodoConflictError, type Precondition, type Store } from './store/index.js';
 import type { EventHub } from './events.js';
 import type { StoredPresence } from './domain/presence.js';
 import { composeUserLocation } from './domain/userLocation.js';
@@ -386,7 +386,7 @@ export function createTripPlannerMcpServer(
         '7. Always include accurate `lat` and `lng` coordinates for activity blocks and hotels so map pins and routes render cleanly on Leaflet.',
         '8. Interactive Map Drawings & Viewport Snapshot (`get_map_snapshot`): Users can draw freehand directly on the map (circling preferred areas, marking areas to avoid, or sketching custom routes) as a direct interactive way to collaborate with you geographically. Whenever the user mentions a drawing/sketch/circled area, asks for area-based recommendations, or `get_active_context` reports `mapSnapshot.drawingCount > 0`, call `get_map_snapshot` to download the live map viewport image with their drawings and geo coordinates. You can also proactively invite the user to draw or circle regions on the map using the Draw tool to show you their geographic preferences!',
         '9. Todos (`list_todos`, `create_todo`, `update_todo`, `set_todo_done`, `move_todo`, `delete_todo`): a project-level checklist, optionally linked to one block. Todos are informational (title only) and are NOT part of the project version/history, so they take no `baseVersion`. Instead every change to an existing todo takes that todo\'s own `version` (from `list_todos` or your last write); if someone changed it meanwhile you get code "todo_conflict" with the current todo: re-read and decide again. Todos you add show as "Added by Claude" in the UI, and ones you check off as "Done by Claude". Only add todos the user would want (bookings, reminders); do not turn every block into a todo.',
-        '10. Phone sessions (`get_active_context` returns `userView`, `now`, `userLocation` and `guidance`): "what am I looking at / this one" -> `userView` (surface, day, first and last visible item, map viewport; check `stale`) and `activeBlock` / `orderedSelectedNodes` for what they tapped; "where are we / what is next / how long do I have" -> `now` and `userLocation` (check its `source`: `gps` is a measured position the user chose to share, `map` is only where they are looking, `schedule` is where the itinerary says they should be; say which you are using), which the server computes from its own clock in trip time (use it, not your own clock, and quote the trip time with the phone time in brackets when they differ). The user is on a phone and cannot edit there: you may edit, but confirm changes with them first and say what you changed afterwards; every response carries a `reminder` for phone sessions.',
+        '10. Phone sessions (`get_active_context` returns `userView`, `now`, `userLocation` and `guidance`): "what am I looking at / this one" -> `userView` (surface, day, first and last visible item, map viewport; check `stale`) and `activeBlock` / `orderedSelectedNodes` for what they tapped; "where are we / what is next / how long do I have" -> `now` and `userLocation` (check its `source`: `gps` is a measured position the user chose to share, `map` is only where they are looking, `schedule` is where the itinerary says they should be; say which you are using), which the server computes from its own clock in trip time (use it, not your own clock, and quote the trip time with the phone time in brackets when they differ). The user is on a phone and cannot edit there: you may edit, but confirm changes with them first and say what you changed afterwards; every response carries a `reminder` for phone sessions. Use `point_at` to show them which item you mean (it highlights it on their screen until they dismiss it or you call it with clear: true); `get_active_context.agentFocus` says what is highlighted now.',
       ].join('\n'),
     }
   );
@@ -559,11 +559,68 @@ export function createTripPlannerMcpServer(
                 guidance: ctx.presence?.presence.device === 'phone' ? PHONE_GUIDANCE : undefined,
                 userView: composeUserView(ctx.presence, days, nowMs),
                 now: composeNow(project, days, nowMs, ctx.presence),
+                // Only keys that still exist (a highlighted block may have been deleted since).
+                agentFocus: sess.agentFocus
+                  ? { ...sess.agentFocus, nodeKeys: sess.agentFocus.nodeKeys.filter((k) => (k.startsWith('blk:') ? blocks.some((b) => b.id === k.slice(4)) : hotels.some((h) => h.id === k.slice(6)))) }
+                  : null,
                 userLocation: composeUserLocation(ctx.presence, days, computeNowPosition(days, nowMs, project.homeTimezone), nowMs),
               };
             })()
           : {}),
         updatedAt: sess ? sess.updatedAt : project.updatedAt,
+      });
+    }
+  );
+
+  server.tool(
+    'point_at',
+    'Highlight items on the user\'s screen: "this is the one I mean". Session mode only (the user must have given you their session id). The highlight stays until the user dismisses it or you call point_at with clear: true; calling it again replaces the previous one; it expires by itself after 2 hours. It changes nothing in the plan.',
+    {
+      sessionId: z.string().optional().describe('Optional Session ID (implied by a session-scoped connection)'),
+      nodeKeys: z
+        .array(z.string())
+        .max(10)
+        .optional()
+        .describe('Items to highlight: `blk:<blockId>` or `hotel:<hotelId>` (the nodeKey values in get_active_context / orderedSelectedNodes). Up to 10.'),
+      message: z.string().max(200).optional().describe('A short note shown to the user next to the highlight.'),
+      clear: z.boolean().optional().describe('Remove the current highlight instead.'),
+    },
+    async ({ sessionId, nodeKeys, message, clear }) => {
+      const ctx = await resolveTargetContext({ sessionId });
+      if ('error' in ctx) return jsonText({ error: ctx.error });
+      if (!ctx.session) return jsonText({ error: 'point_at needs a session (the user\'s session id): there is no screen to point at in project mode.' });
+      const sess = ctx.session;
+      const gone = (e: unknown) => {
+        if (e instanceof NotFoundError) return jsonText({ error: SESSION_GONE_ERROR });
+        throw e;
+      };
+      if (clear) {
+        try {
+          await store.setAgentFocus(sess.sessionId, null);
+        } catch (e) {
+          return gone(e);
+        }
+        void hub.broadcastSessionUpdate(sess.projectId, sess.sessionId, 'agent:focus');
+        return jsonText({ ...contextMeta(ctx), cleared: true });
+      }
+      const keys = [...new Set((nodeKeys ?? []).map((k) => k.trim()).filter(Boolean))];
+      if (keys.length === 0) return jsonText({ error: 'Give at least one nodeKey, or clear: true.' });
+      const [blocks, hotels] = await Promise.all([store.listBlocks(sess.projectId), store.listHotels(sess.projectId)]);
+      const valid = new Set([...blocks.map((b) => `blk:${b.id}`), ...hotels.map((h) => `hotel:${h.id}`)]);
+      const unknown = keys.filter((k) => !valid.has(k));
+      if (unknown.length > 0) {
+        return jsonText({ error: `Unknown nodeKey(s) for this project: ${unknown.join(', ')}. Use the nodeKey values from get_active_context or get_project_plan.` });
+      }
+      try {
+        await store.setAgentFocus(sess.sessionId, { nodeKeys: keys, message: (message ?? '').trim() });
+      } catch (e) {
+        return gone(e);
+      }
+      void hub.broadcastSessionUpdate(sess.projectId, sess.sessionId, 'agent:focus');
+      return jsonText({
+        ...contextMeta(ctx),
+        highlighted: keys,
+        note: 'Shown on the user\'s screen until they dismiss it, you clear it, or 2 hours pass.',
       });
     }
   );

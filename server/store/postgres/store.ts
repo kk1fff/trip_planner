@@ -16,7 +16,7 @@ import type {
 import { summarizeVersionDiff } from '../../../shared/versioning.js';
 import { normalizePlaces } from '../../../shared/places.js';
 import { applyBlockPatch, buildNewBlock, type BlockPatch, type NewBlockInput } from '../../domain/blocks.js';
-import { genId, isValidId, newSessionId, nowIso, SESSION_TTL_MS } from '../../domain/common.js';
+import { AGENT_FOCUS_TTL_MS, genId, isValidId, newSessionId, nowIso, SESSION_TTL_MS } from '../../domain/common.js';
 import { buildHotel, type HotelFields, type HotelInput } from '../../domain/hotels.js';
 import { normalizeMapSnapshotInput, type MapSnapshotInput } from '../../domain/mapSnapshot.js';
 import {
@@ -766,6 +766,18 @@ export class PostgresStore implements Store {
       ]
     );
     return (await this.getSession(current.sessionId))!;
+  }
+
+  async setAgentFocus(sessionId: string, focus: { nodeKeys: string[]; message: string } | null): Promise<void> {
+    const now = Date.now();
+    const value = focus
+      ? toJson({ nodeKeys: focus.nodeKeys, message: focus.message, setAt: new Date(now).toISOString(), expiresAt: now + AGENT_FOCUS_TTL_MS })
+      : 'null';
+    const res = await this.pool.query(
+      `UPDATE sessions SET data = jsonb_set(data, '{agentFocus}', $2::jsonb) WHERE session_id = $1 AND expires_at > $3`,
+      [sessionId, value, now]
+    );
+    if (!res.rowCount) throw new NotFoundError('Session not found or expired.');
   }
 
   async markAgentSeen(sessionId: string): Promise<boolean> {
