@@ -2,8 +2,8 @@ import React from 'react';
 import { BedDouble, Bike, Car, Check, Footprints, MapPin, TrainFront } from 'lucide-react';
 import type { TravelMode } from '../../shared/types';
 import { formatNiceDate } from '../../shared/timezone';
-import type { PhoneDay, PhoneNode } from './model';
-import { clockLabel, type NowPosition } from './now';
+import type { PhoneDay, PhoneNode } from '../../shared/phoneModel.js';
+import { clockLabel, type NowPosition } from '../../shared/tripNow.js';
 import { CATEGORY_COLOR, CATEGORY_LABEL, MODE_LABEL, durationText } from './theme';
 
 export function ModeIcon({ mode, className = 'w-3.5 h-3.5' }: { mode: TravelMode; className?: string }) {

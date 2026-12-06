@@ -1,0 +1,299 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>TripCanvas – Phone: talk to an agent (UI mock)</title>
+<!--
+  UI mock only (proposal: docs/proposals/phone-agent-session.md). Same palette as phone-view.html.
+  Left: simulate what the phone is doing. Right of the phone: what an agent would receive from get_active_context.
+  On a real phone only the phone is shown.
+-->
+<style>
+  :root{--s50:#f8fafc;--s100:#f1f5f9;--s200:#e2e8f0;--s300:#cbd5e1;--s400:#94a3b8;--s500:#64748b;--s600:#475569;--s700:#334155;--s900:#0f172a;
+    --b50:#eff6ff;--b100:#dbeafe;--b600:#2563eb;--b700:#1d4ed8;--e50:#ecfdf5;--e200:#a7f3d0;--e500:#10b981;--e700:#047857;
+    --a50:#fffbeb;--a200:#fde68a;--a500:#f59e0b;--a700:#b45309;--i50:#eef2ff;--i200:#c7d2fe;--i600:#4f46e5;--r500:#ef4444}
+  *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+  html,body{height:100%;margin:0}
+  body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Inter,sans-serif;font-size:13px;color:var(--s900);background:#0b1220;display:flex;gap:28px;align-items:center;justify-content:center;padding:20px}
+  button{font:inherit;color:inherit;cursor:pointer}
+  .ic{width:16px;height:16px;stroke:currentColor;fill:none;stroke-width:2;stroke-linecap:round;stroke-linejoin:round;flex-shrink:0}
+  .ic.sm{width:13px;height:13px}
+  .mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace}
+
+  /* ---------- mock chrome ---------- */
+  aside{width:300px;max-height:calc(100vh - 40px);overflow-y:auto;color:#cbd5e1;font-size:12.5px;line-height:1.5}
+  aside h1{font-size:16px;margin:0 0 4px;color:#fff}
+  aside p{margin:0 0 10px;color:#94a3b8}
+  aside .grp{margin:14px 0 6px;font-size:10.5px;letter-spacing:.08em;text-transform:uppercase;color:#64748b;font-weight:700}
+  aside .st{display:flex;gap:6px;flex-wrap:wrap}
+  aside .st button{background:#1e293b;border:1px solid #334155;color:#cbd5e1;border-radius:8px;padding:5px 10px;font-size:12px}
+  aside .st button.on{background:#fff;color:var(--s900);border-color:#fff}
+  aside li{margin-bottom:6px}
+  aside code{background:#1e293b;padding:0 4px;border-radius:4px;font-size:11.5px}
+  #json{width:330px;max-height:calc(100vh - 40px);overflow:auto;background:#0f172a;border:1px solid #1e293b;border-radius:12px;padding:12px 14px;color:#cbd5e1;font:11.5px/1.5 ui-monospace,Menlo,monospace;white-space:pre;align-self:center}
+  #json b{color:#fff;font-family:-apple-system,Segoe UI,sans-serif;font-size:10.5px;letter-spacing:.08em;text-transform:uppercase;color:#64748b;display:block;margin-bottom:6px;white-space:normal}
+  #json .k{color:#7dd3fc}#json .s{color:#fca5a5}#json .n{color:#fcd34d}#json .d{color:#64748b}
+  @media (max-width:1000px){#json{display:none}}
+  @media (max-width:760px){body{padding:0;display:block;background:#fff}aside{display:none}#phone{width:100vw!important;height:100dvh!important;max-height:none!important;border:0!important;border-radius:0!important}}
+
+  /* ---------- phone ---------- */
+  #phone{width:390px;height:800px;max-height:calc(100vh - 40px);background:#fff;border-radius:38px;border:10px solid #1e293b;box-shadow:0 20px 60px #0008;overflow:hidden;position:relative;display:flex;flex-direction:column;flex-shrink:0}
+  header{height:44px;flex-shrink:0;border-bottom:1px solid var(--s200);padding:0 8px 0 10px;display:flex;align-items:center;gap:6px;background:#fff;z-index:30}
+  .brand-i{width:24px;height:24px;border-radius:7px;background:linear-gradient(135deg,#4f46e5,#2563eb);display:grid;place-items:center;color:#fff;flex-shrink:0}
+  .ttl{min-width:0;flex:1;line-height:1.15}.ttl b{display:block;font-size:14px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .ttl small{display:flex;align-items:center;gap:4px;font-size:10.5px;color:var(--s500);white-space:nowrap}
+  .ttl small i{width:6px;height:6px;border-radius:50%;background:var(--e500)}
+  .offline .ttl small i{background:var(--a500)}
+  .viewonly{font-size:10px;font-weight:700;color:var(--s600);background:var(--s100);border:1px solid var(--s200);border-radius:6px;padding:2px 6px;display:inline-flex;align-items:center;gap:3px;flex-shrink:0}
+  /* NEW: agent button in the header */
+  #agentbtn{height:32px;border-radius:999px;border:1px solid var(--i200);background:var(--i50);color:#3730a3;font-weight:700;font-size:11.5px;padding:0 10px 0 8px;display:inline-flex;align-items:center;gap:5px;flex-shrink:0;position:relative}
+  #agentbtn .live{display:none;width:7px;height:7px;border-radius:50%;background:var(--e500);box-shadow:0 0 0 2px #fff}
+  .connected #agentbtn .live{display:inline-block}
+  .hib{width:32px;height:32px;border-radius:8px;border:0;background:transparent;display:grid;place-items:center;color:var(--s600)}
+  #menu{position:absolute;right:8px;top:48px;width:260px;background:#fff;border:1px solid var(--s200);border-radius:12px;box-shadow:0 10px 30px #0f172a30;z-index:60;padding:6px;display:none}
+  #menu.open{display:block}
+  #menu .mi{display:flex;gap:8px;align-items:flex-start;padding:9px 8px;border-radius:8px;font-size:12.5px;width:100%;border:0;background:none;text-align:left;min-height:44px}
+  #menu .mi:active{background:var(--s100)}#menu .mi small{display:block;color:var(--s500);font-size:11px}
+  #menu hr{border:0;border-top:1px solid var(--s100);margin:4px 0}
+  #offbanner{display:none;background:var(--a50);border-bottom:1px solid var(--a200);color:var(--a700);font-size:11.5px;padding:5px 12px;align-items:center;gap:6px}
+  .offline #offbanner{display:flex}
+  #days{height:44px;flex-shrink:0;display:flex;gap:6px;padding:7px 10px;border-bottom:1px solid var(--s200);background:var(--s50)}
+  .dchip{border:1px solid var(--s300);background:#fff;border-radius:999px;padding:0 12px;height:30px;font-weight:600;font-size:12px;color:var(--s600);display:inline-flex;align-items:center}
+  .dchip.on{background:var(--s900);border-color:var(--s900);color:#fff}
+  #list{flex:1;overflow-y:auto;padding:0 0 80px}
+  .day-h{position:sticky;top:0;background:#fffffff2;border-bottom:1px solid var(--s200);padding:9px 12px 8px;display:flex;gap:8px;align-items:baseline;z-index:2}
+  .day-h b{font-size:14px}.day-h span{color:var(--s500);font-size:12px}
+  .row{display:flex;gap:8px;padding:0 10px}
+  .tcol{width:42px;flex-shrink:0;text-align:right;font:11px/1.25 ui-monospace,Menlo,monospace;color:var(--s500);padding-top:19px}
+  .card{flex:1;min-width:0;text-align:left;background:#fff;border:1px solid var(--s200);border-left:4px solid var(--c);border-radius:11px;padding:8px 10px;margin:8px 0 0;display:block}
+  .card.sel{border-color:var(--e500);box-shadow:0 0 0 3px #10b98133}
+  .card b{font-size:13.5px}.card small{display:block;color:var(--s500);font-size:11.5px;margin-top:2px}
+  .nowline{display:flex;align-items:center;gap:6px;margin:8px 10px 0 60px;color:var(--r500);font-size:11px;font-weight:700;position:relative}
+  .nowline::before{content:"";position:absolute;left:-6px;right:0;top:50%;border-top:2px solid var(--r500)}
+  .nowline span{position:relative;background:var(--r500);color:#fff;border-radius:999px;padding:1px 8px}
+  /* viewport outline (what the agent thinks is on screen) */
+  #vp{position:absolute;left:0;right:0;border:2px dashed var(--i600);background:#4f46e50d;pointer-events:none;display:none;z-index:3}
+  #vp em{position:absolute;right:6px;top:4px;font-style:normal;font-size:10px;font-weight:700;color:var(--i600);background:#fff;border-radius:6px;padding:0 5px}
+  .showvp #vp{display:block}
+
+  /* ---------- bottom sheet: Talk to an agent ---------- */
+  #scrim{position:absolute;inset:0;background:#0f172a66;opacity:0;pointer-events:none;transition:opacity .2s;z-index:70}
+  #scrim.on{opacity:1;pointer-events:auto}
+  #sheet{position:absolute;left:0;right:0;bottom:0;max-height:92%;background:#fff;border-radius:18px 18px 0 0;z-index:80;display:flex;flex-direction:column;transform:translateY(105%);transition:transform .28s ease;box-shadow:0 -8px 30px #0f172a33}
+  #sheet.on{transform:none}
+  .grab{width:38px;height:4px;border-radius:9px;background:var(--s300);margin:7px auto 0;flex-shrink:0}
+  .sh-h{display:flex;align-items:center;gap:8px;padding:8px 14px 6px;flex-shrink:0}
+  .sh-h b{font-size:16px;flex:1}
+  .x{width:40px;height:40px;border-radius:10px;border:0;background:transparent;display:grid;place-items:center;color:var(--s600)}
+  .sh-b{overflow-y:auto;padding:0 14px 18px}
+  .lead{color:var(--s600);font-size:12.5px;margin:0 0 10px;line-height:1.45}
+  .big{width:100%;min-height:48px;border-radius:12px;border:0;background:var(--b600);color:#fff;font-weight:700;font-size:14px;display:flex;align-items:center;justify-content:center;gap:8px}
+  .big:active{background:var(--b700)}
+  .big.done{background:var(--e500)}
+  .box{border:1px solid var(--s200);border-radius:12px;margin-top:10px;overflow:hidden}
+  .box h4{margin:0;padding:8px 12px 0;font-size:10.5px;letter-spacing:.07em;text-transform:uppercase;color:var(--s500)}
+  .idrow{display:flex;align-items:center;gap:8px;padding:6px 6px 8px 12px}
+  .idrow code{flex:1;min-width:0;font:13px ui-monospace,Menlo,monospace;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;background:var(--s100);border-radius:8px;padding:9px 10px}
+  .cp{height:40px;min-width:40px;padding:0 10px;border-radius:10px;border:1px solid var(--s300);background:#fff;font-weight:600;font-size:12px;display:inline-flex;align-items:center;gap:5px;justify-content:center}
+  .cp.ok{background:var(--e50);border-color:var(--e200);color:var(--e700)}
+  .sub{padding:0 12px 9px;font-size:11.5px;color:var(--s500);line-height:1.4}
+  .seelist{margin:0;padding:6px 12px 10px;list-style:none}
+  .seelist li{display:flex;gap:8px;align-items:flex-start;padding:5px 0;font-size:12.5px}
+  .seelist li .ic{color:var(--e500);margin-top:1px}
+  .seelist li small{display:block;color:var(--s500);font-size:11px}
+  .tog{display:flex;align-items:center;gap:10px;padding:10px 12px;border-top:1px solid var(--s100);min-height:52px}
+  .tog:first-of-type{border-top:0}
+  .tog>div{flex:1;font-size:12.5px;line-height:1.3}.tog small{display:block;color:var(--s500);font-size:11px;margin-top:1px}
+  .sw{width:46px;height:28px;border-radius:999px;border:0;background:var(--s300);position:relative;flex-shrink:0;transition:background .15s}
+  .sw::after{content:"";position:absolute;left:3px;top:3px;width:22px;height:22px;border-radius:50%;background:#fff;box-shadow:0 1px 3px #0004;transition:transform .15s}
+  .sw[aria-checked=true]{background:var(--e500)}.sw[aria-checked=true]::after{transform:translateX(18px)}
+  .status{display:flex;align-items:center;gap:8px;margin-top:10px;padding:9px 12px;border-radius:12px;font-size:12px;background:var(--s100);color:var(--s600)}
+  .status i{width:8px;height:8px;border-radius:50%;background:var(--s400);flex-shrink:0}
+  .connected .status{background:var(--e50);color:var(--e700)}.connected .status i{background:var(--e500)}
+  .warn{display:none;margin-top:10px;padding:9px 12px;border-radius:12px;font-size:12px;background:var(--a50);border:1px solid var(--a200);color:var(--a700)}
+  .offline .warn.off,.renewed .warn.ren{display:block}
+  .more{margin-top:10px;display:flex;gap:8px}
+  .more .cp{flex:1;height:44px}
+  #qr{display:none;margin-top:10px;text-align:center;padding:12px}
+  #qr.on{display:block}
+  #qr svg{width:150px;height:150px}
+  .card.ptr{border-color:#7c3aed;box-shadow:0 0 0 3px #7c3aed33;animation:pp 1.6s infinite}@keyframes pp{50%{box-shadow:0 0 0 7px #7c3aed11}}
+  #ptrbar{display:none;position:absolute;left:10px;right:10px;top:136px;z-index:25;background:#f5f3ff;border:1px solid #c4b5fd;color:#5b21b6;border-radius:12px;padding:6px 6px 6px 12px;font-size:12px;align-items:center;gap:8px;box-shadow:0 4px 14px #5b21b620}
+  #ptrbar.on{display:flex}#ptrbar span{flex:1;line-height:1.3}#ptrbar button{width:40px;height:40px;border:0;background:transparent;border-radius:10px;display:grid;place-items:center;color:#5b21b6}
+  #toast{position:absolute;left:50%;bottom:20px;transform:translate(-50%,20px);background:#0f172a;color:#fff;border-radius:999px;padding:9px 16px;font-size:12.5px;font-weight:600;opacity:0;transition:.2s;z-index:90;pointer-events:none;white-space:nowrap}
+  #toast.on{opacity:1;transform:translate(-50%,0)}
+</style>
+</head>
+<body>
+
+<aside>
+  <h1>Phone · talk to an agent</h1>
+  <p>The phone stays view-only, but every trip gets a <b style="color:#fff">session id</b> you paste into your agent. The agent then sees what you see.</p>
+
+  <div class="grp">1 · Open it</div>
+  <p>Tap the <b style="color:#c7d2fe">Agent</b> pill in the header (or ⋮ → “Talk to an agent”).</p>
+  <div class="st"><button id="open">Open sheet</button><button id="close">Close</button></div>
+
+  <div class="grp">Simulate the phone</div>
+  <div class="st" id="selbtns"><button data-sel="">Nothing selected</button><button data-sel="skytree" class="on">Skytree selected</button><button data-sel="senso">Senso-ji selected</button></div>
+  <div class="st" style="margin-top:6px" id="surf"><button data-s="list" class="on">Looking at list</button><button data-s="map">Map open</button><button data-s="details">Details open</button></div>
+  <div class="st" style="margin-top:6px" id="scrl"><button data-p="top" class="on">Scrolled: top</button><button data-p="bottom">Scrolled: Day 2</button></div>
+  <div class="st" style="margin-top:6px">
+    <button id="tDenied">Browser blocked location</button><button id="tPoint">Agent points at Shibuya Sky</button><button id="tOffline">Offline</button><button id="tAgent">Agent connected</button><button id="tRenew">Session was renewed</button><button id="tVp">Show viewport outline</button>
+  </div>
+
+  <div class="grp">What to look at</div>
+  <ul style="padding-left:16px;margin:0">
+    <li>The big button copies a <b>ready-to-paste prompt</b> (session id inside), so nobody has to type or understand ids.</li>
+    <li>The raw <b>session id</b>, the <b>MCP URL</b> and the <b>project id</b> are one tap each, for people who configure an agent by hand.</li>
+    <li><b>What the agent can see</b> is listed in plain words; location is <b>off</b> until you flip it (the browser then asks). The agent may edit, but is told to confirm with you first.</li>
+    <li>The panel on the right is the JSON a real <code>get_active_context</code> would return for what the phone is doing now.</li>
+  </ul>
+</aside>
+
+<div id="phone">
+  <header>
+    <div class="brand-i"><svg class="ic" viewBox="0 0 24 24"><path d="M3 11l18-8-8 18-2-8-8-2z"/></svg></div>
+    <div class="ttl"><b>Tokyo · Spring</b><small><i></i><span id="syncline">Saved · synced 14:02</span></small></div>
+    <span class="viewonly"><svg class="ic sm" viewBox="0 0 24 24"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8S1 12 1 12z"/><circle cx="12" cy="12" r="3"/></svg>View</span>
+    <button id="agentbtn" aria-label="Talk to an agent"><svg class="ic sm" viewBox="0 0 24 24"><path d="M21 15a2 2 0 01-2 2H7l-4 4V5a2 2 0 012-2h14a2 2 0 012 2z"/></svg>Agent<i class="live"></i></button>
+    <button class="hib" id="menubtn" aria-label="Menu"><svg class="ic" viewBox="0 0 24 24"><circle cx="12" cy="5" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="12" cy="19" r="1"/></svg></button>
+  </header>
+  <div id="menu">
+    <button class="mi" id="mAgent"><svg class="ic" viewBox="0 0 24 24"><path d="M21 15a2 2 0 01-2 2H7l-4 4V5a2 2 0 012-2h14a2 2 0 012 2z"/></svg><span>Talk to an agent<small>Share this trip’s session id</small></span></button>
+    <button class="mi"><svg class="ic" viewBox="0 0 24 24"><path d="M3 12a9 9 0 0115-6.7L21 8M21 3v5h-5M21 12a9 9 0 01-15 6.7L3 16M3 21v-5h5"/></svg><span>Refresh now<small>Pull the latest from the server</small></span></button>
+    <hr>
+    <button class="mi"><svg class="ic" viewBox="0 0 24 24"><path d="M9 6h11M9 12h11M9 18h11M4 6h.01M4 12h.01M4 18h.01"/></svg><span>Todos<small>2 open · view only</small></span></button>
+  </div>
+  <div id="offbanner"><svg class="ic sm" viewBox="0 0 24 24"><path d="M1 1l22 22M16.7 11.1A11 11 0 0121 13M5 13a10.9 10.9 0 015.2-2.9M8.5 16.4a5 5 0 017 0M12 20h.01"/></svg>Offline — showing the copy saved at 14:02</div>
+  <nav id="days"><span class="dchip on">Day 1</span><span class="dchip">Day 2</span><span class="dchip">Day 3</span></nav>
+
+  <main id="list">
+    <div id="vp"><em>agent sees this part</em></div>
+    <div class="day-h"><b>Day 1</b><span>Wed, Apr 1</span></div>
+    <div class="row"><div class="tcol">10:00</div><button class="card" data-id="senso" style="--c:#3b82f6"><b>1 · Senso-ji</b><small>Asakusa · 10:00–11:30</small></button></div>
+    <div class="nowline"><span>NOW 12:20 JST</span></div>
+    <div class="row"><div class="tcol">13:40</div><button class="card" data-id="skytree" style="--c:#3b82f6"><b>2 · Tokyo Skytree</b><small>Oshiage · 13:40–15:30</small></button></div>
+    <div class="row"><div class="tcol">17:30</div><button class="card" data-id="shibuya" style="--c:#3b82f6"><b>3 · Shibuya Sky</b><small>Shibuya · 17:30–19:00</small></button></div>
+    <div class="day-h" style="margin-top:14px"><b>Day 2</b><span>Thu, Apr 2</span></div>
+    <div class="row"><div class="tcol">09:00</div><button class="card" data-id="meiji" style="--c:#3b82f6"><b>1 · Meiji Jingu</b><small>Harajuku · 09:00–10:30</small></button></div>
+    <div class="row"><div class="tcol">12:45</div><button class="card" data-id="afuri" style="--c:#f59e0b"><b>2 · Afuri Ramen</b><small>Harajuku · 12:45–13:45</small></button></div>
+    <div class="row"><div class="tcol">14:30</div><button class="card" data-id="nezu" style="--c:#3b82f6"><b>3 · Nezu Museum</b><small>Minami-Aoyama · 14:30–16:00</small></button></div>
+  </main>
+
+  <div id="ptrbar"><svg class="ic" viewBox="0 0 24 24"><path d="M12 21s7-6.2 7-11a7 7 0 10-14 0c0 4.8 7 11 7 11z"/><circle cx="12" cy="10" r="2.5"/></svg><span><b>Claude:</b> this is the one I mean. Sunset is 17:55, so arrive early.</span><button id="ptrx" aria-label="Dismiss highlight"><svg class="ic" viewBox="0 0 24 24"><path d="M18 6L6 18M6 6l12 12"/></svg></button></div>
+  <div id="scrim"></div>
+  <section id="sheet" role="dialog" aria-modal="true" aria-label="Talk to an agent">
+    <div class="grab"></div>
+    <div class="sh-h"><b>Talk to an agent</b><button class="x" id="x" aria-label="Close"><svg class="ic" viewBox="0 0 24 24"><path d="M18 6L6 18M6 6l12 12"/></svg></button></div>
+    <div class="sh-b">
+      <p class="lead">Paste this into Claude (or any agent with the TripCanvas connector). It will see what you’re looking at, what you’ve tapped and where you are in the trip, and can help plan or change it.</p>
+      <button class="big" id="copyPrompt"><svg class="ic" viewBox="0 0 24 24"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1"/></svg><span>Copy prompt for my agent</span></button>
+
+      <div class="status" id="status"><i></i><span id="statustext">No agent connected yet</span></div>
+      <div class="warn off"><b>You’re offline.</b> You can still copy the id, but the agent can’t see this phone until it’s back online.</div>
+      <div class="warn ren"><b>Session renewed.</b> This phone started a new session, so the id changed. Copy it again — an agent holding the old one can no longer see you.</div>
+
+      <div class="box"><h4>Session id</h4>
+        <div class="idrow"><code id="sid">s_k3f9a2xq7m</code><button class="cp" data-copy="sid"><svg class="ic sm" viewBox="0 0 24 24"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1"/></svg>Copy</button></div>
+        <div class="sub">Gives the agent live context from <b>this phone</b>. Valid while the app stays in use; it renews itself.</div>
+      </div>
+      <div class="box"><h4>MCP address</h4>
+        <div class="idrow"><code id="murl">…/mcp?session=s_k3f9a2xq7m</code><button class="cp" data-copy="murl"><svg class="ic sm" viewBox="0 0 24 24"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1"/></svg>Copy</button></div>
+        <div class="sub">For agents that take a connector URL instead of a prompt.</div>
+      </div>
+      <div class="box"><h4>Project id · no live view</h4>
+        <div class="idrow"><code id="pid">p_tokyo-spring-8f2c</code><button class="cp" data-copy="pid"><svg class="ic sm" viewBox="0 0 24 24"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1"/></svg>Copy</button></div>
+        <div class="sub">The trip itself (also in this page’s address). The agent sees the plan but not your screen, selection or location.</div>
+      </div>
+
+      <div class="more"><button class="cp" id="share"><svg class="ic sm" viewBox="0 0 24 24"><path d="M4 12v7a2 2 0 002 2h12a2 2 0 002-2v-7M16 6l-4-4-4 4M12 2v14"/></svg>Share…</button><button class="cp" id="qrb"><svg class="ic sm" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/><path d="M14 14h3v3M21 14v.01M14 21h.01M18 18h3v3"/></svg>Show QR</button></div>
+      <div class="box" id="qr"><svg viewBox="0 0 25 25" shape-rendering="crispEdges"><rect width="25" height="25" fill="#fff"/><g fill="#0f172a" id="qrg"></g></svg><div class="sub" style="padding:6px 0 0">Scan from the computer where your agent runs. (Mock pattern, not a real code.)</div></div>
+
+      <div class="box"><h4>What the agent can see</h4>
+        <ul class="seelist">
+          <li><svg class="ic sm" viewBox="0 0 24 24"><path d="M5 12l5 5 9-10"/></svg><span>The trip: days, blocks, hotels, places, todos</span></li>
+          <li><svg class="ic sm" viewBox="0 0 24 24"><path d="M5 12l5 5 9-10"/></svg><span>What you’ve tapped<small id="seeSel">Tokyo Skytree</small></span></li>
+          <li><svg class="ic sm" viewBox="0 0 24 24"><path d="M5 12l5 5 9-10"/></svg><span>What’s on screen<small id="seeView">List · Day 1 · Senso-ji → Shibuya Sky</small></span></li>
+          <li><svg class="ic sm" viewBox="0 0 24 24"><path d="M5 12l5 5 9-10"/></svg><span>Where you are in the trip (now, in trip time)<small id="seeNow">Between Senso-ji and Tokyo Skytree · 12:20 JST</small></span></li>
+        </ul>
+        <div class="tog"><div>Share my location<small id="locsub">Off. Your position is not sent.</small></div><button class="sw" role="switch" aria-checked="false" id="swLoc" aria-label="Share my location"></button></div>
+</div>
+      </div>
+      <p class="sub" style="padding:10px 2px 0">The agent can edit the trip for you, and will check with you before it changes anything. Anyone who has the session id can see this while it’s valid. <a href="#" style="color:var(--b700)" onclick="return false">Reset session id</a> disconnects every agent.</p>
+    </div>
+  </section>
+  <div id="toast">Copied</div>
+</div>
+
+<pre id="json"></pre>
+
+<script>
+const $=id=>document.getElementById(id), phone=$('phone');
+const ITEMS={senso:{t:'Senso-ji',day:1,s:'10:00',e:'11:30',lat:35.7148,lng:139.7967},skytree:{t:'Tokyo Skytree',day:1,s:'13:40',e:'15:30',lat:35.7101,lng:139.8107},
+  shibuya:{t:'Shibuya Sky',day:1,s:'17:30',e:'19:00',lat:35.6585,lng:139.7013},meiji:{t:'Meiji Jingu',day:2,s:'09:00',e:'10:30',lat:35.6764,lng:139.6993}};
+const S={sel:'skytree',surf:'list',pos:'top',offline:false,agent:false,renew:false,loc:false,denied:false,ptr:false,vp:false,sid:'s_k3f9a2xq7m'};
+const PID='p_tokyo-spring-8f2c', ORIGIN='https://travel.wnet.fyi';
+const mcpUrl=()=>`${ORIGIN}/mcp?session=${S.sid}`;
+const promptText=()=>`Use the trip-planner MCP server with sessionId "${S.sid}" (${mcpUrl()}). Call get_active_context to see what I'm looking at on my phone: the item I tapped, the part of the trip on my screen, where we are in the trip right now${S.loc?', and where I am':''}. Then help me with my trip.`;
+
+function toast(t){const e=$('toast');e.textContent=t;e.classList.add('on');clearTimeout(toast.t);toast.t=setTimeout(()=>e.classList.remove('on'),1600)}
+async function copy(text,btn,label){try{await navigator.clipboard.writeText(text)}catch{}
+  const old=btn.innerHTML;btn.classList.add(btn.classList.contains('big')?'done':'ok');
+  if(btn.classList.contains('big'))btn.querySelector('span').textContent='Copied — paste it into your agent';else btn.innerHTML='✓ Copied';
+  toast('Copied');setTimeout(()=>{btn.classList.remove('done','ok');if(btn.classList.contains('big'))btn.querySelector('span').textContent='Copy prompt for my agent';else btn.innerHTML=old},1800)}
+
+const open=v=>{ $('sheet').classList.toggle('on',v); $('scrim').classList.toggle('on',v); $('menu').classList.remove('open') };
+$('agentbtn').onclick=()=>open(true); $('mAgent').onclick=()=>open(true); $('open').onclick=()=>open(true);
+$('x').onclick=()=>open(false); $('close').onclick=()=>open(false); $('scrim').onclick=()=>open(false);
+$('menubtn').onclick=e=>{e.stopPropagation();$('menu').classList.toggle('open')}; document.addEventListener('click',()=>$('menu').classList.remove('open'));
+$('copyPrompt').onclick=e=>copy(promptText(),e.currentTarget);
+document.querySelectorAll('[data-copy]').forEach(b=>b.onclick=()=>copy({sid:S.sid,murl:mcpUrl(),pid:PID}[b.dataset.copy],b));
+$('share').onclick=async()=>{ if(navigator.share){try{await navigator.share({title:'TripCanvas',text:promptText()})}catch{}} else {copy(promptText(),$('share'))} };
+$('qrb').onclick=()=>$('qr').classList.toggle('on');
+(()=>{let g='',x=7;for(let y=0;y<25;y++)for(let i=0;i<25;i++){const f=(i<8&&y<8)||(i>16&&y<8)||(i<8&&y>16);if(f){const a=i<8?i:i-17,b=y<8?y:y-17;if(a===0||a===6||b===0||b===6||(a>=2&&a<=4&&b>=2&&b<=4))g+=`<rect x="${i}" y="${y}" width="1" height="1"/>`}else{x=(x*1103515245+12345)&0x7fffffff;if(x%3===0)g+=`<rect x="${i}" y="${y}" width="1" height="1"/>`}}$('qrg').innerHTML=g})();
+
+function sw(btn,key,fn){btn.onclick=()=>{S[key]=!S[key];btn.setAttribute('aria-checked',S[key]);fn&&fn();render()}}
+sw($('swLoc'),'loc',locText);
+function locText(){$('locsub').textContent=!S.loc?'Off. Your position is not sent.':S.denied?'Blocked in the browser. The agent will use your schedule and what’s on screen instead.':'On. Sent while this app is open; stops 10 minutes after you close it.'}
+$('tDenied').onclick=()=>{S.denied=!S.denied;$('tDenied').classList.toggle('on',S.denied);locText();render()};
+function setPtr(v){S.ptr=v;$('ptrbar').classList.toggle('on',v);document.querySelector('[data-id=shibuya]').classList.toggle('ptr',v);$('tPoint').classList.toggle('on',v);render()}
+$('tPoint').onclick=()=>setPtr(!S.ptr);$('ptrx').onclick=()=>{setPtr(false);toast('Highlight removed')};
+
+function pick(groupId,attr,key){$(groupId).onclick=e=>{const b=e.target.closest('button');if(!b)return;S[key]=b.dataset[attr];$(groupId).querySelectorAll('button').forEach(x=>x.classList.toggle('on',x===b));
+  if(key==='pos'){$('list').scrollTo({top:S.pos==='top'?0:400,behavior:'smooth'});setTimeout(render,400)}render()}}
+pick('selbtns','sel','sel');pick('surf','s','surf');pick('scrl','p','pos');
+$('list').onclick=e=>{const c=e.target.closest('[data-id]');if(c){S.sel=S.sel===c.dataset.id?'':c.dataset.id;document.querySelectorAll('#selbtns button').forEach(x=>x.classList.toggle('on',x.dataset.sel===S.sel));render()}};
+function tg(id,key,cls){$(id).onclick=()=>{S[key]=!S[key];$(id).classList.toggle('on',S[key]);if(cls)phone.classList.toggle(cls,S[key]);if(key==='renew'){S.sid=S.renew?'s_p8d2w1ze4c':'s_k3f9a2xq7m';$('sid').textContent=S.sid;$('murl').textContent='…/mcp?session='+S.sid}render()}}
+tg('tOffline','offline','offline');tg('tAgent','agent','connected');tg('tRenew','renew','renewed');tg('tVp','vp','showvp');
+
+function render(){
+  document.querySelectorAll('.card').forEach(c=>c.classList.toggle('sel',c.dataset.id===S.sel));
+  $('syncline').textContent=S.offline?'Offline · saved copy 14:02':'Saved · synced 14:02';
+  $('statustext').textContent=S.agent?'Agent connected · last looked 12 s ago':'No agent connected yet';
+  const it=ITEMS[S.sel], day=S.pos==='top'?1:2;
+  const first=day===1?'Senso-ji':'Meiji Jingu', last=day===1?'Shibuya Sky':'Nezu Museum';
+  $('seeSel').textContent=it?it.t:'Nothing selected';
+  $('seeView').textContent=`${S.surf==='list'?'List':S.surf==='map'?'Map':'Details'} · Day ${day} · ${first} → ${last}`;
+  $('seeNow').textContent='Between Senso-ji and Tokyo Skytree · 12:20 JST';
+  const vp=$('vp'); const lr=$('list'); vp.style.top=(lr.scrollTop+0)+'px'; vp.style.height=lr.clientHeight+'px';
+  const view={surface:S.surf,day,firstVisible:S.pos==='top'?'Senso-ji':'Meiji Jingu',lastVisible:S.pos==='top'?'Shibuya Sky':'Nezu Museum',level:S.surf==='list'?(it?1:0):S.surf==='map'?2:3,
+    ...(S.surf==='map'?{map:{center:it?{lat:it.lat,lng:it.lng}:{lat:35.7,lng:139.78},zoom:14}}:{})};
+  const out={ctx:'get_active_context',session:{device:'phone',expiresInDays:30,lastUserSeenAt:'12:20:08 JST'},
+    guidance:'User is on a phone, possibly travelling. You may edit, but confirm what you will change with them first.',
+    activeBlock:it?{id:'blk_'+S.sel,topic:it.t,start:it.s,end:it.e}:null,
+    userView:{reportedAt:S.offline?'14:02 JST (stale: phone offline)':'12:20:08 JST',...view},
+    now:{tripTimezone:'Asia/Tokyo',tripTime:'12:20',phoneTime:'20:20',phoneTimezone:'America/Los_Angeles',state:'between',after:'Senso-ji',next:{topic:'Tokyo Skytree',inMinutes:80}},
+    userLocation:S.loc&&!S.denied?{source:'gps',lat:35.7119,lng:139.7981,accuracyM:35,ageSeconds:20,nearest:'Senso-ji (0.9 km)'}
+      : S.surf==='map'&&it?{source:'map',lat:it.lat,lng:it.lng,note:'Centre of the map the user is looking at, not necessarily where they are.'}
+      : {source:'schedule',note:'Location not shared'+(S.denied?' (blocked in the browser)':'')+'. By the schedule they are between Senso-ji and Tokyo Skytree.'},
+    agentFocus:S.ptr?{nodeKeys:['blk_shibuya'],message:'this is the one I mean',setAt:'12:21:40 JST',expiresIn:'2h'}:null};
+  let j=JSON.stringify(out,(k,v)=>v===undefined?undefined:v,2).replace(/&/g,'&amp;').replace(/</g,'&lt;');
+  j=j.replace(/"([^"]+)":/g,'<span class="k">"$1"</span>:').replace(/: "([^"]*)"/g,': <span class="s">"$1"</span>').replace(/: (-?\d[\d.]*|true|false|null)/g,': <span class="n">$1</span>');
+  $('json').innerHTML='<b>What the agent receives</b>'+j;
+}
+$('list').addEventListener('scroll',render); new ResizeObserver(render).observe($('list')); render();
+</script>
+</body>
+</html>

@@ -70,6 +70,8 @@ import {
   updateProjectRow,
 } from './tx.js';
 
+import type { Presence, StoredPresence } from '../../domain/presence.js';
+
 const SESSION_SELECT = `SELECT s.*, p.data->>'homeTimezone' AS home_timezone
   FROM sessions s JOIN projects p ON p.id = s.project_id`;
 
@@ -764,6 +766,29 @@ export class PostgresStore implements Store {
       ]
     );
     return (await this.getSession(current.sessionId))!;
+  }
+
+  async setSessionPresence(sessionId: string, presence: Presence): Promise<void> {
+    // Two separate keys under `data`, set with jsonb_set so a concurrent state PATCH
+    // (which merges other keys) can never overwrite them, nor they it.
+    const res = await this.pool.query(
+      `UPDATE sessions
+          SET data = jsonb_set(jsonb_set(data, '{presence}', $2::jsonb), '{presenceAt}', to_jsonb($3::bigint))
+        WHERE session_id = $1 AND expires_at > $4`,
+      [sessionId, toJson(presence), Date.now(), Date.now()]
+    );
+    if (!res.rowCount) throw new NotFoundError('Session not found or expired.');
+  }
+
+  async getSessionPresence(sessionId: string): Promise<StoredPresence | null> {
+    const { rows } = await this.pool.query(
+      `SELECT data->'presence' AS presence, data->'presenceAt' AS presence_at
+         FROM sessions WHERE session_id = $1 AND expires_at > $2`,
+      [sessionId, Date.now()]
+    );
+    const row = rows[0];
+    if (!row || !row.presence) return null;
+    return { presence: row.presence as Presence, receivedAt: Number(row.presence_at) || 0 };
   }
 
   async claimLegacySessionKey(rawKey: string): Promise<LegacyClaim | null> {

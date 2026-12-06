@@ -1,5 +1,5 @@
-import { getTimezoneOffsetMinutes, getTimezoneShortName, isValidTimezone, utcMsToZonedParts } from '../../shared/timezone';
-import type { PhoneDay, PhoneNode } from './model';
+import { getTimezoneOffsetMinutes, getTimezoneShortName, isValidTimezone, utcMsToZonedParts } from './timezone.js';
+import type { PhoneDay, PhoneNode } from './phoneModel.js';
 
 export type NowPosition =
   /** The current trip-local date is not one of the trip's days. */

@@ -1,3 +1,4 @@
+import { MAX_PRESENCE_BODY_BYTES, normalizePresence } from './domain/presence.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import express from 'express';
@@ -248,6 +249,36 @@ export function createApp(rt: AppRuntime): express.Express {
       void rt.hub.broadcastSessionUpdate(session.projectId, session.sessionId, 'ui:state');
       res.json(updated);
     } catch (err) {
+      await sendError(res, err);
+    }
+  });
+
+  // --- Presence: what the phone shows and where it is, for an agent connected to this session ---
+  const lastPresenceWrite = new Map<string, number>();
+  app.put('/api/projects/:projectId/session/presence', async (req, res) => {
+    const session = requireSession(res);
+    if (!session) return;
+    try {
+      if (JSON.stringify(req.body ?? {}).length > MAX_PRESENCE_BODY_BYTES) {
+        return void res.status(413).json({ error: 'Presence report is too large.' });
+      }
+      const now = Date.now();
+      // At most one write per second per session; the phone already debounces, this is a backstop.
+      if (now - (lastPresenceWrite.get(session.sessionId) ?? 0) < 1000) {
+        return void res.status(429).json({ error: 'Too many presence reports.' });
+      }
+      lastPresenceWrite.set(session.sessionId, now); // stamp before any await so concurrent requests cannot both pass (per process)
+      if (lastPresenceWrite.size > 5000) lastPresenceWrite.clear();
+      const [blocks, hotels] = await Promise.all([
+        store().listBlocks(session.projectId),
+        store().listHotels(session.projectId),
+      ]);
+      const valid = new Set([...blocks.map((b) => `blk:${b.id}`), ...hotels.map((h) => `hotel:${h.id}`)]);
+      const presence = normalizePresence(req.body, valid, now);
+      await store().setSessionPresence(session.sessionId, presence);
+      res.json({ ok: true });
+    } catch (err) {
+      lastPresenceWrite.delete(session.sessionId); // a rejected report must not block the corrected one
       await sendError(res, err);
     }
   });

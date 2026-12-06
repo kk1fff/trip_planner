@@ -277,6 +277,14 @@ export function patchSessionState(
   });
 }
 
+export function putSessionPresence(projectId: string, report: unknown): Promise<unknown> {
+  return apiJson(`${proj(projectId)}/session/presence`, {
+    method: 'PUT',
+    body: JSON.stringify(report),
+    keepalive: true,
+  });
+}
+
 export function createProjectApi(input: {
   name?: string;
   description?: string;

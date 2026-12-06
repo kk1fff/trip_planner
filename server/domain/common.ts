@@ -4,7 +4,7 @@ import crypto from 'node:crypto';
 
 /** Session lifetime. Only browser (user) activity renews it; MCP calls never do. */
 export const SESSION_TTL_MS =
-  Math.max(1, Number(process.env.SESSION_TTL_DAYS) || 3) * 24 * 60 * 60 * 1000;
+  Math.max(1, Number(process.env.SESSION_TTL_DAYS) || 30) * 24 * 60 * 60 * 1000;
 
 export function nowIso(): string {
   return new Date().toISOString();

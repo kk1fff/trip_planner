@@ -2,8 +2,9 @@ import React, { useEffect, useRef } from 'react';
 import { Check, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, ExternalLink, MapPin, Navigation, X } from 'lucide-react';
 import type { Todo } from '../../shared/types';
 import { directionsUrl, placeUrl } from './gmaps';
-import type { PhoneNode } from './model';
+import type { PhoneNode } from '../../shared/phoneModel.js';
 import { PhoneMap } from './PhoneMap';
+import type { MapView } from './presence';
 import { ModeIcon } from './PhoneList';
 import { CATEGORY_COLOR, CATEGORY_LABEL, MODE_LABEL, TRANSITION_COLOR, durationText } from './theme';
 import { downControl, swipeAction, type SheetAction, type SheetLevel } from './sheet';
@@ -180,13 +181,14 @@ interface Props {
   hasPrev: boolean;
   hasNext: boolean;
   offline: boolean;
+  onMapView?: (v: MapView) => void;
   todos: Todo[];
   dispatch: (a: SheetAction) => void;
   onStep: (dir: -1 | 1) => void;
   onSelectKey: (key: string) => void;
 }
 
-export const PhoneSheet: React.FC<Props> = ({ level, node, dayNodes, hasPrev, hasNext, offline, todos, dispatch, onStep, onSelectKey }) => {
+export const PhoneSheet: React.FC<Props> = ({ level, node, dayNodes, hasPrev, hasNext, offline, onMapView, todos, dispatch, onStep, onSelectKey }) => {
   const y0 = useRef<number | null>(null);
   const detailsRef = useRef<HTMLDivElement | null>(null);
 
@@ -319,7 +321,7 @@ export const PhoneSheet: React.FC<Props> = ({ level, node, dayNodes, hasPrev, ha
           >
             {level >= 2 && (
               <>
-                <PhoneMap dayNodes={dayNodes} selected={node} offline={offline} onSelect={onSelectKey} />
+                <PhoneMap dayNodes={dayNodes} selected={node} offline={offline} onSelect={onSelectKey} onViewChange={onMapView} />
                 {link && (
                   <a
                     href={link.href}
