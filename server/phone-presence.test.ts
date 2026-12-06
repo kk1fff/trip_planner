@@ -218,6 +218,12 @@ test('composeUserLocation: gps first, then the map the user is looking at, then 
   assert.equal(composeUserLocation(stored(presence({ ...mapP, surface: 'list' })), days, pos(NOW), NOW)!.source, 'schedule', 'a closed map says nothing');
   assert.equal(composeUserLocation(stored(presence({ ...mapP }), 600), days, pos(NOW), NOW)!.source, 'schedule', 'an old map view is ignored');
 
+  // clock skew: a phone 1 h behind the server still has a fresh fix
+  const skewed = presence({ clientTime: NOW - 3600_000, location: gps, locationAt: NOW - 3600_000 - 20_000, locationState: 'granted' });
+  const sk = composeUserLocation(stored(skewed), days, pos(NOW), NOW)!;
+  assert.equal(sk.source, 'gps');
+  assert.equal(sk.ageSeconds, 20);
+
   const sched = composeUserLocation(null, days, pos(NOW), NOW);
   assert.equal(sched?.source, 'schedule');
   assert.equal(composeUserLocation(null, days, pos(zonedLocalToUtcMs('2026-05-01', '10:00', 'Asia/Tokyo')), NOW), null, 'outside the trip and no other source');
@@ -274,6 +280,17 @@ test('HTTP: reset mints a new id and kills the old one; coordinates never appear
       body: JSON.stringify({ surface: 'list', locationState: 'granted', location: { lat: 12.3456, lng: 65.4321, accuracyM: 9 } }),
     });
     assert.equal(put.status, 200);
+    // an 'off' report clears the coordinates in the database
+    const raw = new pg.Pool({ connectionString: srv.databaseUrl, max: 1 });
+    const stored = async () => (await raw.query("SELECT data->'presence' AS p FROM sessions WHERE session_id = $1", [id1])).rows[0].p;
+    assert.equal((await stored()).location.lat, 12.3456);
+    await new Promise((r) => setTimeout(r, 1100));
+    assert.equal((await fetch(`${api}/session/presence`, { method: 'PUT', headers: { ...j, Cookie: cookie1 }, body: JSON.stringify({ surface: 'list', locationState: 'off' }) })).status, 200);
+    assert.equal((await stored()).location, null);
+    assert.equal((await stored()).locationAt, null);
+    await new Promise((r) => setTimeout(r, 1100));
+    assert.equal((await fetch(`${api}/session/presence`, { method: 'PUT', headers: { ...j, Cookie: cookie1 }, body: JSON.stringify({ surface: 'list', locationState: 'granted', location: { lat: 12.3456, lng: 65.4321, accuracyM: 9 } }) })).status, 200);
+    await raw.end();
     for (const path of ['/snapshot', '']) {
       const body = await (await fetch(`${api}${path}`, { headers: { Cookie: cookie1 } })).text();
       assert.ok(!body.includes('12.3456') && !body.includes('65.4321'), `no coordinates in GET ${path || '/'}`);
@@ -290,4 +307,18 @@ test('HTTP: reset mints a new id and kills the old one; coordinates never appear
   } finally {
     await srv.stop();
   }
+});
+
+test('composeUserLocation: during a transition the schedule falls back to the stop being left', () => {
+  const { project, days } = fixture();
+  const tr = { id: 't', projectId: 'p1', kind: 'transition', topic: 'Walk', location: '', address: '', lat: null, lng: null, category: 'activity', travelMode: 'walking', durationText: '', costEstimate: '', notes: '', places: [], updatedBy: 'user',
+    startUtc: zonedLocalToUtcMs('2026-04-01', '09:00', 'Asia/Tokyo'), endUtc: zonedLocalToUtcMs('2026-04-01', '12:00', 'Asia/Tokyo') } as unknown as TripBlock;
+  const base = fixture();
+  const withTr = buildPhoneDays(project, [...base.blocks, tr], [] as DayHotel[]);
+  const at = zonedLocalToUtcMs('2026-04-01', '10:30', 'Asia/Tokyo');
+  const loc = composeUserLocation(null, withTr, computeNowPosition(withTr, at, project.homeTimezone), at);
+  assert.equal(loc?.source, 'schedule');
+  assert.ok(loc && Math.abs(loc.lat - 35.7) < 1e-9);
+  assert.match(loc!.note, /travelling/);
+  void days;
 });

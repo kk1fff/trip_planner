@@ -212,6 +212,8 @@ export interface AppSnapshot {
    * next write (`If-Match`); the server rejects stale or forged ones.
    */
   versionToken: string;
+  /** Server clock (ms since epoch) when this snapshot was built; lets the phone age server timestamps without trusting its own clock. */
+  serverNow: number;
 }
 
 export interface ResolvedEndpoint {

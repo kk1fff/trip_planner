@@ -1,3 +1,4 @@
+import { haversineKm } from '../../shared/geo.js';
 import type { SheetLevel } from './sheet';
 
 /** What the phone tells the server about itself (see server/domain/presence.ts). */
@@ -88,13 +89,23 @@ export function buildReport(input: {
 /** Everything but the clock: two reports with the same signature say the same thing. */
 export function signature(r: PresenceReport): string {
   const m = r.map ? `${r.map.center.lat.toFixed(4)},${r.map.center.lng.toFixed(4)},${r.map.zoom}` : '';
-  // ~50 m grid: a smaller move is not worth a report (the heartbeat refreshes it every minute anyway).
-  const loc = r.location ? `${Math.round(r.location.lat / MOVE_GRID_DEG)},${Math.round(r.location.lng / MOVE_GRID_DEG)}` : '';
+  const loc = r.location ? `${r.location.lat},${r.location.lng}` : '';
   return [r.surface, r.level, r.dayIndex, r.firstVisible, r.lastVisible, m, r.online, r.locationState, loc].join('|');
 }
 
-/** Roughly 55 m of latitude. */
-export const MOVE_GRID_DEG = 0.0005;
+export const MOVE_REPORT_M = 50;
+export const FIX_REFRESH_MS = 60_000;
+
+/**
+ * Which position to report: the new fix only once it is more than ~50 m from the last one sent or
+ * a minute has passed; otherwise the last one again (so GPS jitter does not cause reports).
+ */
+export function chooseFix(prev: Fix | null, next: Fix | null, nowMs: number): Fix | null {
+  if (!next) return null;
+  if (!prev) return next;
+  const moved = haversineKm(prev.lat, prev.lng, next.lat, next.lng) * 1000 > MOVE_REPORT_M;
+  return moved || nowMs - prev.at >= FIX_REFRESH_MS ? next : prev;
+}
 export const PRESENCE_MIN_GAP_MS = 1200;
 export const PRESENCE_HEARTBEAT_MS = 60_000;
 export const PRESENCE_SCROLL_DELAY_MS = 1500;

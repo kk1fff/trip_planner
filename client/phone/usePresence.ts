@@ -8,6 +8,7 @@ import {
   PRESENCE_MIN_GAP_MS,
   PRESENCE_SCROLL_DELAY_MS,
   buildReport,
+  chooseFix,
   signature,
   visibleRange,
   type Box,
@@ -58,11 +59,14 @@ export function usePhoneReporting(a: Args): { notifyScroll: () => void } {
   const lastSentAt = useRef(0);
   const timer = useRef<number | null>(null);
   const backgrounded = useRef(false);
+  const lastFix = useRef<Fix | null>(null);
   const selSent = useRef<string | null | undefined>(undefined);
 
   const send = useCallback((force: boolean) => {
     const c = ref.current;
     if (!c.ready || !c.online) return;
+    const fix = chooseFix(lastFix.current, c.fix, Date.now());
+    lastFix.current = fix;
     const report = buildReport({
       level: c.level,
       dayIndex: c.activeDay,
@@ -72,7 +76,7 @@ export function usePhoneReporting(a: Args): { notifyScroll: () => void } {
       online: c.online,
       timezone: deviceTimezone(),
       now: Date.now(),
-      fix: c.fix,
+      fix,
       locationState: c.locationState,
     });
     const sig = signature(report);

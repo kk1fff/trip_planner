@@ -333,7 +333,7 @@ test('sheet: restored state is made consistent', () => {
 // ---------------------------------------------------------------- agent session / presence
 
 import { buildAgentPrompt, loadSessionId, mcpUrlForSession, saveSessionId } from './phone/agentSession.js';
-import { buildReport, signature, surfaceForLevel, visibleRange } from './phone/presence.js';
+import { buildReport, chooseFix, signature, surfaceForLevel, visibleRange } from './phone/presence.js';
 
 test('visibleRange: first and last item overlapping the viewport, in list order', () => {
   const boxes = [
@@ -400,7 +400,18 @@ test('buildReport: coordinates travel only while sharing works; small moves do n
     assert.equal(r.locationState, st);
   }
   assert.equal(buildReport({ ...base }).locationState, 'off');
-  const sig = (lat: number, lng: number) => signature(buildReport({ ...base, fix: { ...fix, lat, lng }, locationState: 'granted' }));
-  assert.equal(sig(35.7, 139.7), sig(35.70005, 139.70005), 'a few metres is not a move');
-  assert.notEqual(sig(35.7, 139.7), sig(35.702, 139.7), 'about 200 m is');
+});
+
+test('chooseFix: jitter near a boundary keeps the last reported fix; a real move or a minute refreshes it', () => {
+  const at = (lat: number, lng: number, t: number) => ({ lat, lng, accuracyM: 10, at: t });
+  const a = at(35.7, 139.7, 0);
+  assert.equal(chooseFix(null, a, 0), a);
+  assert.equal(chooseFix(a, null, 1000), null);
+  // wobbling across the old grid line (35.70025 / 35.69975) never changes what is reported
+  assert.equal(chooseFix(a, at(35.70026, 139.7, 5000), 5000), a);
+  assert.equal(chooseFix(a, at(35.69974, 139.70002, 9000), 9000), a);
+  const far = at(35.702, 139.7, 10_000); // ~220 m
+  assert.equal(chooseFix(a, far, 10_000), far);
+  const later = at(35.70001, 139.7, 61_000);
+  assert.equal(chooseFix(a, later, 61_000), later, 'refreshes after a minute');
 });

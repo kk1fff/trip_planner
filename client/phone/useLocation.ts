@@ -50,7 +50,9 @@ export function useLocationSharing(projectId: string) {
     const id = navigator.geolocation.watchPosition(
       (p) => {
         setState('granted');
-        setFix({ lat: p.coords.latitude, lng: p.coords.longitude, accuracyM: Number.isFinite(p.coords.accuracy) ? p.coords.accuracy : null, at: p.timestamp || Date.now() });
+        const next: Fix = { lat: p.coords.latitude, lng: p.coords.longitude, accuracyM: Number.isFinite(p.coords.accuracy) ? p.coords.accuracy : null, at: p.timestamp || Date.now() };
+        // Same reading again: keep the old object so nothing re-renders.
+        setFix((f) => (f && f.lat === next.lat && f.lng === next.lng && f.accuracyM === next.accuracyM && f.at === next.at ? f : next));
       },
       (err) => {
         // 1 = the user or browser said no; 2/3 = no position right now (no signal, timeout).

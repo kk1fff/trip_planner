@@ -3,7 +3,8 @@ import { isValidTimezone } from '../../shared/timezone.js';
 /**
  * What a phone reports about itself while the app is open ("presence"). It is the agent's view
  * of the user: what is on screen and, if the user allowed it, where they are. Coordinates are
- * held only in the session row (never in version history or logs) and are dropped when stale.
+ * held only in the session row (never in version history or logs), ignored by the agent view once
+ * stale, and replaced by the next report (an "off" report clears them); they go with the session.
  */
 
 export type PresenceSurface = 'list' | 'map' | 'details' | 'background';

@@ -31,5 +31,6 @@ export async function getSnapshot(store: Store, sessionId: string): Promise<AppS
     latestVersionActor: latest?.actor ?? null,
     latestVersionAt: latest?.createdAt ?? null,
     versionToken: mintVersionToken(project.id, current),
+    serverNow: Date.now(),
   };
 }

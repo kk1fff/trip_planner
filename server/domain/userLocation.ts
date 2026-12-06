@@ -78,7 +78,9 @@ export function composeUserLocation(
     const reportAge = nowMs - stored.receivedAt;
     if (p.location && p.locationAt !== null && p.locationState === 'granted') {
       // The fix is as old as its own timestamp, but never fresher than the last report.
-      const fixAge = Math.max(nowMs - p.locationAt, 0);
+      // Age = how old the fix was when the phone sent it (phone clock vs phone clock) + time since
+      // the server received that report (server clock vs server clock): immune to clock skew.
+      const fixAge = Math.max(p.clientTime - p.locationAt, 0) + Math.max(reportAge, 0);
       if (fixAge <= GPS_MAX_AGE_MS) {
         return finish('gps', p.location.lat, p.location.lng, p.location.accuracyM, fixAge, 'The phone’s GPS position (the user chose to share it).');
       }
@@ -101,6 +103,14 @@ export function composeUserLocation(
     note = prev
       ? 'The last stop the schedule had the user at. They may be on their way to the next one. Not a measured position.'
       : 'The first stop of the day: the schedule has not started yet. Not a measured position.';
+    if (prev && pos.nextKey === null) note = 'The last stop of the day. Not a measured position.';
+  }
+  // A transition usually has no coordinates of its own: it is between its two ends.
+  if (node && node.kind === 'transition' && !hasPos(node)) {
+    const end = node.from && hasPos(node.from as any) ? node.from : node.to;
+    if (end && typeof end.lat === 'number' && typeof end.lng === 'number') {
+      return finish('schedule', end.lat, end.lng, null, 0, 'The user is travelling between two stops according to the schedule; this is the stop they left. Not a measured position.');
+    }
   }
   if (node && hasPos(node)) {
     return finish('schedule', node.lat, node.lng, null, 0, note);

@@ -18,8 +18,8 @@ interface Props {
   onClose: () => void;
   /** The user copied or shared this id. */
   onCopied: (sessionId: string) => void;
-  agentSeenAt: number | null;
-  nowMs: number;
+  /** How long ago an agent last used this session (null: never). */
+  agentSeenAgoMs: number | null;
   location: { on: boolean; state: 'off' | 'granted' | 'denied' | 'unavailable'; set: (on: boolean) => void };
   /** Mints a new session id; the old one stops working. */
   onReset: () => Promise<void>;
@@ -95,11 +95,11 @@ function CopyRow({ label, value, testId, hint, onCopied }: { label: string; valu
 }
 
 /** "Talk to an agent": gives the user the session id (and a ready prompt) to paste into an agent. */
-export function AgentSheet({ sessionId, projectId, offline, renewed, sees, onClose, onCopied, agentSeenAt, nowMs, location, onReset }: Props) {
+export function AgentSheet({ sessionId, projectId, offline, renewed, sees, onClose, onCopied, agentSeenAgoMs, location, onReset }: Props) {
   const [copied, setCopied] = useState(false);
   const [resetting, setResetting] = useState(false);
   const [resetError, setResetError] = useState('');
-  const live = agentSeenAt !== null && nowMs - agentSeenAt < AGENT_LIVE_MS;
+  const live = agentSeenAgoMs !== null && agentSeenAgoMs < AGENT_LIVE_MS;
   const closeRef = useRef<HTMLButtonElement | null>(null);
 
   // The parent re-renders often (clock, live updates): keep the latest onClose in a ref so the
@@ -169,7 +169,7 @@ export function AgentSheet({ sessionId, projectId, offline, renewed, sees, onClo
           >
             <i aria-hidden className={`h-2 w-2 shrink-0 rounded-full ${live ? 'bg-emerald-500' : 'bg-slate-400'}`} />
             <span>
-              {agentSeenAt === null ? 'No agent connected yet' : live ? `Agent connected · last looked ${ago(nowMs - agentSeenAt)}` : `Last agent activity ${ago(nowMs - agentSeenAt)}`}
+              {agentSeenAgoMs === null ? 'No agent connected yet' : live ? `Agent connected · last looked ${ago(agentSeenAgoMs)}` : `Last agent activity ${ago(agentSeenAgoMs)}`}
             </span>
           </div>
 
