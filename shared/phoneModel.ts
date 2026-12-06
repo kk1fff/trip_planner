@@ -1,5 +1,5 @@
-import type { DayHotel, Project, ResolvedEndpoint, TripBlock } from '../../shared/types';
-import { resolveTransitionEndpoints, utcMsToZonedParts } from '../../shared/timezone';
+import type { DayHotel, Project, ResolvedEndpoint, TripBlock } from './types.js';
+import { resolveTransitionEndpoints, utcMsToZonedParts } from './timezone.js';
 
 export type PhoneNodeKind = 'hotel-start' | 'hotel-end' | 'activity' | 'transition';
 

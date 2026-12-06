@@ -15,6 +15,7 @@ import type { BlockPatch, NewBlockInput } from '../domain/blocks.js';
 import type { HotelInput } from '../domain/hotels.js';
 import type { NewProjectInput, ProjectPatch } from '../domain/projects.js';
 import type { MapSnapshotInput } from '../domain/mapSnapshot.js';
+import type { Presence, StoredPresence } from '../domain/presence.js';
 import type { SessionPatch } from '../domain/sessions.js';
 import type { NewTodoInput, TodoPatch } from '../domain/todos.js';
 
@@ -183,6 +184,9 @@ export interface SessionStore {
   purgeExpiredSessions(): Promise<number>;
   listProjectSessions(projectId: string): Promise<SessionState[]>;
   updateSessionState(sessionId: string, patch: SessionPatch): Promise<SessionState>;
+  /** Stores what the phone reports about itself. Last write wins; separate from selection state. */
+  setSessionPresence(sessionId: string, presence: Presence): Promise<void>;
+  getSessionPresence(sessionId: string): Promise<StoredPresence | null>;
   claimLegacySessionKey(rawKey: string): Promise<LegacyClaim | null>;
   upsertMapSnapshot(sessionId: string, input: MapSnapshotInput): Promise<MapSnapshotRecord>;
   getMapSnapshot(sessionId: string): Promise<MapSnapshotRecord | null>;

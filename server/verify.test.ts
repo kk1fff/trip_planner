@@ -675,7 +675,7 @@ test('Project-first model: sessions are bound to one project; MCP works with or 
       await mismatch.close();
 
       const gone = await connect({ sessionId: 'sess_unknown' });
-      assert.match(firstText(await gone.client.callTool({ name: 'get_project_plan', arguments: {} })), /Session not found or expired/i);
+      assert.match(firstText(await gone.client.callTool({ name: 'get_project_plan', arguments: {} })), /session expired or does not exist/i);
       await gone.close();
     }
 
@@ -702,7 +702,7 @@ test('Project-first model: sessions are bound to one project; MCP works with or 
       await dbMod.sql('UPDATE sessions SET expires_at = $1 WHERE session_id = $2', [Date.now() - 1000, sessB.sessionId]);
       assert.equal((await dbMod.getSession(sessB.sessionId)), null);
       assert.equal((await dbMod.touchSession(sessB.sessionId)), false);
-      assert.match(firstText(await c.client.callTool({ name: 'get_project_plan', arguments: {} })), /Session not found or expired/i);
+      assert.match(firstText(await c.client.callTool({ name: 'get_project_plan', arguments: {} })), /session expired or does not exist/i);
       await c.close();
 
       // purge removes expired sessions (and their snapshots) but never projects

@@ -3,6 +3,9 @@ import { z } from 'zod';
 import { mintVersionToken, verifyVersionToken } from './auth.js';
 import { ConflictError, TodoConflictError, type Precondition, type Store } from './store/index.js';
 import type { EventHub } from './events.js';
+import type { StoredPresence } from './domain/presence.js';
+import { PHONE_GUIDANCE, PHONE_REMINDER, composeNow, composeUserView } from './domain/userContext.js';
+import { buildPhoneDays } from '../shared/phoneModel.js';
 import {
   ISO_DATE_RE,
   addDaysIso,
@@ -60,6 +63,8 @@ interface ResolvedMcpContext {
   mode: AccessMode;
   project: Project;
   session: SessionState | null;
+  /** What the user's phone last reported (session mode only; null until the phone has). */
+  presence: StoredPresence | null;
 }
 
 const STRICT_ID_RE = /^[a-zA-Z0-9_-]{1,64}$/;
@@ -229,7 +234,7 @@ export function createTripPlannerMcpServer(
   const scopedProjectId = parsedScopeProject.value ?? undefined;
 
   const SESSION_GONE_ERROR =
-    'Session not found or expired. Sessions last a few days after the user closes the browser. Ask the user to open their project in TripCanvas and copy the current Session ID (or connect with the project id only: /mcp?project=<projectId>, which has no user context).';
+    'That session expired or does not exist. Ask the user to open their project in TripCanvas and copy the current session id again (Agent button on the phone, Connect an agent on the desktop). You can still work on the plan without user context with the project id only: /mcp?project=<projectId>.';
 
   /**
    * Unified access resolver. Two modes:
@@ -284,13 +289,13 @@ export function createTripPlannerMcpServer(
       }
       const project = await store.getProject(session.projectId);
       if (!project) return { error: 'The project for this session no longer exists.' };
-      return { mode: 'session', project, session };
+      return { mode: 'session', project, session, presence: await store.getSessionPresence(session.sessionId) };
     }
 
     if (projectKey) {
       const project = await store.getProject(projectKey);
       if (!project) return { error: `Project "${projectKey}" not found.` };
-      return { mode: 'project', project, session: null };
+      return { mode: 'project', project, session: null, presence: null };
     }
 
     return {
@@ -301,7 +306,13 @@ export function createTripPlannerMcpServer(
 
   function contextMeta(ctx: ResolvedMcpContext) {
     return ctx.session
-      ? { mode: ctx.mode, sessionId: ctx.session.sessionId, projectId: ctx.project.id }
+      ? {
+          mode: ctx.mode,
+          sessionId: ctx.session.sessionId,
+          projectId: ctx.project.id,
+          // Advisory only: edits stay allowed, but the user cannot see or undo them on a phone.
+          ...(ctx.presence?.presence.device === 'phone' ? { reminder: PHONE_REMINDER } : {}),
+        }
       : { mode: ctx.mode, projectId: ctx.project.id, userContext: null };
   }
 
@@ -359,7 +370,7 @@ export function createTripPlannerMcpServer(
         'You are connected to TripCanvas, a multi-user web-based Trip Planner.',
         'Workflow guidelines:',
         '1. A project is the unit of work (there are no user accounts). Two connection modes:',
-        '   - Session mode (`/mcp?session=<sessionId>` or passing `sessionId`): the session implies its project and you can see what the user is doing (selection, focused block, map drawings). Sessions expire a few days after the user closes the browser; MCP calls never extend them.',
+        '   - Session mode (`/mcp?session=<sessionId>` or passing `sessionId`): the session implies its project and you can see what the user is doing (selection, focused block, map drawings). Sessions last about 30 days after the user last used the app; MCP calls never extend them.',
         '   - Project mode (`/mcp?project=<projectId>` or passing `projectId` without `sessionId`): full read/write access to that project, but no user context (selection/drawings are unavailable).',
         '2. Call `get_active_context` (session mode) or `get_project_plan` first when the user refers to "my selected block", "these selected places", "this transition", or "my current trip".',
         '3. YOU (the AI agent) are responsible for searching the web to research real places, exact addresses, accurate lat/lng coordinates, opening hours, and detailed transit/driving/walking transition instructions.',
@@ -369,6 +380,7 @@ export function createTripPlannerMcpServer(
         '7. Always include accurate `lat` and `lng` coordinates for activity blocks and hotels so map pins and routes render cleanly on Leaflet.',
         '8. Interactive Map Drawings & Viewport Snapshot (`get_map_snapshot`): Users can draw freehand directly on the map (circling preferred areas, marking areas to avoid, or sketching custom routes) as a direct interactive way to collaborate with you geographically. Whenever the user mentions a drawing/sketch/circled area, asks for area-based recommendations, or `get_active_context` reports `mapSnapshot.drawingCount > 0`, call `get_map_snapshot` to download the live map viewport image with their drawings and geo coordinates. You can also proactively invite the user to draw or circle regions on the map using the Draw tool to show you their geographic preferences!',
         '9. Todos (`list_todos`, `create_todo`, `update_todo`, `set_todo_done`, `move_todo`, `delete_todo`): a project-level checklist, optionally linked to one block. Todos are informational (title only) and are NOT part of the project version/history, so they take no `baseVersion`. Instead every change to an existing todo takes that todo\'s own `version` (from `list_todos` or your last write); if someone changed it meanwhile you get code "todo_conflict" with the current todo: re-read and decide again. Todos you add show as "Added by Claude" in the UI, and ones you check off as "Done by Claude". Only add todos the user would want (bookings, reminders); do not turn every block into a todo.',
+        '10. Phone sessions (`get_active_context` returns `userView`, `now` and `guidance`): "what am I looking at / this one" -> `userView` (surface, day, first and last visible item, map viewport; check `stale`) and `activeBlock` / `orderedSelectedNodes` for what they tapped; "where are we / what is next / how long do I have" -> `now`, which the server computes from its own clock in trip time (use it, not your own clock, and quote the trip time with the phone time in brackets when they differ). The user is on a phone and cannot edit there: you may edit, but confirm changes with them first and say what you changed afterwards; every response carries a `reminder` for phone sessions.',
       ].join('\n'),
     }
   );
@@ -533,6 +545,17 @@ export function createTripPlannerMcpServer(
               drawingCount: 0,
               hint: 'No map viewport snapshot uploaded yet. Map drawing is an interactive way to collaborate with the user — invite them to open or draw on the map.',
             },
+        ...(sess
+          ? (() => {
+              const nowMs = Date.now();
+              const days = buildPhoneDays(project, blocks, hotels);
+              return {
+                guidance: ctx.presence?.presence.device === 'phone' ? PHONE_GUIDANCE : undefined,
+                userView: composeUserView(ctx.presence, days, nowMs),
+                now: composeNow(project, days, nowMs, ctx.presence),
+              };
+            })()
+          : {}),
         updatedAt: sess ? sess.updatedAt : project.updatedAt,
       });
     }

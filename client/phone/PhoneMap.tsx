@@ -1,7 +1,8 @@
 import React, { useEffect, useRef } from 'react';
 import L from 'leaflet';
 import { Maximize2, WifiOff } from 'lucide-react';
-import type { PhoneNode } from './model';
+import type { PhoneNode } from '../../shared/phoneModel.js';
+import type { MapView } from './presence';
 import { CATEGORY_COLOR, TRANSITION_COLOR } from './theme';
 
 interface Props {
@@ -11,6 +12,8 @@ interface Props {
   /** Offline: no tile layer, just the saved pins and route on a plain background. */
   offline: boolean;
   onSelect: (key: string) => void;
+  /** The visible area changed (after panning/zooming settled). */
+  onViewChange?: (v: MapView) => void;
 }
 
 const hasPos = <T extends { lat: number | null; lng: number | null }>(n: T): n is T & { lat: number; lng: number } =>
@@ -29,13 +32,15 @@ function pinHtml(label: string, color: string, selected: boolean): string {
  * with no drawing, travel-mode or snapshot-upload chrome. Offline it simply has no tiles: pins and
  * route lines still draw from the saved coordinates.
  */
-export const PhoneMap: React.FC<Props> = ({ dayNodes, selected, offline, onSelect }) => {
+export const PhoneMap: React.FC<Props> = ({ dayNodes, selected, offline, onSelect, onViewChange }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<L.Map | null>(null);
   const tileRef = useRef<L.TileLayer | null>(null);
   const layerRef = useRef<L.LayerGroup | null>(null);
   const onSelectRef = useRef(onSelect);
   onSelectRef.current = onSelect;
+  const onViewRef = useRef(onViewChange);
+  onViewRef.current = onViewChange;
 
   useEffect(() => {
     const el = containerRef.current;
@@ -43,6 +48,16 @@ export const PhoneMap: React.FC<Props> = ({ dayNodes, selected, offline, onSelec
     const map = L.map(el, { center: [35.6812, 139.7671], zoom: 12, zoomControl: false, attributionControl: false });
     mapRef.current = map;
     layerRef.current = L.layerGroup().addTo(map);
+    const report = () => {
+      const c = map.getCenter();
+      const b = map.getBounds();
+      onViewRef.current?.({
+        center: { lat: c.lat, lng: c.lng },
+        zoom: map.getZoom(),
+        bounds: { north: b.getNorth(), south: b.getSouth(), east: b.getEast(), west: b.getWest() },
+      });
+    };
+    map.on('moveend', report);
     const ro = new ResizeObserver(() => map.invalidateSize({ animate: false }));
     ro.observe(el);
     return () => {

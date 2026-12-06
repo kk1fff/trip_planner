@@ -2,8 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { zonedLocalToUtcMs } from '../shared/timezone.js';
 import type { DayHotel, Project, TripBlock } from '../shared/types.js';
-import { buildPhoneDays } from './phone/model.js';
-import { computeNowPosition, isTripInProgress, timezoneNotice } from './phone/now.js';
+import { buildPhoneDays } from '../shared/phoneModel.js';
+import { computeNowPosition, isTripInProgress, timezoneNotice } from '../shared/tripNow.js';
 import { directionsUrl, placeUrl, pointQuery } from './phone/gmaps.js';
 import { FOLDED, downControl, normalizeSheet, sheetReducer, swipeAction, type SheetState } from './phone/sheet.js';
 import { forgetTrip, loadTrip, loadView, saveTrip, saveView, type KV } from './phone/snapshotStore.js';
@@ -328,4 +328,62 @@ test('sheet: restored state is made consistent', () => {
   assert.deepEqual(normalizeSheet('a', 9), { sel: 'a', level: 3 });
   assert.deepEqual(normalizeSheet('a', 'x'), { sel: 'a', level: 1 });
   assert.deepEqual(normalizeSheet('a', 2, (k) => k === 'a'), { sel: 'a', level: 2 });
+});
+
+// ---------------------------------------------------------------- agent session / presence
+
+import { buildAgentPrompt, loadSessionId, mcpUrlForSession, saveSessionId } from './phone/agentSession.js';
+import { buildReport, signature, surfaceForLevel, visibleRange } from './phone/presence.js';
+
+test('visibleRange: first and last item overlapping the viewport, in list order', () => {
+  const boxes = [
+    { key: 'a', top: -80, bottom: -10 },
+    { key: 'b', top: -20, bottom: 40 },
+    { key: 'c', top: 60, bottom: 120 },
+    { key: 'd', top: 300, bottom: 360 },
+    { key: 'e', top: 420, bottom: 480 },
+  ];
+  assert.deepEqual(visibleRange(boxes, 0, 400), { first: 'b', last: 'd' });
+  assert.deepEqual(visibleRange(boxes, 0, 300), { first: 'b', last: 'c' }, 'an item that only touches the edge is not visible');
+  assert.deepEqual(visibleRange([], 0, 100), { first: null, last: null });
+  assert.deepEqual(visibleRange(boxes, 1000, 1100), { first: null, last: null });
+});
+
+test('buildReport: surface follows the sheet level; the map only travels with map/details', () => {
+  const map = { center: { lat: 1, lng: 2 }, zoom: 13, bounds: null };
+  const base = { dayIndex: 1, range: { first: 'blk:a', last: 'blk:b' }, map, online: true, timezone: 'Asia/Tokyo', now: 5 };
+  assert.equal(surfaceForLevel(0), 'list');
+  assert.equal(surfaceForLevel(1), 'list');
+  assert.equal(surfaceForLevel(2), 'map');
+  assert.equal(surfaceForLevel(3), 'details');
+  assert.equal(buildReport({ ...base, level: 1, background: false }).map, null);
+  assert.deepEqual(buildReport({ ...base, level: 2, background: false }).map, map);
+  const bg = buildReport({ ...base, level: 2, background: true });
+  assert.equal(bg.surface, 'background');
+  assert.equal(bg.map, null);
+});
+
+test('signature ignores the clock but sees every visible change', () => {
+  const base = { level: 0 as const, dayIndex: 0, range: { first: 'a', last: 'b' }, map: null, background: false, online: true, timezone: 'UTC' };
+  const a = signature(buildReport({ ...base, now: 1 }));
+  assert.equal(a, signature(buildReport({ ...base, now: 99999 })));
+  assert.notEqual(a, signature(buildReport({ ...base, now: 1, range: { first: 'a', last: 'c' } })));
+  assert.notEqual(a, signature(buildReport({ ...base, now: 1, online: false })));
+  assert.notEqual(a, signature(buildReport({ ...base, now: 1, dayIndex: 1 })));
+});
+
+test('agent prompt names the session id and the MCP address; the id round-trips through storage', () => {
+  const p = buildAgentPrompt('sess_abc123', 'https://trips.example/mcp');
+  assert.match(p, /sessionId "sess_abc123"/);
+  assert.match(p, /https:\/\/trips\.example\/mcp\?session=sess_abc123/);
+  assert.match(p, /get_active_context/);
+  assert.equal(mcpUrlForSession('s 1', 'http://x/mcp'), 'http://x/mcp?session=s%201');
+
+  const mem = new Map<string, string>();
+  const store = { getItem: (k: string) => mem.get(k) ?? null, setItem: (k: string, v: string) => void mem.set(k, v) };
+  assert.equal(loadSessionId('p1', store), null);
+  saveSessionId('p1', 'sess_abc123', store);
+  assert.equal(loadSessionId('p1', store), 'sess_abc123');
+  mem.set('tc.phone.session.p1', 'not valid!!');
+  assert.equal(loadSessionId('p1', store), null, 'a corrupted value is ignored');
 });

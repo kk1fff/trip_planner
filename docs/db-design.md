@@ -86,7 +86,7 @@ Lint (`no-restricted-imports` or dependency-cruiser), run inside `npm run typech
 | `DATABASE_DIRECT_URL` | no (defaults to `DATABASE_URL`) | A **direct, non-pooled** connection for session-level work: migrations, the advisory lock around migration/import, and later `LISTEN/NOTIFY`. Needed when `DATABASE_URL` points at a transaction-mode pooler (section 15). Uses the same password source. |
 | `DATABASE_POOL_MAX` | no (default 10) | Pool size for `DATABASE_URL`; keep below the provider's connection limit. |
 | `SESSION_SECRET` / `SESSION_SECRET_FILE` | one of them | HMAC key for browser cookies **and** version tokens; same value on every instance. `_FILE` reads the file's **raw bytes**, exactly as the app reads the legacy `data/session_secret` today, so pointing it at that file keeps existing cookies valid. The plain variable is read as UTF-8 (min. 16 chars). The app no longer creates a secret file by itself. |
-| `SESSION_TTL_DAYS` | no | unchanged (default 3) |
+| `SESSION_TTL_DAYS` | no | unchanged (default 30) |
 | `SQLITE_IMPORT_DIR` | no | folder holding the legacy `trip_planner.db` (production: the existing data volume, mounted read-only). Unset or missing = nothing to import. |
 
 TLS is configured **only through the URL** (standard libpq parameters `sslmode`, `sslrootcert`), never

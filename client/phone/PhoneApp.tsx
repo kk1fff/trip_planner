@@ -1,15 +1,19 @@
 import React, { Component, useCallback, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState } from 'react';
-import { ArrowDown, ArrowUp, Clock, Crosshair, ListChecks, MoreVertical, RefreshCw, Eye, WifiOff, X, Check } from 'lucide-react';
+import { ArrowDown, ArrowUp, Clock, Crosshair, ListChecks, MessageSquare, MoreVertical, RefreshCw, Eye, WifiOff, X, Check } from 'lucide-react';
 import type { AppSnapshot, DayHotel, Project, Todo, TripBlock } from '../../shared/types';
 import { formatNiceDate } from '../../shared/timezone';
 import { ApiError, bootstrapSession, fetchSnapshot, forgetProject, rememberProject, subscribeProjectEvents } from '../api';
 import { TripCanvasIcon } from '../components/TripCanvasIcon';
-import { buildPhoneDays, flattenNodes } from './model';
-import { clockLabel, computeNowPosition, deviceTimezone, isTripInProgress, timezoneNotice } from './now';
+import { buildPhoneDays, flattenNodes } from '../../shared/phoneModel.js';
+import { clockLabel, computeNowPosition, deviceTimezone, isTripInProgress, timezoneNotice } from '../../shared/tripNow.js';
 import { FOLDED, normalizeSheet, sheetReducer } from './sheet';
 import { forgetTrip, loadTrip, loadView, saveTrip, saveView } from './snapshotStore';
 import { PhoneList, type TodoCount } from './PhoneList';
 import { PhoneSheet, SHEET_HEIGHT } from './PhoneSheet';
+import { AgentSheet } from './AgentSheet';
+import { loadSessionId, saveSessionId } from './agentSession';
+import { usePhoneReporting } from './usePresence';
+import type { MapView } from './presence';
 
 interface TripData {
   project: Project;
@@ -105,6 +109,10 @@ export function PhoneApp({ projectId }: { projectId: string }) {
   const [bootNonce, setBootNonce] = useState(0);
   const [menuOpen, setMenuOpen] = useState(false);
   const [todosOpen, setTodosOpen] = useState(false);
+  const [agentOpen, setAgentOpen] = useState(false);
+  const [sessionId, setSessionId] = useState<string | null>(() => loadSessionId(projectId));
+  const [renewed, setRenewed] = useState(false);
+  const [mapView, setMapView] = useState<MapView | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const failures = useRef(0);
   const expiredCount = useRef(0);
@@ -135,7 +143,14 @@ export function PhoneApp({ projectId }: { projectId: string }) {
       try {
         const snap = await withTimeout(
           (async () => {
-            await bootstrapSession(projectId);
+            const boot = await bootstrapSession(projectId);
+            if (!cancelled) {
+              // A different id than last time means the old session lapsed: tell the user to copy again.
+              const before = loadSessionId(projectId);
+              if (before && before !== boot.session.sessionId) setRenewed(true);
+              saveSessionId(projectId, boot.session.sessionId);
+              setSessionId(boot.session.sessionId);
+            }
             return fetchSnapshot(projectId);
           })(),
           FETCH_TIMEOUT_MS
@@ -305,6 +320,19 @@ export function PhoneApp({ projectId }: { projectId: string }) {
     return el && sheet.level > 0 ? el.getBoundingClientRect().height : 0;
   }, [sheet.level]);
 
+  const offlineNow = !online || fetchFailed;
+  const { notifyScroll } = usePhoneReporting({
+    projectId,
+    ready: Boolean(data) && sessionId !== null && !loading,
+    online: !offlineNow,
+    level: sheet.level,
+    selKey: sheet.sel,
+    activeDay,
+    listRef,
+    hiddenBottomPx: sheetPx,
+    mapView,
+  });
+
   const measure = useCallback(() => {
     const list = listRef.current;
     if (!list) return;
@@ -333,7 +361,8 @@ export function PhoneApp({ projectId }: { projectId: string }) {
   const onScroll = useCallback(() => {
     cancelAnimationFrame(rafRef.current);
     rafRef.current = requestAnimationFrame(measure);
-  }, [measure]);
+    notifyScroll();
+  }, [measure, notifyScroll]);
 
   // keep the active chip in view
   useEffect(() => {
@@ -455,6 +484,13 @@ export function PhoneApp({ projectId }: { projectId: string }) {
     );
   }
 
+  const onScreenText = `${sheet.level === 3 ? 'Details' : sheet.level === 2 ? 'Map' : 'List'} · Day ${Math.min(activeDay, Math.max(0, days.length - 1)) + 1}`;
+  const nowText =
+    now.status === 'in'
+      ? `In progress: ${byKey.get(now.nodeKey)?.title ?? ''} · ${clockLabel(nowMs, tripTz)}`
+      : now.status === 'gap'
+        ? `Between stops · ${clockLabel(nowMs, tripTz)}`
+        : `Not during the trip · ${clockLabel(nowMs, tripTz)}`;
   const bottomPad = sheet.level === 0 ? 'env(safe-area-inset-bottom)' : `calc(${SHEET_HEIGHT[sheet.level]} + 8px)`;
   const dayNodes = selNode ? (days[selNode.dayIndex]?.nodes ?? []) : [];
   const showNowBtn = inProgress && sheet.level !== 3 && nowDir !== null;
@@ -473,8 +509,21 @@ export function PhoneApp({ projectId }: { projectId: string }) {
         </div>
         <span data-testid="view-only-tag" className="inline-flex shrink-0 items-center gap-1 rounded-md border border-slate-200 bg-slate-100 px-1.5 py-0.5 text-[10px] font-bold tracking-wide text-slate-600">
           <Eye className="w-3 h-3" />
-          View only
+          View
         </span>
+        <button
+          type="button"
+          aria-label="Talk to an agent"
+          data-testid="agent-btn"
+          onClick={() => {
+            setMenuOpen(false);
+            setAgentOpen(true);
+          }}
+          className="inline-flex h-9 shrink-0 items-center gap-1 rounded-full border border-blue-200 bg-blue-50 px-2.5 text-xs font-bold text-blue-700 cursor-pointer"
+        >
+          <MessageSquare className="w-3.5 h-3.5" />
+          Agent
+        </button>
         <button
           type="button"
           aria-label="Menu"
@@ -531,8 +580,24 @@ export function PhoneApp({ projectId }: { projectId: string }) {
               <small className="block text-[11px] text-slate-500">{openTodos} open · view only</small>
             </span>
           </button>
+          <button
+            type="button"
+            role="menuitem"
+            data-testid="menu-agent"
+            onClick={() => {
+              closeMenu();
+              setAgentOpen(true);
+            }}
+            className="flex min-h-11 w-full items-start gap-2 rounded-lg border-0 bg-transparent p-2 text-left text-[12.5px] cursor-pointer"
+          >
+            <MessageSquare className="mt-0.5 h-4 w-4 shrink-0" />
+            <span>
+              Talk to an agent
+              <small className="block text-[11px] text-slate-500">Share this trip’s session id</small>
+            </span>
+          </button>
           <hr className="my-1 border-0 border-t border-slate-100" />
-          <p className="m-0 p-2 text-[11.5px] text-slate-500">Editing: open this trip on a computer.</p>
+          <p className="m-0 p-2 text-[11.5px] text-slate-500">Editing: ask an agent, or open this trip on a computer.</p>
         </div>
       )}
 
@@ -621,8 +686,22 @@ export function PhoneApp({ projectId }: { projectId: string }) {
         dispatch={dispatch}
         onStep={onStep}
         onSelectKey={(key) => dispatch({ type: 'select', key })}
+        onMapView={setMapView}
       />
 
+      {agentOpen && (
+        <AgentSheet
+          sessionId={sessionId}
+          projectId={projectId}
+          offline={offline}
+          renewed={renewed}
+          sees={{ selection: selNode?.title ?? null, onScreen: onScreenText, tripNow: nowText }}
+          onClose={() => {
+            setAgentOpen(false);
+            setRenewed(false);
+          }}
+        />
+      )}
       {todosOpen && <ReadOnlyTodos data={data} onClose={() => setTodosOpen(false)} />}
     </div>
   );
