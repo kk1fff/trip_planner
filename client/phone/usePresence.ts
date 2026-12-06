@@ -16,6 +16,7 @@ import {
 
 interface Args {
   projectId: string;
+  sessionId: string | null;
   /** True once the session exists and a trip is on screen. */
   ready: boolean;
   online: boolean;
@@ -53,6 +54,7 @@ export function usePhoneReporting(a: Args): { notifyScroll: () => void } {
   const lastSentAt = useRef(0);
   const timer = useRef<number | null>(null);
   const backgrounded = useRef(false);
+  const selSent = useRef<string | null | undefined>(undefined);
 
   const send = useCallback((force: boolean) => {
     const c = ref.current;
@@ -96,8 +98,22 @@ export function usePhoneReporting(a: Args): { notifyScroll: () => void } {
     schedule(PRESENCE_CHANGE_DELAY_MS);
   }, [a.ready, a.online, a.level, a.selKey, a.activeDay, a.mapView, schedule]);
 
+  // A new session (the old one lapsed or was reset) knows nothing yet: send everything again.
+  useEffect(() => {
+    lastSig.current = '';
+    selSent.current = undefined;
+    if (a.sessionId) schedule(0, true);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [a.sessionId]);
+
+  // Back online: tell the server straight away rather than at the next heartbeat.
+  const wasOnline = useRef(true);
+  useEffect(() => {
+    if (a.online && !wasOnline.current) schedule(PRESENCE_CHANGE_DELAY_MS, true);
+    wasOnline.current = a.online;
+  }, [a.online, schedule]);
+
   // Selection feeds the same session fields the desktop uses, so tools like augment_block act on it.
-  const selSent = useRef<string | null | undefined>(undefined);
   useEffect(() => {
     if (!a.ready || !a.online) return;
     if (selSent.current === a.selKey) return;
@@ -119,7 +135,7 @@ export function usePhoneReporting(a: Args): { notifyScroll: () => void } {
     }, PRESENCE_HEARTBEAT_MS);
     const vis = () => {
       backgrounded.current = document.visibilityState !== 'visible';
-      send(true);
+      schedule(0, true); // still honours the minimum gap, so the server's limit never drops it
     };
     document.addEventListener('visibilitychange', vis);
     return () => {
@@ -127,7 +143,7 @@ export function usePhoneReporting(a: Args): { notifyScroll: () => void } {
       document.removeEventListener('visibilitychange', vis);
       if (timer.current !== null) window.clearTimeout(timer.current);
     };
-  }, [a.ready, send]);
+  }, [a.ready, send, schedule]);
 
   return { notifyScroll };
 }

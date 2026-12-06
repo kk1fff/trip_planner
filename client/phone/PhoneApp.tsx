@@ -11,7 +11,7 @@ import { forgetTrip, loadTrip, loadView, saveTrip, saveView } from './snapshotSt
 import { PhoneList, type TodoCount } from './PhoneList';
 import { PhoneSheet, SHEET_HEIGHT } from './PhoneSheet';
 import { AgentSheet } from './AgentSheet';
-import { loadSessionId, saveSessionId } from './agentSession';
+import { loadCopiedId, loadSessionId, saveCopiedId, saveSessionId } from './agentSession';
 import { usePhoneReporting } from './usePresence';
 import type { MapView } from './presence';
 
@@ -111,7 +111,9 @@ export function PhoneApp({ projectId }: { projectId: string }) {
   const [todosOpen, setTodosOpen] = useState(false);
   const [agentOpen, setAgentOpen] = useState(false);
   const [sessionId, setSessionId] = useState<string | null>(() => loadSessionId(projectId));
-  const [renewed, setRenewed] = useState(false);
+  const [copiedId, setCopiedId] = useState<string | null>(() => loadCopiedId(projectId));
+  // The user handed out an id that is no longer this phone's: the agent holding it lost access.
+  const renewed = sessionId !== null && copiedId !== null && copiedId !== sessionId;
   const [mapView, setMapView] = useState<MapView | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const failures = useRef(0);
@@ -145,9 +147,6 @@ export function PhoneApp({ projectId }: { projectId: string }) {
           (async () => {
             const boot = await bootstrapSession(projectId);
             if (!cancelled) {
-              // A different id than last time means the old session lapsed: tell the user to copy again.
-              const before = loadSessionId(projectId);
-              if (before && before !== boot.session.sessionId) setRenewed(true);
               saveSessionId(projectId, boot.session.sessionId);
               setSessionId(boot.session.sessionId);
             }
@@ -323,6 +322,7 @@ export function PhoneApp({ projectId }: { projectId: string }) {
   const offlineNow = !online || fetchFailed;
   const { notifyScroll } = usePhoneReporting({
     projectId,
+    sessionId,
     ready: Boolean(data) && sessionId !== null && !loading,
     online: !offlineNow,
     level: sheet.level,
@@ -696,9 +696,10 @@ export function PhoneApp({ projectId }: { projectId: string }) {
           offline={offline}
           renewed={renewed}
           sees={{ selection: selNode?.title ?? null, onScreen: onScreenText, tripNow: nowText }}
-          onClose={() => {
-            setAgentOpen(false);
-            setRenewed(false);
+          onClose={() => setAgentOpen(false)}
+          onCopied={(id) => {
+            saveCopiedId(projectId, id);
+            setCopiedId(id);
           }}
         />
       )}

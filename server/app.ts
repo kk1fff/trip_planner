@@ -267,17 +267,18 @@ export function createApp(rt: AppRuntime): express.Express {
       if (now - (lastPresenceWrite.get(session.sessionId) ?? 0) < 1000) {
         return void res.status(429).json({ error: 'Too many presence reports.' });
       }
+      lastPresenceWrite.set(session.sessionId, now); // stamp before any await so concurrent requests cannot both pass (per process)
+      if (lastPresenceWrite.size > 5000) lastPresenceWrite.clear();
       const [blocks, hotels] = await Promise.all([
         store().listBlocks(session.projectId),
         store().listHotels(session.projectId),
       ]);
       const valid = new Set([...blocks.map((b) => `blk:${b.id}`), ...hotels.map((h) => `hotel:${h.id}`)]);
       const presence = normalizePresence(req.body, valid, now);
-      lastPresenceWrite.set(session.sessionId, now);
-      if (lastPresenceWrite.size > 5000) lastPresenceWrite.clear();
       await store().setSessionPresence(session.sessionId, presence);
       res.json({ ok: true });
     } catch (err) {
+      lastPresenceWrite.delete(session.sessionId); // a rejected report must not block the corrected one
       await sendError(res, err);
     }
   });

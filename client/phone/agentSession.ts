@@ -18,6 +18,26 @@ export function buildAgentPrompt(sessionId: string, base = mcpBaseUrl()): string
   ].join('\n');
 }
 
+const COPIED_KEY = (projectId: string) => `tc.phone.copied.${projectId}`;
+
+/** The id the user last copied or shared. If the live id differs, an agent holding the old one lost access. */
+export function loadCopiedId(projectId: string): string | null {
+  try {
+    const v = localStorage.getItem(COPIED_KEY(projectId));
+    return v && /^[a-zA-Z0-9_-]{1,64}$/.test(v) ? v : null;
+  } catch {
+    return null;
+  }
+}
+
+export function saveCopiedId(projectId: string, id: string): void {
+  try {
+    localStorage.setItem(COPIED_KEY(projectId), id);
+  } catch {
+    // ignore
+  }
+}
+
 const KEY = (projectId: string) => `tc.phone.session.${projectId}`;
 
 export function loadSessionId(projectId: string, storage?: Pick<Storage, 'getItem'>): string | null {

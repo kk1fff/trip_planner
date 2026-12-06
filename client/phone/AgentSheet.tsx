@@ -16,6 +16,8 @@ interface Props {
   renewed: boolean;
   sees: AgentSees;
   onClose: () => void;
+  /** The user copied or shared this id. */
+  onCopied: (sessionId: string) => void;
 }
 
 async function copy(text: string): Promise<boolean> {
@@ -41,7 +43,7 @@ async function copy(text: string): Promise<boolean> {
   }
 }
 
-function CopyRow({ label, value, testId, hint }: { label: string; value: string; testId: string; hint?: string }) {
+function CopyRow({ label, value, testId, hint, onCopied }: { label: string; value: string; testId: string; hint?: string; onCopied?: () => void }) {
   const [done, setDone] = useState(false);
   return (
     <div className="mt-2.5 rounded-xl border border-slate-200 p-2.5">
@@ -53,6 +55,7 @@ function CopyRow({ label, value, testId, hint }: { label: string; value: string;
           data-testid={`${testId}-copy`}
           onClick={async () => {
             if (await copy(value)) {
+              onCopied?.();
               setDone(true);
               window.setTimeout(() => setDone(false), 1800);
             }
@@ -69,16 +72,25 @@ function CopyRow({ label, value, testId, hint }: { label: string; value: string;
 }
 
 /** "Talk to an agent": gives the user the session id (and a ready prompt) to paste into an agent. */
-export function AgentSheet({ sessionId, projectId, offline, renewed, sees, onClose }: Props) {
+export function AgentSheet({ sessionId, projectId, offline, renewed, sees, onClose, onCopied }: Props) {
   const [copied, setCopied] = useState(false);
   const closeRef = useRef<HTMLButtonElement | null>(null);
 
+  // The parent re-renders often (clock, live updates): keep the latest onClose in a ref so the
+  // effects below run once and never pull focus back to the close button.
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
   useEffect(() => {
+    const opener = document.activeElement as HTMLElement | null;
     closeRef.current?.focus();
-    const onKey = (e: KeyboardEvent) => e.key === 'Escape' && onClose();
+    const onKey = (e: KeyboardEvent) => e.key === 'Escape' && onCloseRef.current();
     document.addEventListener('keydown', onKey);
-    return () => document.removeEventListener('keydown', onKey);
-  }, [onClose]);
+    return () => {
+      document.removeEventListener('keydown', onKey);
+      // Hand focus back to what opened the sheet (if it is still on the page).
+      if (opener && document.contains(opener)) opener.focus({ preventScroll: true });
+    };
+  }, []);
 
   const base = mcpBaseUrl();
   const prompt = sessionId ? buildAgentPrompt(sessionId, base) : '';
@@ -112,6 +124,7 @@ export function AgentSheet({ sessionId, projectId, offline, renewed, sees, onClo
             disabled={!sessionId}
             onClick={async () => {
               if (await copy(prompt)) {
+                if (sessionId) onCopied(sessionId);
                 setCopied(true);
                 window.setTimeout(() => setCopied(false), 1800);
               }
@@ -142,13 +155,16 @@ export function AgentSheet({ sessionId, projectId, offline, renewed, sees, onClo
 
           {sessionId && (
             <>
-              <CopyRow label="Session id" value={sessionId} testId="agent-session-id" hint="Gives the agent live context from this phone. It stays valid while you keep using the app (about 30 days)." />
-              <CopyRow label="MCP address" value={mcpUrlForSession(sessionId, base)} testId="agent-mcp-url" hint="For agents that are set up with an address instead of a prompt." />
+              <CopyRow label="Session id" value={sessionId} onCopied={() => onCopied(sessionId)} testId="agent-session-id" hint="Gives the agent live context from this phone. It stays valid while you keep using the app (about 30 days)." />
+              <CopyRow label="MCP address" value={mcpUrlForSession(sessionId, base)} onCopied={() => onCopied(sessionId)} testId="agent-mcp-url" hint="For agents that are set up with an address instead of a prompt." />
               {canShare && (
                 <button
                   type="button"
                   data-testid="agent-share"
-                  onClick={() => void navigator.share({ title: 'TripCanvas session', text: prompt }).catch(() => {})}
+                  onClick={() => {
+                    onCopied(sessionId);
+                    void navigator.share({ title: 'TripCanvas session', text: prompt }).catch(() => {});
+                  }}
                   className="mt-2.5 inline-flex h-10 items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 text-xs font-semibold text-slate-700 cursor-pointer"
                 >
                   <Share2 className="w-3.5 h-3.5" />
