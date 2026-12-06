@@ -113,7 +113,7 @@ export const PhoneList: React.FC<Props> = ({ days, selKey, now, nowMs, tripTz, p
     const focus = focusKeys.has(n.key);
     const changed = changedKeys.has(n.key);
     const focusAttr = focus ? { 'data-agent-focus': 'true' } : {};
-    const focusCls = focus ? 'phone-pulse ring-4 ring-amber-400' : '';
+    const focusCls = focus ? 'phone-pulse' : '';
     const nowInfo = isNow ? (now as Extract<NowPosition, { status: 'in' }>) : null;
 
     if (n.kind === 'transition' && n.block) {

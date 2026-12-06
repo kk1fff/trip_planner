@@ -89,6 +89,8 @@ export interface AgentFocus {
   nodeKeys: string[];
   message: string;
   setAt: string;
+  /** ISO time after which the highlight is dropped on its own. */
+  expiresAt: string;
 }
 
 export interface SessionState {

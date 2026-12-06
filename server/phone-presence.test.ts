@@ -335,7 +335,16 @@ test('MCP point_at: set, replace, clear, validate, expire; user dismissal over H
       const client = new Client({ name: 't', version: '1' });
       const [c, s] = InMemoryTransport.createLinkedPair();
       await Promise.all([server.connect(s), client.connect(c)]);
-      return { call: async (name: string, args: Record<string, unknown> = {}) => JSON.parse(((await client.callTool({ name, arguments: args })) as any).content[0].text) };
+      return {
+        call: async (name: string, args: Record<string, unknown> = {}) => {
+          const t: string = ((await client.callTool({ name, arguments: args })) as any).content[0].text;
+          try {
+            return JSON.parse(t);
+          } catch {
+            return { error: t }; // schema-validation failures are plain-text MCP errors
+          }
+        },
+      };
     };
     const s = await connect({ sessionId: sess.sessionId });
     const focus = async () => (await db.getSession(sess.sessionId))!.agentFocus;
@@ -352,6 +361,12 @@ test('MCP point_at: set, replace, clear, validate, expire; user dismissal over H
 
     assert.match((await s.call('point_at', { nodeKeys: ['blk:nope'] })).error, /Unknown nodeKey/);
     assert.match((await s.call('point_at', {})).error, /at least one/);
+    assert.match((await s.call('point_at', { nodeKeys: ['  '] })).error, /at least one/, 'whitespace-only keys do not count');
+    const otherProj = await db.createProject({ name: 'Other', homeTimezone: 'Asia/Tokyo', dates: ['2026-04-01'] });
+    const foreign = await db.createBlock({ projectId: otherProj.id, topic: 'Foreign', startUtc: NOW, endUtc: NOW + 1000 });
+    assert.match((await s.call('point_at', { nodeKeys: [`blk:${foreign.id}`] })).error, /Unknown nodeKey/, 'another project\'s block is refused');
+    assert.ok((await s.call('point_at', { nodeKeys: [`blk:${b.id}`], message: 'x'.repeat(201) })).error, 'message over 200 characters is refused');
+    assert.ok((await s.call('point_at', { nodeKeys: Array.from({ length: 11 }, (_, i) => `blk:${i}`) })).error, 'more than 10 keys is refused');
     assert.deepEqual((await focus())!.nodeKeys, [`blk:${b.id}`], 'a rejected call leaves the highlight alone');
 
     assert.equal((await s.call('point_at', { clear: true })).cleared, true);
@@ -382,7 +397,21 @@ test('HTTP: the user dismisses the highlight; other sessions are unaffected', as
     const boot = await fetch(`${api}/session`, { method: 'POST', headers: j, body: '{}' });
     const cookie = boot.headers.getSetCookie()[0].split(';')[0];
     assert.equal((await fetch(`${api}/session/focus`, { method: 'DELETE' })).status, 401);
+    // a second browser session on the same project keeps its own highlight
+    const boot2 = await fetch(`${api}/session`, { method: 'POST', headers: j, body: '{}' });
+    const cookie2 = boot2.headers.getSetCookie()[0].split(';')[0];
+    const id1 = ((await (await fetch(`${api}/snapshot`, { headers: { Cookie: cookie } })).json()) as any).session.sessionId as string;
+    const id2 = ((await (await fetch(`${api}/snapshot`, { headers: { Cookie: cookie2 } })).json()) as any).session.sessionId as string;
+    assert.notEqual(id1, id2);
+    const raw = new pg.Pool({ connectionString: srv.databaseUrl, max: 1 });
+    const setFocus = (id: string) => raw.query(`UPDATE sessions SET data = jsonb_set(data, '{agentFocus}', $2::jsonb) WHERE session_id = $1`, [id, JSON.stringify({ nodeKeys: [], message: 'm', setAt: new Date().toISOString(), expiresAt: Date.now() + 3600_000 })]);
+    await setFocus(id1);
+    await setFocus(id2);
+    const focusOf = async (c: string) => ((await (await fetch(`${api}/snapshot`, { headers: { Cookie: c } })).json()) as any).session.agentFocus;
     assert.equal((await fetch(`${api}/session/focus`, { method: 'DELETE', headers: { Cookie: cookie } })).status, 200);
+    assert.equal(await focusOf(cookie), null);
+    assert.equal((await focusOf(cookie2)).message, 'm', 'the other session is unaffected');
+    await raw.end();
   } finally {
     await srv.stop();
   }

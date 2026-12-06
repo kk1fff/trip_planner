@@ -445,9 +445,12 @@ body.todo-dnd { user-select: none; -webkit-user-select: none; cursor: grabbing; 
 
 @keyframes phone-pulse {
   0%, 100% { box-shadow: 0 0 0 0 rgba(251, 191, 36, 0.55); }
-  50% { box-shadow: 0 0 0 8px rgba(251, 191, 36, 0); }
+  50% { box-shadow: 0 0 0 9px rgba(251, 191, 36, 0); }
 }
+/* A steady outline that always shows; only the halo around it pulses. */
 .phone-pulse {
+  outline: 3px solid #fbbf24;
+  outline-offset: 2px;
   animation: phone-pulse 1.6s ease-in-out infinite;
 }
 

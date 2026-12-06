@@ -1,7 +1,7 @@
 import { McpServer, ResourceTemplate } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import { mintVersionToken, verifyVersionToken } from './auth.js';
-import { ConflictError, TodoConflictError, type Precondition, type Store } from './store/index.js';
+import { ConflictError, NotFoundError, TodoConflictError, type Precondition, type Store } from './store/index.js';
 import type { EventHub } from './events.js';
 import type { StoredPresence } from './domain/presence.js';
 import { composeUserLocation } from './domain/userLocation.js';
@@ -559,7 +559,10 @@ export function createTripPlannerMcpServer(
                 guidance: ctx.presence?.presence.device === 'phone' ? PHONE_GUIDANCE : undefined,
                 userView: composeUserView(ctx.presence, days, nowMs),
                 now: composeNow(project, days, nowMs, ctx.presence),
-                agentFocus: sess.agentFocus,
+                // Only keys that still exist (a highlighted block may have been deleted since).
+                agentFocus: sess.agentFocus
+                  ? { ...sess.agentFocus, nodeKeys: sess.agentFocus.nodeKeys.filter((k) => (k.startsWith('blk:') ? blocks.some((b) => b.id === k.slice(4)) : hotels.some((h) => h.id === k.slice(6)))) }
+                  : null,
                 userLocation: composeUserLocation(ctx.presence, days, computeNowPosition(days, nowMs, project.homeTimezone), nowMs),
               };
             })()
@@ -587,8 +590,16 @@ export function createTripPlannerMcpServer(
       if ('error' in ctx) return jsonText({ error: ctx.error });
       if (!ctx.session) return jsonText({ error: 'point_at needs a session (the user\'s session id): there is no screen to point at in project mode.' });
       const sess = ctx.session;
+      const gone = (e: unknown) => {
+        if (e instanceof NotFoundError) return jsonText({ error: SESSION_GONE_ERROR });
+        throw e;
+      };
       if (clear) {
-        await store.setAgentFocus(sess.sessionId, null);
+        try {
+          await store.setAgentFocus(sess.sessionId, null);
+        } catch (e) {
+          return gone(e);
+        }
         void hub.broadcastSessionUpdate(sess.projectId, sess.sessionId, 'agent:focus');
         return jsonText({ ...contextMeta(ctx), cleared: true });
       }
@@ -600,7 +611,11 @@ export function createTripPlannerMcpServer(
       if (unknown.length > 0) {
         return jsonText({ error: `Unknown nodeKey(s) for this project: ${unknown.join(', ')}. Use the nodeKey values from get_active_context or get_project_plan.` });
       }
-      await store.setAgentFocus(sess.sessionId, { nodeKeys: keys, message: (message ?? '').trim() });
+      try {
+        await store.setAgentFocus(sess.sessionId, { nodeKeys: keys, message: (message ?? '').trim() });
+      } catch (e) {
+        return gone(e);
+      }
       void hub.broadcastSessionUpdate(sess.projectId, sess.sessionId, 'agent:focus');
       return jsonText({
         ...contextMeta(ctx),

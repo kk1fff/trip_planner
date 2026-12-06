@@ -274,7 +274,7 @@ export function mapSession(row: Row): SessionState {
     lastUserSeenAt: d.lastUserSeenAt || String(row.created_at),
     lastAgentSeenAt: d.lastAgentSeenAt,
     // A highlight that outlived its safety expiry is simply not shown.
-    agentFocus: d.agentFocus && d.agentFocus.expiresAt > Date.now() ? { nodeKeys: d.agentFocus.nodeKeys, message: d.agentFocus.message, setAt: d.agentFocus.setAt } : null,
+    agentFocus: d.agentFocus && d.agentFocus.expiresAt > Date.now() ? { nodeKeys: d.agentFocus.nodeKeys, message: d.agentFocus.message, setAt: d.agentFocus.setAt, expiresAt: new Date(d.agentFocus.expiresAt).toISOString() } : null,
     expiresAt: new Date(Number(row.expires_at)).toISOString(),
   };
 }

@@ -247,6 +247,7 @@ export function createApp(rt: AppRuntime): express.Express {
     if (!session) return;
     try {
       await store().setAgentFocus(session.sessionId, null);
+      void rt.hub.broadcastSessionUpdate(session.projectId, session.sessionId, 'agent:focus'); // other tabs on this session
       res.json({ ok: true });
     } catch (err) {
       await sendError(res, err);
