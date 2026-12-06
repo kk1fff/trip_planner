@@ -387,3 +387,20 @@ test('agent prompt names the session id and the MCP address; the id round-trips 
   mem.set('tc.phone.session.p1', 'not valid!!');
   assert.equal(loadSessionId('p1', store), null, 'a corrupted value is ignored');
 });
+
+test('buildReport: coordinates travel only while sharing works; small moves do not change the signature', () => {
+  const fix = { lat: 35.7, lng: 139.7, accuracyM: 12, at: 1000 };
+  const base = { level: 0 as const, dayIndex: 0, range: { first: null, last: null }, map: null, background: false, online: true, timezone: 'UTC', now: 5 };
+  assert.equal(buildReport({ ...base, fix, locationState: 'granted' }).location?.lat, 35.7);
+  assert.equal(buildReport({ ...base, fix, locationState: 'granted' }).locationAt, 1000);
+  for (const st of ['off', 'denied', 'unavailable'] as const) {
+    const r = buildReport({ ...base, fix, locationState: st });
+    assert.equal(r.location, null, `no coordinates when ${st}`);
+    assert.equal(r.locationAt, null);
+    assert.equal(r.locationState, st);
+  }
+  assert.equal(buildReport({ ...base }).locationState, 'off');
+  const sig = (lat: number, lng: number) => signature(buildReport({ ...base, fix: { ...fix, lat, lng }, locationState: 'granted' }));
+  assert.equal(sig(35.7, 139.7), sig(35.70005, 139.70005), 'a few metres is not a move');
+  assert.notEqual(sig(35.7, 139.7), sig(35.702, 139.7), 'about 200 m is');
+});

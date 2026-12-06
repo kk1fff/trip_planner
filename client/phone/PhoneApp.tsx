@@ -2,7 +2,7 @@ import React, { Component, useCallback, useEffect, useLayoutEffect, useMemo, use
 import { ArrowDown, ArrowUp, Clock, Crosshair, ListChecks, MessageSquare, MoreVertical, RefreshCw, Eye, WifiOff, X, Check } from 'lucide-react';
 import type { AppSnapshot, DayHotel, Project, Todo, TripBlock } from '../../shared/types';
 import { formatNiceDate } from '../../shared/timezone';
-import { ApiError, bootstrapSession, fetchSnapshot, forgetProject, rememberProject, subscribeProjectEvents } from '../api';
+import { ApiError, bootstrapSession, fetchSnapshot, resetSession, forgetProject, rememberProject, subscribeProjectEvents } from '../api';
 import { TripCanvasIcon } from '../components/TripCanvasIcon';
 import { buildPhoneDays, flattenNodes } from '../../shared/phoneModel.js';
 import { clockLabel, computeNowPosition, deviceTimezone, isTripInProgress, timezoneNotice } from '../../shared/tripNow.js';
@@ -13,6 +13,7 @@ import { PhoneSheet, SHEET_HEIGHT } from './PhoneSheet';
 import { AgentSheet } from './AgentSheet';
 import { loadCopiedId, loadSessionId, saveCopiedId, saveSessionId } from './agentSession';
 import { usePhoneReporting } from './usePresence';
+import { useLocationSharing } from './useLocation';
 import type { MapView } from './presence';
 
 interface TripData {
@@ -47,6 +48,8 @@ function withTimeout<T>(p: Promise<T>, ms: number): Promise<T> {
   });
 }
 const NOW_RED = '#ef4444';
+/** An agent that used the session within this long counts as connected. */
+const AGENT_LIVE_MS = 5 * 60_000;
 
 function ReadOnlyTodos({ data, onClose }: { data: TripData; onClose: () => void }) {
   useEffect(() => {
@@ -115,6 +118,8 @@ export function PhoneApp({ projectId }: { projectId: string }) {
   // The user handed out an id that is no longer this phone's: the agent holding it lost access.
   const renewed = sessionId !== null && copiedId !== null && copiedId !== sessionId;
   const [mapView, setMapView] = useState<MapView | null>(null);
+  const [agentSeenAt, setAgentSeenAt] = useState<number | null>(null);
+  const loc = useLocationSharing(projectId);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const failures = useRef(0);
   const expiredCount = useRef(0);
@@ -137,6 +142,8 @@ export function PhoneApp({ projectId }: { projectId: string }) {
       failures.current = 0;
       expiredCount.current = 0;
       lastSyncRef.current = now;
+      const seen = snap.session?.lastAgentSeenAt ? Date.parse(snap.session.lastAgentSeenAt) : NaN;
+      setAgentSeenAt(Number.isFinite(seen) ? seen : null);
       setPersistFailed(!saveTrip(projectId, next, now).ok);
       rememberProject({ id: snap.project.id, name: snap.project.name }, false);
     };
@@ -331,6 +338,8 @@ export function PhoneApp({ projectId }: { projectId: string }) {
     listRef,
     hiddenBottomPx: sheetPx,
     mapView,
+    fix: loc.fix,
+    locationState: loc.state,
   });
 
   const measure = useCallback(() => {
@@ -523,6 +532,7 @@ export function PhoneApp({ projectId }: { projectId: string }) {
         >
           <MessageSquare className="w-3.5 h-3.5" />
           Agent
+          {agentSeenAt !== null && nowMs - agentSeenAt < AGENT_LIVE_MS && <i data-testid="agent-live" aria-label="agent connected" className="h-1.5 w-1.5 rounded-full bg-emerald-500" />}
         </button>
         <button
           type="button"
@@ -697,6 +707,17 @@ export function PhoneApp({ projectId }: { projectId: string }) {
           renewed={renewed}
           sees={{ selection: selNode?.title ?? null, onScreen: onScreenText, tripNow: nowText }}
           onClose={() => setAgentOpen(false)}
+          agentSeenAt={agentSeenAt}
+          nowMs={nowMs}
+          location={{ on: loc.enabled, state: loc.state, set: loc.set }}
+          onReset={async () => {
+            const { session } = await resetSession(projectId);
+            saveSessionId(projectId, session.sessionId);
+            setSessionId(session.sessionId);
+            setCopiedId(null);
+            setAgentSeenAt(null);
+            setBootNonce((n) => n + 1); // reconnect the live stream as the new session
+          }}
           onCopied={(id) => {
             saveCopiedId(projectId, id);
             setCopiedId(id);

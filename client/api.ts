@@ -277,6 +277,11 @@ export function patchSessionState(
   });
 }
 
+/** New session id for this browser; the old one stops working at once. */
+export function resetSession(projectId: string): Promise<{ session: AppSnapshot['session'] }> {
+  return apiJson(`${proj(projectId)}/session/reset`, { method: 'POST', body: '{}' });
+}
+
 export function putSessionPresence(projectId: string, report: unknown): Promise<unknown> {
   return apiJson(`${proj(projectId)}/session/presence`, {
     method: 'PUT',

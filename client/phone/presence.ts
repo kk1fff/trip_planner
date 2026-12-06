@@ -19,7 +19,20 @@ export interface PresenceReport {
   clientTime: number;
   timezone: string;
   online: boolean;
-  locationState: 'off';
+  location: { lat: number; lng: number; accuracyM: number | null } | null;
+  /** When the phone took that fix (ms since epoch). */
+  locationAt: number | null;
+  locationState: LocationState;
+}
+
+/** 'off': the user has not turned sharing on. The rest is what the browser said. */
+export type LocationState = 'off' | 'granted' | 'denied' | 'unavailable';
+
+export interface Fix {
+  lat: number;
+  lng: number;
+  accuracyM: number | null;
+  at: number;
 }
 
 export function surfaceForLevel(level: SheetLevel): PresenceSurface {
@@ -51,6 +64,8 @@ export function buildReport(input: {
   online: boolean;
   timezone: string;
   now: number;
+  fix?: Fix | null;
+  locationState?: LocationState;
 }): PresenceReport {
   const surface: PresenceSurface = input.background ? 'background' : surfaceForLevel(input.level);
   return {
@@ -63,16 +78,23 @@ export function buildReport(input: {
     clientTime: input.now,
     timezone: input.timezone,
     online: input.online,
-    locationState: 'off',
+    // Coordinates only travel while sharing works; anything else clears them on the server.
+    location: input.locationState === 'granted' && input.fix ? { lat: input.fix.lat, lng: input.fix.lng, accuracyM: input.fix.accuracyM } : null,
+    locationAt: input.locationState === 'granted' && input.fix ? input.fix.at : null,
+    locationState: input.locationState ?? 'off',
   };
 }
 
 /** Everything but the clock: two reports with the same signature say the same thing. */
 export function signature(r: PresenceReport): string {
   const m = r.map ? `${r.map.center.lat.toFixed(4)},${r.map.center.lng.toFixed(4)},${r.map.zoom}` : '';
-  return [r.surface, r.level, r.dayIndex, r.firstVisible, r.lastVisible, m, r.online, r.locationState].join('|');
+  // ~50 m grid: a smaller move is not worth a report (the heartbeat refreshes it every minute anyway).
+  const loc = r.location ? `${Math.round(r.location.lat / MOVE_GRID_DEG)},${Math.round(r.location.lng / MOVE_GRID_DEG)}` : '';
+  return [r.surface, r.level, r.dayIndex, r.firstVisible, r.lastVisible, m, r.online, r.locationState, loc].join('|');
 }
 
+/** Roughly 55 m of latitude. */
+export const MOVE_GRID_DEG = 0.0005;
 export const PRESENCE_MIN_GAP_MS = 1200;
 export const PRESENCE_HEARTBEAT_MS = 60_000;
 export const PRESENCE_SCROLL_DELAY_MS = 1500;

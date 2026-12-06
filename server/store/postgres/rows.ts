@@ -49,6 +49,7 @@ const SessionBag = z.object({
   selectedNodes: arr(z.string()),
   activeBlockId: z.string().nullable().catch(null),
   lastUserSeenAt: s(''),
+  lastAgentSeenAt: z.string().nullable().catch(null),
 });
 
 const BlockBag = z.object({
@@ -267,6 +268,7 @@ export function mapSession(row: Row): SessionState {
     createdAt: String(row.created_at),
     updatedAt: String(row.updated_at),
     lastUserSeenAt: d.lastUserSeenAt || String(row.created_at),
+    lastAgentSeenAt: d.lastAgentSeenAt,
     expiresAt: new Date(Number(row.expires_at)).toISOString(),
   };
 }

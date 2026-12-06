@@ -226,6 +226,21 @@ export function createApp(rt: AppRuntime): express.Express {
     res.json({ session, created: session !== res.locals.session });
   });
 
+  // Reset: the old id stops working at once (agents holding it are disconnected), this browser gets a new one.
+  app.post('/api/projects/:projectId/session/reset', async (req, res) => {
+    const old = requireSession(res);
+    if (!old) return;
+    try {
+      const project: Project = res.locals.project;
+      const fresh = await store().createSession(project.id);
+      await store().deleteSession(old.sessionId);
+      setSessionCookie(req, res, project.id, fresh.sessionId);
+      res.json({ session: fresh });
+    } catch (err) {
+      await sendError(res, err);
+    }
+  });
+
   // --- SSE Live Sync (per browser session, broadcast per project) ---
   app.get('/api/projects/:projectId/events', (req, res) => {
     const session = requireSession(res);

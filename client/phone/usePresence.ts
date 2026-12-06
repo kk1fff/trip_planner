@@ -11,6 +11,8 @@ import {
   signature,
   visibleRange,
   type Box,
+  type Fix,
+  type LocationState,
   type MapView,
 } from './presence';
 
@@ -27,6 +29,8 @@ interface Args {
   listRef: React.MutableRefObject<HTMLElement | null>;
   hiddenBottomPx: () => number;
   mapView: MapView | null;
+  fix: Fix | null;
+  locationState: LocationState;
 }
 
 /** First/last item key inside the list's visible part. */
@@ -68,6 +72,8 @@ export function usePhoneReporting(a: Args): { notifyScroll: () => void } {
       online: c.online,
       timezone: deviceTimezone(),
       now: Date.now(),
+      fix: c.fix,
+      locationState: c.locationState,
     });
     const sig = signature(report);
     if (!force && sig === lastSig.current) return;
@@ -96,7 +102,7 @@ export function usePhoneReporting(a: Args): { notifyScroll: () => void } {
   useEffect(() => {
     if (!a.ready) return;
     schedule(PRESENCE_CHANGE_DELAY_MS);
-  }, [a.ready, a.online, a.level, a.selKey, a.activeDay, a.mapView, schedule]);
+  }, [a.ready, a.online, a.level, a.selKey, a.activeDay, a.mapView, a.fix, a.locationState, schedule]);
 
   // A new session (the old one lapsed or was reset) knows nothing yet: send everything again.
   useEffect(() => {

@@ -101,6 +101,8 @@ export interface SessionState {
   updatedAt: string;
   /** Last time the human user (browser) was active; MCP calls never update this. */
   lastUserSeenAt: string;
+  /** Last time an agent resolved this session over MCP (null if never). Does not extend the session. */
+  lastAgentSeenAt: string | null;
   /** ISO time after which the session is purged. Only browser activity extends it. */
   expiresAt: string;
 }

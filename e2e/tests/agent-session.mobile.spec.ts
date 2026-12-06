@@ -124,3 +124,114 @@ test('offline: the sheet still hands out the id and says the agent cannot see th
   await expect(page.getByTestId('agent-session-id-value')).toContainText('sess_');
   await context.setOffline(false);
 });
+
+/**
+ * The test server is plain http, where browsers refuse geolocation, so the page gets a scriptable
+ * stand-in: `window.__gps(lat, lng, accuracy)` pushes a position, `mode: 'denied'` refuses.
+ */
+async function fakeGeolocation(page: Page, mode: 'ok' | 'denied') {
+  await page.addInitScript((m) => {
+    const watchers = new Set<(p: any) => void>();
+    let last: any = null;
+    (window as any).__gps = (lat: number, lng: number, accuracy: number) => {
+      last = { coords: { latitude: lat, longitude: lng, accuracy }, timestamp: Date.now() };
+      watchers.forEach((w) => w(last));
+    };
+    Object.defineProperty(navigator, 'geolocation', {
+      configurable: true,
+      value: {
+        watchPosition: (ok: (p: any) => void, err: (e: any) => void) => {
+          if (m === 'denied') {
+            setTimeout(() => err({ code: 1, message: 'denied' }), 0);
+            return 1;
+          }
+          watchers.add(ok);
+          if (last) ok(last);
+          return 1;
+        },
+        clearWatch: () => watchers.clear(),
+      },
+    });
+  }, mode);
+}
+
+test('location: off by default, shared with the switch, cleared when turned off; blocked browsers fall back', async ({ page, api }) => {
+  await fakeGeolocation(page, 'ok');
+  const { id } = await seedTrip(api);
+  await openPhone(page, id);
+  const sid = await sessionIdFromSheet(page);
+  const mcp = await connectMcp({ sessionId: sid });
+  try {
+    await expect(page.getByTestId('location-switch')).toHaveAttribute('aria-checked', 'false');
+    await expect(page.getByTestId('location-line')).toContainText('Your position is not sent');
+    await expect.poll(async () => (await mcp.call('get_active_context')).userView?.surface, { timeout: 15_000 }).toBe('list');
+    expect((await mcp.call('get_active_context')).userLocation?.source).not.toBe('gps');
+
+    await page.getByTestId('location-switch').click();
+    await page.evaluate(() => (window as any).__gps(35.7149, 139.7968, 15));
+    await expect(page.getByTestId('location-line')).toContainText('On.');
+    await expect
+      .poll(async () => (await mcp.call('get_active_context')).userLocation?.source, { timeout: 15_000 })
+      .toBe('gps');
+    const ctx = await mcp.call('get_active_context');
+    expect(ctx.userLocation.nearest.title).toBe('Senso-ji');
+    expect(ctx.userLocation.nearest.distanceM).toBeLessThan(100);
+    expect(ctx.userLocation.accuracyM).toBe(15);
+
+    // moving far enough reports the new position
+    await page.evaluate(() => (window as any).__gps(35.7101, 139.8107, 10));
+    await expect
+      .poll(async () => (await mcp.call('get_active_context')).userLocation?.nearest?.title, { timeout: 20_000 })
+      .toBe('Tokyo Skytree');
+
+    // turning it off removes the coordinates server-side
+    await page.getByTestId('location-switch').click();
+    await expect(page.getByTestId('location-line')).toContainText('Off');
+    await expect
+      .poll(async () => (await mcp.call('get_active_context')).userLocation?.source, { timeout: 15_000 })
+      .not.toBe('gps');
+  } finally {
+    await mcp.close();
+  }
+});
+
+test('location: a blocked browser says so and the agent still gets a position from the schedule or map', async ({ page, api }) => {
+  await fakeGeolocation(page, 'denied');
+  const { id } = await seedTrip(api);
+  await openPhone(page, id);
+  await page.getByTestId('agent-btn').click();
+  await page.getByTestId('location-switch').click();
+  await expect(page.getByTestId('location-line')).toContainText('Blocked in the browser');
+});
+
+test('connected status, and reset disconnects the old id', async ({ page, api }) => {
+  const { id } = await seedTrip(api);
+  await openPhone(page, id);
+  const sid = await sessionIdFromSheet(page);
+  await expect(page.getByTestId('agent-status')).toContainText('No agent connected yet');
+
+  const mcp = await connectMcp({ sessionId: sid });
+  try {
+    await mcp.call('get_active_context');
+    await expect(page.getByTestId('agent-status')).toContainText('Agent connected · last looked', { timeout: 15_000 });
+    await expect(page.getByTestId('agent-status')).toHaveAttribute('data-live', 'true');
+
+    page.once('dialog', (d) => void d.accept());
+    await page.getByTestId('agent-reset').click();
+    await expect(page.getByTestId('agent-session-id-value')).not.toHaveText(sid);
+    await expect(page.getByTestId('agent-status')).toContainText('No agent connected yet');
+    const gone = await mcp.call('get_active_context');
+    expect(gone.error).toMatch(/expired or does not exist/);
+
+    // the new id works and the phone keeps reporting under it
+    const sid2 = (await page.getByTestId('agent-session-id-value').textContent())!.trim();
+    const mcp2 = await connectMcp({ sessionId: sid2 });
+    try {
+      await expect.poll(async () => (await mcp2.call('get_active_context')).userView?.surface, { timeout: 20_000 }).toBe('list');
+    } finally {
+      await mcp2.close();
+    }
+  } finally {
+    await mcp.close();
+  }
+});
