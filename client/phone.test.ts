@@ -333,7 +333,7 @@ test('sheet: restored state is made consistent', () => {
 // ---------------------------------------------------------------- agent session / presence
 
 import { buildAgentPrompt, loadSessionId, mcpUrlForSession, saveSessionId } from './phone/agentSession.js';
-import { buildReport, signature, surfaceForLevel, visibleRange } from './phone/presence.js';
+import { buildReport, chooseFix, signature, surfaceForLevel, visibleRange } from './phone/presence.js';
 
 test('visibleRange: first and last item overlapping the viewport, in list order', () => {
   const boxes = [
@@ -386,4 +386,32 @@ test('agent prompt names the session id and the MCP address; the id round-trips 
   assert.equal(loadSessionId('p1', store), 'sess_abc123');
   mem.set('tc.phone.session.p1', 'not valid!!');
   assert.equal(loadSessionId('p1', store), null, 'a corrupted value is ignored');
+});
+
+test('buildReport: coordinates travel only while sharing works; small moves do not change the signature', () => {
+  const fix = { lat: 35.7, lng: 139.7, accuracyM: 12, at: 1000 };
+  const base = { level: 0 as const, dayIndex: 0, range: { first: null, last: null }, map: null, background: false, online: true, timezone: 'UTC', now: 5 };
+  assert.equal(buildReport({ ...base, fix, locationState: 'granted' }).location?.lat, 35.7);
+  assert.equal(buildReport({ ...base, fix, locationState: 'granted' }).locationAt, 1000);
+  for (const st of ['off', 'denied', 'unavailable'] as const) {
+    const r = buildReport({ ...base, fix, locationState: st });
+    assert.equal(r.location, null, `no coordinates when ${st}`);
+    assert.equal(r.locationAt, null);
+    assert.equal(r.locationState, st);
+  }
+  assert.equal(buildReport({ ...base }).locationState, 'off');
+});
+
+test('chooseFix: jitter near a boundary keeps the last reported fix; a real move or a minute refreshes it', () => {
+  const at = (lat: number, lng: number, t: number) => ({ lat, lng, accuracyM: 10, at: t });
+  const a = at(35.7, 139.7, 0);
+  assert.equal(chooseFix(null, a, 0), a);
+  assert.equal(chooseFix(a, null, 1000), null);
+  // wobbling across the old grid line (35.70025 / 35.69975) never changes what is reported
+  assert.equal(chooseFix(a, at(35.70026, 139.7, 5000), 5000), a);
+  assert.equal(chooseFix(a, at(35.69974, 139.70002, 9000), 9000), a);
+  const far = at(35.702, 139.7, 10_000); // ~220 m
+  assert.equal(chooseFix(a, far, 10_000), far);
+  const later = at(35.70001, 139.7, 61_000);
+  assert.equal(chooseFix(a, later, 61_000), later, 'refreshes after a minute');
 });

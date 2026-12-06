@@ -768,6 +768,18 @@ export class PostgresStore implements Store {
     return (await this.getSession(current.sessionId))!;
   }
 
+  async markAgentSeen(sessionId: string): Promise<boolean> {
+    const now = Date.now();
+    const res = await this.pool.query(
+      `UPDATE sessions
+          SET data = jsonb_set(data, '{lastAgentSeenAt}', to_jsonb($2::text))
+        WHERE session_id = $1 AND expires_at > $3
+          AND (data->>'lastAgentSeenAt' IS NULL OR (data->>'lastAgentSeenAt')::timestamptz < to_timestamp($4::double precision / 1000))`,
+      [sessionId, new Date(now).toISOString(), now, now - 10_000]
+    );
+    return (res.rowCount ?? 0) > 0;
+  }
+
   async setSessionPresence(sessionId: string, presence: Presence): Promise<void> {
     // Two separate keys under `data`, set with jsonb_set so a concurrent state PATCH
     // (which merges other keys) can never overwrite them, nor they it.

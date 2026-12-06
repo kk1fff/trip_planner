@@ -4,8 +4,10 @@ import { mintVersionToken, verifyVersionToken } from './auth.js';
 import { ConflictError, TodoConflictError, type Precondition, type Store } from './store/index.js';
 import type { EventHub } from './events.js';
 import type { StoredPresence } from './domain/presence.js';
+import { composeUserLocation } from './domain/userLocation.js';
 import { PHONE_GUIDANCE, PHONE_REMINDER, composeNow, composeUserView } from './domain/userContext.js';
 import { buildPhoneDays } from '../shared/phoneModel.js';
+import { computeNowPosition } from '../shared/tripNow.js';
 import {
   ISO_DATE_RE,
   addDaysIso,
@@ -289,6 +291,10 @@ export function createTripPlannerMcpServer(
       }
       const project = await store.getProject(session.projectId);
       if (!project) return { error: 'The project for this session no longer exists.' };
+      // Lets the phone show "agent connected". Throttled in the store; never extends the session.
+      if (await store.markAgentSeen(session.sessionId).catch(() => false)) {
+        void hub.broadcastSessionUpdate(session.projectId, session.sessionId, 'agent:seen');
+      }
       return { mode: 'session', project, session, presence: await store.getSessionPresence(session.sessionId) };
     }
 
@@ -380,7 +386,7 @@ export function createTripPlannerMcpServer(
         '7. Always include accurate `lat` and `lng` coordinates for activity blocks and hotels so map pins and routes render cleanly on Leaflet.',
         '8. Interactive Map Drawings & Viewport Snapshot (`get_map_snapshot`): Users can draw freehand directly on the map (circling preferred areas, marking areas to avoid, or sketching custom routes) as a direct interactive way to collaborate with you geographically. Whenever the user mentions a drawing/sketch/circled area, asks for area-based recommendations, or `get_active_context` reports `mapSnapshot.drawingCount > 0`, call `get_map_snapshot` to download the live map viewport image with their drawings and geo coordinates. You can also proactively invite the user to draw or circle regions on the map using the Draw tool to show you their geographic preferences!',
         '9. Todos (`list_todos`, `create_todo`, `update_todo`, `set_todo_done`, `move_todo`, `delete_todo`): a project-level checklist, optionally linked to one block. Todos are informational (title only) and are NOT part of the project version/history, so they take no `baseVersion`. Instead every change to an existing todo takes that todo\'s own `version` (from `list_todos` or your last write); if someone changed it meanwhile you get code "todo_conflict" with the current todo: re-read and decide again. Todos you add show as "Added by Claude" in the UI, and ones you check off as "Done by Claude". Only add todos the user would want (bookings, reminders); do not turn every block into a todo.',
-        '10. Phone sessions (`get_active_context` returns `userView`, `now` and `guidance`): "what am I looking at / this one" -> `userView` (surface, day, first and last visible item, map viewport; check `stale`) and `activeBlock` / `orderedSelectedNodes` for what they tapped; "where are we / what is next / how long do I have" -> `now`, which the server computes from its own clock in trip time (use it, not your own clock, and quote the trip time with the phone time in brackets when they differ). The user is on a phone and cannot edit there: you may edit, but confirm changes with them first and say what you changed afterwards; every response carries a `reminder` for phone sessions.',
+        '10. Phone sessions (`get_active_context` returns `userView`, `now`, `userLocation` and `guidance`): "what am I looking at / this one" -> `userView` (surface, day, first and last visible item, map viewport; check `stale`) and `activeBlock` / `orderedSelectedNodes` for what they tapped; "where are we / what is next / how long do I have" -> `now` and `userLocation` (check its `source`: `gps` is a measured position the user chose to share, `map` is only where they are looking, `schedule` is where the itinerary says they should be; say which you are using), which the server computes from its own clock in trip time (use it, not your own clock, and quote the trip time with the phone time in brackets when they differ). The user is on a phone and cannot edit there: you may edit, but confirm changes with them first and say what you changed afterwards; every response carries a `reminder` for phone sessions.',
       ].join('\n'),
     }
   );
@@ -553,6 +559,7 @@ export function createTripPlannerMcpServer(
                 guidance: ctx.presence?.presence.device === 'phone' ? PHONE_GUIDANCE : undefined,
                 userView: composeUserView(ctx.presence, days, nowMs),
                 now: composeNow(project, days, nowMs, ctx.presence),
+                userLocation: composeUserLocation(ctx.presence, days, computeNowPosition(days, nowMs, project.homeTimezone), nowMs),
               };
             })()
           : {}),

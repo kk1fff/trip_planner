@@ -101,6 +101,8 @@ export interface SessionState {
   updatedAt: string;
   /** Last time the human user (browser) was active; MCP calls never update this. */
   lastUserSeenAt: string;
+  /** Last time an agent resolved this session over MCP (null if never). Does not extend the session. */
+  lastAgentSeenAt: string | null;
   /** ISO time after which the session is purged. Only browser activity extends it. */
   expiresAt: string;
 }
@@ -210,6 +212,8 @@ export interface AppSnapshot {
    * next write (`If-Match`); the server rejects stale or forged ones.
    */
   versionToken: string;
+  /** Server clock (ms since epoch) when this snapshot was built; lets the phone age server timestamps without trusting its own clock. */
+  serverNow: number;
 }
 
 export interface ResolvedEndpoint {

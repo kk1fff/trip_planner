@@ -1,3 +1,4 @@
+import { haversineKm } from '../../shared/geo.js';
 import type { SheetLevel } from './sheet';
 
 /** What the phone tells the server about itself (see server/domain/presence.ts). */
@@ -19,7 +20,20 @@ export interface PresenceReport {
   clientTime: number;
   timezone: string;
   online: boolean;
-  locationState: 'off';
+  location: { lat: number; lng: number; accuracyM: number | null } | null;
+  /** When the phone took that fix (ms since epoch). */
+  locationAt: number | null;
+  locationState: LocationState;
+}
+
+/** 'off': the user has not turned sharing on. The rest is what the browser said. */
+export type LocationState = 'off' | 'granted' | 'denied' | 'unavailable';
+
+export interface Fix {
+  lat: number;
+  lng: number;
+  accuracyM: number | null;
+  at: number;
 }
 
 export function surfaceForLevel(level: SheetLevel): PresenceSurface {
@@ -51,6 +65,8 @@ export function buildReport(input: {
   online: boolean;
   timezone: string;
   now: number;
+  fix?: Fix | null;
+  locationState?: LocationState;
 }): PresenceReport {
   const surface: PresenceSurface = input.background ? 'background' : surfaceForLevel(input.level);
   return {
@@ -63,16 +79,33 @@ export function buildReport(input: {
     clientTime: input.now,
     timezone: input.timezone,
     online: input.online,
-    locationState: 'off',
+    // Coordinates only travel while sharing works; anything else clears them on the server.
+    location: input.locationState === 'granted' && input.fix ? { lat: input.fix.lat, lng: input.fix.lng, accuracyM: input.fix.accuracyM } : null,
+    locationAt: input.locationState === 'granted' && input.fix ? input.fix.at : null,
+    locationState: input.locationState ?? 'off',
   };
 }
 
 /** Everything but the clock: two reports with the same signature say the same thing. */
 export function signature(r: PresenceReport): string {
   const m = r.map ? `${r.map.center.lat.toFixed(4)},${r.map.center.lng.toFixed(4)},${r.map.zoom}` : '';
-  return [r.surface, r.level, r.dayIndex, r.firstVisible, r.lastVisible, m, r.online, r.locationState].join('|');
+  const loc = r.location ? `${r.location.lat},${r.location.lng}` : '';
+  return [r.surface, r.level, r.dayIndex, r.firstVisible, r.lastVisible, m, r.online, r.locationState, loc].join('|');
 }
 
+export const MOVE_REPORT_M = 50;
+export const FIX_REFRESH_MS = 60_000;
+
+/**
+ * Which position to report: the new fix only once it is more than ~50 m from the last one sent or
+ * a minute has passed; otherwise the last one again (so GPS jitter does not cause reports).
+ */
+export function chooseFix(prev: Fix | null, next: Fix | null, nowMs: number): Fix | null {
+  if (!next) return null;
+  if (!prev) return next;
+  const moved = haversineKm(prev.lat, prev.lng, next.lat, next.lng) * 1000 > MOVE_REPORT_M;
+  return moved || nowMs - prev.at >= FIX_REFRESH_MS ? next : prev;
+}
 export const PRESENCE_MIN_GAP_MS = 1200;
 export const PRESENCE_HEARTBEAT_MS = 60_000;
 export const PRESENCE_SCROLL_DELAY_MS = 1500;

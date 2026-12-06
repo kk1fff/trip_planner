@@ -8,6 +8,8 @@ import { zonedLocalToUtcMs as zl } from '../shared/timezone.js';
 import type { DayHotel, Project, TripBlock } from '../shared/types.js';
 import { normalizePresence, type Presence } from './domain/presence.js';
 import { composeNow, composeUserView } from './domain/userContext.js';
+import { composeUserLocation } from './domain/userLocation.js';
+import { computeNowPosition } from '../shared/tripNow.js';
 import { createTripPlannerMcpServer } from './mcp.js';
 import { openTestDb, startServer } from './testutil.js';
 
@@ -65,7 +67,7 @@ function fixture() {
   } as unknown as Project;
   const mk = (id: string, topic: string, from: string, to: string, date = '2026-04-01'): TripBlock =>
     ({
-      id, projectId: 'p1', kind: 'activity', topic, location: '', address: '', lat: null, lng: null, category: 'activity',
+      id, projectId: 'p1', kind: 'activity', topic, location: '', address: '', lat: 35.7, lng: 139.7, category: 'activity',
       travelMode: 'transit', durationText: '', costEstimate: '', notes: '', places: [], updatedBy: 'user',
       startUtc: zonedLocalToUtcMs(date, from, 'Asia/Tokyo'), endUtc: zonedLocalToUtcMs(date, to, 'Asia/Tokyo'),
     }) as unknown as TripBlock;
@@ -197,3 +199,126 @@ test('HTTP: presence needs a session, validates, rate limits, and a state PATCH 
   }
 });
 
+
+test('composeUserLocation: gps first, then the map the user is looking at, then the schedule; stale fixes fall through', () => {
+  const { project, days } = fixture();
+  const pos = (ms: number) => computeNowPosition(days, ms, project.homeTimezone);
+  const stored = (p: Presence, age = 0) => ({ presence: p, receivedAt: NOW - age * 1000 });
+  const gps = { lat: 35.01, lng: 139.01, accuracyM: 20 };
+
+  const fresh = composeUserLocation(stored(presence({ location: gps, locationAt: NOW - 30_000, locationState: 'granted' })), days, pos(NOW), NOW)!;
+  assert.equal(fresh.source, 'gps');
+  assert.equal(fresh.accuracyM, 20);
+  assert.equal(fresh.ageSeconds, 30);
+
+  const mapP = { map: { center: { lat: 35.5, lng: 139.5 }, zoom: 14, bounds: null }, surface: 'map' as const };
+  const oldFix = presence({ ...mapP, location: gps, locationAt: NOW - 11 * 60_000, locationState: 'granted' });
+  assert.equal(composeUserLocation(stored(oldFix), days, pos(NOW), NOW)!.source, 'map', 'a fix older than 10 min is not trusted');
+  assert.equal(composeUserLocation(stored(presence({ ...mapP, location: gps, locationAt: NOW, locationState: 'denied' })), days, pos(NOW), NOW)!.source, 'map', 'coordinates need granted');
+  assert.equal(composeUserLocation(stored(presence({ ...mapP, surface: 'list' })), days, pos(NOW), NOW)!.source, 'schedule', 'a closed map says nothing');
+  assert.equal(composeUserLocation(stored(presence({ ...mapP }), 600), days, pos(NOW), NOW)!.source, 'schedule', 'an old map view is ignored');
+
+  // clock skew: a phone 1 h behind the server still has a fresh fix
+  const skewed = presence({ clientTime: NOW - 3600_000, location: gps, locationAt: NOW - 3600_000 - 20_000, locationState: 'granted' });
+  const sk = composeUserLocation(stored(skewed), days, pos(NOW), NOW)!;
+  assert.equal(sk.source, 'gps');
+  assert.equal(sk.ageSeconds, 20);
+
+  const sched = composeUserLocation(null, days, pos(NOW), NOW);
+  assert.equal(sched?.source, 'schedule');
+  assert.equal(composeUserLocation(null, days, pos(zonedLocalToUtcMs('2026-05-01', '10:00', 'Asia/Tokyo')), NOW), null, 'outside the trip and no other source');
+});
+
+test('MCP: userLocation from a shared fix; lastAgentSeenAt is throttled and never extends the session', async () => {
+  const db = await openTestDb();
+  try {
+    const project = await db.createProject({ name: 'Tokyo', homeTimezone: 'Asia/Tokyo', dates: ['2026-04-01'] });
+    await db.createBlock({ projectId: project.id, topic: 'Senso-ji', startUtc: NOW + 3600_000, endUtc: NOW + 7200_000, lat: 35.7148, lng: 139.7967 });
+    const sess = await db.createSession(project.id);
+    assert.equal(sess.lastAgentSeenAt, null);
+    const expiresBefore = (await db.getSession(sess.sessionId))!.expiresAt;
+
+    const server = createTripPlannerMcpServer({ sessionId: sess.sessionId }, { store: db.store, hub: db.hub });
+    const client = new Client({ name: 't', version: '1' });
+    const [c, sv] = InMemoryTransport.createLinkedPair();
+    await Promise.all([server.connect(sv), client.connect(c)]);
+    const ctx = async () => JSON.parse(((await client.callTool({ name: 'get_active_context', arguments: {} })) as any).content[0].text);
+
+    await db.store.setSessionPresence(sess.sessionId, presence({ location: { lat: 35.7149, lng: 139.7968, accuracyM: 15 }, locationAt: Date.now() - 5000, locationState: 'granted', clientTime: Date.now() }));
+    const r = await ctx();
+    assert.equal(r.userLocation.source, 'gps');
+    assert.equal(r.userLocation.nearest.title, 'Senso-ji');
+    assert.ok(r.userLocation.nearest.distanceM < 50);
+
+    const seen = (await db.getSession(sess.sessionId))!;
+    assert.ok(seen.lastAgentSeenAt, 'the agent was recorded');
+    assert.equal(seen.expiresAt, expiresBefore, 'an agent never extends the session');
+    await ctx();
+    assert.equal((await db.getSession(sess.sessionId))!.lastAgentSeenAt, seen.lastAgentSeenAt, 'throttled to one write per 10 s');
+    assert.equal(await db.store.markAgentSeen(sess.sessionId), false);
+    await db.sql(`UPDATE sessions SET data = jsonb_set(data, '{lastAgentSeenAt}', to_jsonb($2::text)) WHERE session_id = $1`, [sess.sessionId, new Date(Date.now() - 30_000).toISOString()]);
+    assert.equal(await db.store.markAgentSeen(sess.sessionId), true, 'writes again after the throttle window');
+    await client.close();
+    await server.close();
+  } finally {
+    await db.close();
+  }
+});
+
+test('HTTP: reset mints a new id and kills the old one; coordinates never appear in the browser snapshot', async () => {
+  const srv = await startServer();
+  try {
+    const j = { 'Content-Type': 'application/json' };
+    const p = (await (await fetch(`${srv.base}/api/projects`, { method: 'POST', headers: j, body: '{"name":"P"}' })).json()) as any;
+    const api = `${srv.base}/api/projects/${p.id}`;
+    const boot = await fetch(`${api}/session`, { method: 'POST', headers: j, body: '{}' });
+    const cookie1 = boot.headers.getSetCookie()[0].split(';')[0];
+    const id1 = ((await boot.json()) as any).session.sessionId as string;
+
+    const put = await fetch(`${api}/session/presence`, {
+      method: 'PUT', headers: { ...j, Cookie: cookie1 },
+      body: JSON.stringify({ surface: 'list', locationState: 'granted', location: { lat: 12.3456, lng: 65.4321, accuracyM: 9 } }),
+    });
+    assert.equal(put.status, 200);
+    // an 'off' report clears the coordinates in the database
+    const raw = new pg.Pool({ connectionString: srv.databaseUrl, max: 1 });
+    const stored = async () => (await raw.query("SELECT data->'presence' AS p FROM sessions WHERE session_id = $1", [id1])).rows[0].p;
+    assert.equal((await stored()).location.lat, 12.3456);
+    await new Promise((r) => setTimeout(r, 1100));
+    assert.equal((await fetch(`${api}/session/presence`, { method: 'PUT', headers: { ...j, Cookie: cookie1 }, body: JSON.stringify({ surface: 'list', locationState: 'off' }) })).status, 200);
+    assert.equal((await stored()).location, null);
+    assert.equal((await stored()).locationAt, null);
+    await new Promise((r) => setTimeout(r, 1100));
+    assert.equal((await fetch(`${api}/session/presence`, { method: 'PUT', headers: { ...j, Cookie: cookie1 }, body: JSON.stringify({ surface: 'list', locationState: 'granted', location: { lat: 12.3456, lng: 65.4321, accuracyM: 9 } }) })).status, 200);
+    await raw.end();
+    for (const path of ['/snapshot', '']) {
+      const body = await (await fetch(`${api}${path}`, { headers: { Cookie: cookie1 } })).text();
+      assert.ok(!body.includes('12.3456') && !body.includes('65.4321'), `no coordinates in GET ${path || '/'}`);
+    }
+
+    assert.equal((await fetch(`${api}/session/reset`, { method: 'POST', headers: j, body: '{}' })).status, 401, 'needs a session');
+    const reset = await fetch(`${api}/session/reset`, { method: 'POST', headers: { ...j, Cookie: cookie1 }, body: '{}' });
+    assert.equal(reset.status, 200);
+    const cookie2 = reset.headers.getSetCookie()[0].split(';')[0];
+    const id2 = ((await reset.json()) as any).session.sessionId as string;
+    assert.notEqual(id2, id1);
+    assert.equal((await fetch(`${api}/snapshot`, { headers: { Cookie: cookie1 } })).status, 401, 'the old browser session is gone');
+    assert.equal((await fetch(`${api}/snapshot`, { headers: { Cookie: cookie2 } })).status, 200);
+  } finally {
+    await srv.stop();
+  }
+});
+
+test('composeUserLocation: during a transition the schedule falls back to the stop being left', () => {
+  const { project, days } = fixture();
+  const tr = { id: 't', projectId: 'p1', kind: 'transition', topic: 'Walk', location: '', address: '', lat: null, lng: null, category: 'activity', travelMode: 'walking', durationText: '', costEstimate: '', notes: '', places: [], updatedBy: 'user',
+    startUtc: zonedLocalToUtcMs('2026-04-01', '09:00', 'Asia/Tokyo'), endUtc: zonedLocalToUtcMs('2026-04-01', '12:00', 'Asia/Tokyo') } as unknown as TripBlock;
+  const base = fixture();
+  const withTr = buildPhoneDays(project, [...base.blocks, tr], [] as DayHotel[]);
+  const at = zonedLocalToUtcMs('2026-04-01', '10:30', 'Asia/Tokyo');
+  const loc = composeUserLocation(null, withTr, computeNowPosition(withTr, at, project.homeTimezone), at);
+  assert.equal(loc?.source, 'schedule');
+  assert.ok(loc && Math.abs(loc.lat - 35.7) < 1e-9);
+  assert.match(loc!.note, /travelling/);
+  void days;
+});

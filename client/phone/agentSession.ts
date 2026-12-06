@@ -30,6 +30,14 @@ export function loadCopiedId(projectId: string): string | null {
   }
 }
 
+export function clearCopiedId(projectId: string): void {
+  try {
+    localStorage.removeItem(COPIED_KEY(projectId));
+  } catch {
+    // ignore
+  }
+}
+
 export function saveCopiedId(projectId: string, id: string): void {
   try {
     localStorage.setItem(COPIED_KEY(projectId), id);
