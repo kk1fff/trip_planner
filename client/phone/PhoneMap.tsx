@@ -1,10 +1,14 @@
-import React, { useEffect, useRef } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import L from 'leaflet';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { MapPin, Maximize2, WifiOff } from 'lucide-react';
+import { MapPin, Maximize2, Ruler, WifiOff } from 'lucide-react';
 import type { BlockPlace } from '../../shared/types';
 import { PLACE_ICONS } from '../components/BlockPlaces';
 import { hasCoords, placeNumber } from './placePins';
+import { attachBaseLayer, type BaseLayer } from './baseMap';
+import { attachOneHandZoom } from './oneHandZoom';
+import { lineDistance, pickSpot, type Spot } from './measure';
+import { loadDistanceUnit } from '../distance';
 import type { PhoneNode } from '../../shared/phoneModel.js';
 import type { MapView } from './presence';
 import { CATEGORY_COLOR, TRANSITION_COLOR } from './theme';
@@ -23,6 +27,8 @@ interface Props {
   /** The place the user picked (pin or list row), highlighted and centred. */
   focusedPlaceId?: string | null;
   onPlacePick?: (id: string) => void;
+  /** Where the user is (only when they share their location). */
+  youPos?: { lat: number; lng: number } | null;
   /** The visible area changed (after panning/zooming settled). */
   onViewChange?: (v: MapView) => void;
 }
@@ -43,10 +49,17 @@ function pinHtml(label: string, color: string, selected: boolean): string {
  * with no drawing, travel-mode or snapshot-upload chrome. Offline it simply has no tiles: pins and
  * route lines still draw from the saved coordinates.
  */
-export const PhoneMap: React.FC<Props> = ({ dayNodes, selected, offline, onSelect, onViewChange, places = [], showPlaces = true, onTogglePlaces, focusedPlaceId = null, onPlacePick }) => {
+export const PhoneMap: React.FC<Props> = ({ dayNodes, selected, offline, onSelect, onViewChange, places = [], showPlaces = true, onTogglePlaces, focusedPlaceId = null, onPlacePick, youPos = null }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<L.Map | null>(null);
-  const tileRef = useRef<L.TileLayer | null>(null);
+  const baseRef = useRef<BaseLayer | null>(null);
+  const measureLayerRef = useRef<L.LayerGroup | null>(null);
+  const [measureOn, setMeasureOn] = useState(false);
+  const [picks, setPicks] = useState<Spot[]>([]);
+  const measureOnRef = useRef(false);
+  measureOnRef.current = measureOn;
+  const pickRef = useRef<(s: Spot) => void>(() => {});
+  pickRef.current = (sp) => setPicks((cur) => pickSpot(cur, sp));
   const layerRef = useRef<L.LayerGroup | null>(null);
   const onSelectRef = useRef(onSelect);
   onSelectRef.current = onSelect;
@@ -59,10 +72,12 @@ export const PhoneMap: React.FC<Props> = ({ dayNodes, selected, offline, onSelec
   useEffect(() => {
     const el = containerRef.current;
     if (!el) return;
-    const map = L.map(el, { center: [35.6812, 139.7671], zoom: 12, zoomControl: false, attributionControl: false });
+    const map = L.map(el, { center: [35.6812, 139.7671], zoom: 12, zoomControl: false, attributionControl: false, zoomSnap: 0, doubleClickZoom: false });
+    const detachZoom = attachOneHandZoom(map);
     mapRef.current = map;
     layerRef.current = L.layerGroup().addTo(map);
     placesLayerRef.current = L.layerGroup().addTo(map);
+    measureLayerRef.current = L.layerGroup().addTo(map);
     const report = () => {
       const c = map.getCenter();
       const b = map.getBounds();
@@ -76,25 +91,27 @@ export const PhoneMap: React.FC<Props> = ({ dayNodes, selected, offline, onSelec
     const ro = new ResizeObserver(() => map.invalidateSize({ animate: false }));
     ro.observe(el);
     return () => {
+      detachZoom();
       ro.disconnect();
       map.remove();
       mapRef.current = null;
       layerRef.current = null;
       placesLayerRef.current = null;
-      tileRef.current = null;
+      measureLayerRef.current = null;
+      baseRef.current?.remove();
+      baseRef.current = null;
     };
   }, []);
 
+  // The base map: the desktop's vector style (OSM raster as its fallback); none offline.
   useEffect(() => {
     const map = mapRef.current;
     if (!map) return;
     if (offline) {
-      if (tileRef.current) {
-        map.removeLayer(tileRef.current);
-        tileRef.current = null;
-      }
-    } else if (!tileRef.current) {
-      tileRef.current = L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 19, crossOrigin: 'anonymous' }).addTo(map);
+      baseRef.current?.remove();
+      baseRef.current = null;
+    } else if (!baseRef.current) {
+      baseRef.current = attachBaseLayer(map);
     }
   }, [offline]);
 
@@ -143,7 +160,7 @@ export const PhoneMap: React.FC<Props> = ({ dayNodes, selected, offline, onSelec
         keyboard: true,
         zIndexOffset: isSel ? 1000 : 0,
       });
-      marker.on('click', () => onSelectRef.current(n.key));
+      marker.on('click', () => (measureOnRef.current ? pickRef.current({ id: n.key, lat: n.lat as number, lng: n.lng as number }) : onSelectRef.current(n.key)));
       marker.addTo(group);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -175,7 +192,7 @@ export const PhoneMap: React.FC<Props> = ({ dayNodes, selected, offline, onSelec
       const label = document.createElement('span');
       label.textContent = `${num}. ${pl.title || 'Untitled place'}`;
       marker.bindTooltip(label, { direction: 'top', offset: [0, -14] });
-      marker.on('click', () => onPickRef.current?.(pl.id));
+      marker.on('click', () => (measureOnRef.current ? pickRef.current({ id: `place:${pl.id}`, lat: pl.lat, lng: pl.lng }) : onPickRef.current?.(pl.id)));
       marker.addTo(group);
       placeMarkers.current.set(pl.id, marker);
     }
@@ -231,16 +248,68 @@ export const PhoneMap: React.FC<Props> = ({ dayNodes, selected, offline, onSelec
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [focusedPlaceId]);
 
+  // Straight lines only: between the two tapped pins, or from you to the selected item. Never routes or times.
+  const unit = useRef(loadDistanceUnit()).current;
+  const selLat = selected && hasPos(selected) ? selected.lat : null;
+  const selLng = selected && hasPos(selected) ? selected.lng : null;
+  useEffect(() => {
+    const g = measureLayerRef.current;
+    if (!g) return;
+    g.clearLayers();
+    const chip = (a: { lat: number; lng: number }, b: { lat: number; lng: number }) => {
+      L.polyline([[a.lat, a.lng], [b.lat, b.lng]], { color: '#ffffff', weight: 8, opacity: 0.9, interactive: false }).addTo(g);
+      L.polyline([[a.lat, a.lng], [b.lat, b.lng]], { color: '#0f172a', weight: 3.5, dashArray: '6 6', interactive: false }).addTo(g);
+      const text = lineDistance(a, b, unit); // generated numbers and units: never user text
+      L.marker([(a.lat + b.lat) / 2, (a.lng + b.lng) / 2], {
+        interactive: false,
+        keyboard: false,
+        icon: L.divIcon({ className: 'phone-dist-icon', html: `<div class="phone-dist-chip" data-testid="phone-dist-chip">${text}<small>straight line</small></div>`, iconSize: [0, 0] }),
+        zIndexOffset: 900,
+      }).addTo(g);
+    };
+    if (measureOn) {
+      for (const sp of picks) L.circleMarker([sp.lat, sp.lng], { radius: 17, color: '#0f172a', weight: 3, fillOpacity: 0, interactive: false }).addTo(g);
+      if (picks.length === 2) chip(picks[0], picks[1]);
+    } else if (youPos && selLat !== null && selLng !== null) {
+      L.circleMarker([youPos.lat, youPos.lng], { radius: 8, color: '#ffffff', weight: 3, fillColor: '#2563eb', fillOpacity: 1, interactive: false }).addTo(g);
+      chip(youPos, { lat: selLat, lng: selLng });
+    }
+  }, [measureOn, picks, youPos?.lat, youPos?.lng, selLat, selLng, unit]);
+
+  const toggleMeasure = () => {
+    setMeasureOn((on) => !on);
+    setPicks([]);
+  };
+  const measureTop = places.length > 0 && onTogglePlaces ? 52 : 8;
+
   return (
     <div className="absolute inset-0 bg-slate-200" data-testid="phone-map">
       <div ref={containerRef} className="absolute inset-0" data-testid="phone-map-canvas" />
       {offline && (
         <span
           data-testid="phone-map-offline-note"
-          className={`absolute left-2 ${places.length > 0 ? 'top-[52px]' : 'top-2'} z-[500] inline-flex items-center gap-1 rounded-lg border border-amber-200 bg-white/95 px-2 py-1 text-[11px] text-amber-700`}
+          style={{ top: measureTop + 44 }}
+          className={`absolute left-2 z-[500] inline-flex items-center gap-1 rounded-lg border border-amber-200 bg-white/95 px-2 py-1 text-[11px] text-amber-700`}
         >
           <WifiOff className="w-3 h-3" />
           Map tiles unavailable offline · pins &amp; route only
+        </span>
+      )}
+      <button
+        type="button"
+        data-testid="phone-measure-toggle"
+        aria-pressed={measureOn}
+        aria-label={measureOn ? 'Stop measuring' : 'Measure a straight-line distance between two pins'}
+        onClick={toggleMeasure}
+        style={{ top: measureTop }}
+        className={`absolute left-2 z-[500] inline-flex h-10 items-center gap-1.5 rounded-xl border pl-2 pr-3 text-[12.5px] font-semibold cursor-pointer ${measureOn ? 'border-slate-900 bg-slate-900 text-white' : 'border-slate-300 bg-white/95 text-slate-700'}`}
+      >
+        <Ruler className="w-4 h-4" />
+        {measureOn ? (picks.length === 2 ? 'Done' : `Measuring · ${picks.length}/2`) : 'Measure'}
+      </button>
+      {measureOn && picks.length < 2 && (
+        <span data-testid="phone-measure-hint" className="absolute bottom-14 left-2 z-[500] rounded-lg bg-slate-900/90 px-2.5 py-1.5 text-[12px] text-white">
+          {picks.length === 0 ? 'Tap a pin to start' : 'Tap a second pin'}
         </span>
       )}
       {places.length > 0 && onTogglePlaces && (
@@ -267,7 +336,7 @@ export const PhoneMap: React.FC<Props> = ({ dayNodes, selected, offline, onSelec
         <Maximize2 className="w-4 h-4" />
       </button>
       {!offline && (
-        <span className="absolute left-1.5 bottom-1 z-[500] rounded bg-white/70 px-1 text-[9px] text-slate-500">© OpenStreetMap</span>
+        <span className="absolute left-1.5 bottom-1 z-[500] rounded bg-white/70 px-1 text-[9px] text-slate-500">© OpenStreetMap · OpenFreeMap</span>
       )}
     </div>
   );

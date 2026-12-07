@@ -122,6 +122,7 @@ export function PhoneApp({ projectId }: { projectId: string }) {
   // Age of the last agent visit when the snapshot arrived (server clock), and when it arrived (ours).
   const [agentSeen, setAgentSeen] = useState<{ ageMs: number; at: number } | null>(null);
   const loc = useLocationSharing(projectId);
+  const youPos = useMemo(() => (loc.fix ? { lat: loc.fix.lat, lng: loc.fix.lng } : null), [loc.fix?.lat, loc.fix?.lng]);
   const [focus, setFocus] = useState<AgentFocus | null>(null);
   const [changed, setChanged] = useState<ChangedMap>(() => loadChanged(projectId));
   const [toast, setToast] = useState<{ text: string; n: number } | null>(null);
@@ -775,6 +776,7 @@ export function PhoneApp({ projectId }: { projectId: string }) {
         onStep={onStep}
         onSelectKey={(key) => dispatch({ type: 'select', key })}
         onMapView={setMapView}
+        youPos={youPos}
       />
 
       {agentOpen && (

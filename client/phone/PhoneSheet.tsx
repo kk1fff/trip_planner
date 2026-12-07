@@ -2,6 +2,8 @@ import React, { useEffect, useRef, useState } from 'react';
 import { Check, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, ExternalLink, MapPin, Navigation, X } from 'lucide-react';
 import type { Todo } from '../../shared/types';
 import { PLACE_ICONS } from '../components/BlockPlaces';
+import { lineDistance } from './measure';
+import { loadDistanceUnit } from '../distance';
 import { hasCoords, loadShowPlaces, placesForNode, saveShowPlaces } from './placePins';
 import { directionsUrl, placeUrl } from './gmaps';
 import type { PhoneNode } from '../../shared/phoneModel.js';
@@ -80,10 +82,12 @@ export function MapsLink({ link, className = '' }: { link: { href: string; label
 }
 
 /** Read-only details of one node: where, notes, places, todos. */
-export const PhoneDetails: React.FC<{ node: PhoneNode; todos: Todo[]; focusedPlaceId?: string | null; onPlaceTap?: (id: string) => void }> = ({ node, todos, focusedPlaceId = null, onPlaceTap }) => {
+export const PhoneDetails: React.FC<{ node: PhoneNode; todos: Todo[]; focusedPlaceId?: string | null; onPlaceTap?: (id: string) => void; youPos?: { lat: number; lng: number } | null }> = ({ node, todos, focusedPlaceId = null, onPlaceTap, youPos = null }) => {
   const link = nodeMapsLink(node);
   const b = node.block;
   const h = node.hotel;
+  const src = b ?? h;
+  const target = src && typeof src.lat === 'number' && typeof src.lng === 'number' ? { lat: src.lat, lng: src.lng } : null;
   const myTodos = b ? todos.filter((t) => t.blockId === b.id) : [];
   return (
     <div data-testid="phone-details-content">
@@ -116,6 +120,12 @@ export const PhoneDetails: React.FC<{ node: PhoneNode; todos: Todo[]; focusedPla
           {b?.location && <KV k="Place">{b.location}</KV>}
           {(b?.address || h?.address) && <KV k="Address">{b?.address || h?.address}</KV>}
           {h?.location && h.location !== h.name && <KV k="Place">{h.location}</KV>}
+          {youPos && target && (
+            <KV k="From you">
+              <span data-testid="phone-from-you">{lineDistance(youPos, target, loadDistanceUnit())}</span>{' '}
+              <small className="text-slate-500">straight line</small>
+            </KV>
+          )}
           {link && <KV k="Map"><MapsLink link={link} /></KV>}
         </Section>
       )}
@@ -206,9 +216,11 @@ interface Props {
   dispatch: (a: SheetAction) => void;
   onStep: (dir: -1 | 1) => void;
   onSelectKey: (key: string) => void;
+  /** Where the user is, when they share their location. */
+  youPos?: { lat: number; lng: number } | null;
 }
 
-export const PhoneSheet: React.FC<Props> = ({ level, node, dayNodes, hasPrev, hasNext, offline, onMapView, todos, dispatch, onStep, onSelectKey }) => {
+export const PhoneSheet: React.FC<Props> = ({ level, node, dayNodes, hasPrev, hasNext, offline, onMapView, todos, dispatch, onStep, onSelectKey, youPos = null }) => {
   const y0 = useRef<number | null>(null);
   const detailsRef = useRef<HTMLDivElement | null>(null);
   const [showPlaces, setShowPlaces] = useState<boolean>(() => loadShowPlaces());
@@ -387,6 +399,7 @@ export const PhoneSheet: React.FC<Props> = ({ level, node, dayNodes, hasPrev, ha
                   onTogglePlaces={togglePlaces}
                   focusedPlaceId={focusedPlaceId}
                   onPlacePick={pickPlace}
+                  youPos={youPos}
                 />
                 {link && (
                   <a
@@ -421,7 +434,7 @@ export const PhoneSheet: React.FC<Props> = ({ level, node, dayNodes, hasPrev, ha
 
           {level === 3 && (
             <div ref={detailsRef} data-testid="phone-details" className="min-h-0 flex-1 overflow-y-auto bg-white px-3.5" style={{ overscrollBehavior: 'contain' }}>
-              <PhoneDetails node={node} todos={todos} focusedPlaceId={showPlaces ? focusedPlaceId : null} onPlaceTap={tapPlaceRow} />
+              <PhoneDetails node={node} todos={todos} focusedPlaceId={showPlaces ? focusedPlaceId : null} onPlaceTap={tapPlaceRow} youPos={youPos} />
             </div>
           )}
         </>
