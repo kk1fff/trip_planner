@@ -435,3 +435,40 @@ test('mergeChanged: adds, expires after a day, forgets items that no longer exis
   assert.deepEqual(Object.keys(m).sort(), ['blk:keep', 'blk:new']);
   assert.equal(m['blk:new'], now);
 });
+
+import { hasCoords, loadShowPlaces, placeNumber, placesForNode, saveShowPlaces } from './phone/placePins.js';
+
+test('placesForNode: only a single activity has places to draw', () => {
+  const places = [
+    { id: 'p1', type: 'sight' as const, title: 'Gate', address: '', lat: 35.7, lng: 139.8 },
+    { id: 'p2', type: 'shop' as const, title: 'Stall', address: '', lat: null, lng: null },
+  ];
+  const act = blk('a', TOKYO, '2026-04-01', '10:00', '11:00', { places });
+  const days = buildPhoneDays(project(TOKYO, ['2026-04-01']), [act, blk('b', TOKYO, '2026-04-01', '12:00', '13:00', { places })], [hotel('h', 'start', '2026-04-01', TOKYO, '08:00')]);
+  const nodes = days[0].nodes;
+  const a = nodes.find((n) => n.key === 'blk:a')!;
+  assert.deepEqual(placesForNode(a), places);
+  assert.deepEqual(placesForNode(null), []);
+  assert.deepEqual(placesForNode(nodes.find((n) => n.kind === 'transition')!), []);
+  assert.deepEqual(placesForNode(nodes.find((n) => n.kind === 'hotel-start')!), []);
+});
+
+test('place pins: coordinates check, numbering in block order, remembered toggle', () => {
+  const ok = { id: 'p1', type: 'cafe' as const, title: 'x', address: '', lat: 1, lng: 2 };
+  assert.equal(hasCoords(ok), true);
+  assert.equal(hasCoords({ ...ok, lat: null }), false);
+  assert.equal(hasCoords({ ...ok, lng: Number.NaN }), false);
+  assert.equal(placeNumber([ok, { ...ok, id: 'p2' }], 'p2'), 2);
+  assert.equal(placeNumber([ok], 'nope'), 0);
+
+  const mem = new Map<string, string>();
+  const kv = { getItem: (k: string) => mem.get(k) ?? null, setItem: (k: string, v: string) => void mem.set(k, v) };
+  assert.equal(loadShowPlaces(kv), true, 'on by default');
+  saveShowPlaces(false, kv);
+  assert.equal(loadShowPlaces(kv), false);
+  saveShowPlaces(true, kv);
+  assert.equal(loadShowPlaces(kv), true);
+  const broken = { getItem: () => { throw new Error('denied'); }, setItem: () => { throw new Error('denied'); } };
+  assert.equal(loadShowPlaces(broken), true);
+  assert.doesNotThrow(() => saveShowPlaces(false, broken));
+});

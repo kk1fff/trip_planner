@@ -1,0 +1,185 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>TripCanvas – Phone map: places to visit (UI mock)</title>
+<!--
+  UI mock only. Shows how the "places to visit" of the selected activity (the amber squares the desktop map draws)
+  would appear on the phone map. Pick a scene on the left; tap pins and rows in the phone.
+  Desktop rules reused: places show only when exactly ONE activity block is selected; amber rounded squares with a
+  type icon, numbered in the block's order; transitions / day overview show none.
+-->
+<style>
+  :root{--s50:#f8fafc;--s100:#f1f5f9;--s200:#e2e8f0;--s300:#cbd5e1;--s400:#94a3b8;--s500:#64748b;--s600:#475569;--s700:#334155;--s900:#0f172a;
+    --b50:#eff6ff;--b600:#2563eb;--e500:#10b981;--a50:#fffbeb;--a100:#fef3c7;--a500:#f59e0b;--a600:#d97706;--a700:#b45309}
+  *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+  html,body{height:100%;margin:0}
+  body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Inter,sans-serif;font-size:13px;color:var(--s900);background:#0b1220;display:flex;gap:32px;align-items:center;justify-content:center;padding:20px}
+  button{font:inherit;color:inherit;cursor:pointer}
+  .ic{width:14px;height:14px;stroke:currentColor;fill:none;stroke-width:2;stroke-linecap:round;stroke-linejoin:round;flex-shrink:0}
+
+  #notes{width:360px;max-height:calc(100vh - 40px);overflow-y:auto;color:#cbd5e1;font-size:12.5px;line-height:1.5}
+  #notes h1{font-size:16px;margin:0 0 4px;color:#fff}
+  #notes p{margin:0 0 10px;color:#94a3b8}
+  #notes .grp{margin:14px 0 6px;font-size:10.5px;letter-spacing:.08em;text-transform:uppercase;color:#64748b;font-weight:700}
+  #notes .st{display:flex;flex-direction:column;gap:6px}
+  #notes .st button{text-align:left;background:#1e293b;border:1px solid #334155;color:#cbd5e1;border-radius:8px;padding:7px 10px;font-size:12px}
+  #notes .st button.on{background:#fff;color:var(--s900);border-color:#fff}
+  #notes ul{margin:0;padding-left:16px}#notes li{margin-bottom:5px}#notes b{color:#fff}
+  #notes .q{background:#1e293b;border:1px solid #334155;border-radius:8px;padding:8px 10px;margin-bottom:6px}
+
+  .phone{position:relative;width:390px;height:780px;border-radius:38px;background:#fff;border:10px solid #1e293b;overflow:hidden;box-shadow:0 20px 60px rgba(0,0,0,.5)}
+  .top{position:absolute;left:0;right:0;top:0;height:56px;display:flex;align-items:center;gap:8px;padding:0 10px;background:#fff;border-bottom:1px solid var(--s200);z-index:30}
+  .top .name{font-weight:700;font-size:14px;flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .top small{display:block;font-weight:400;color:var(--s500);font-size:11px}
+  .pill{border:1px solid var(--s300);border-radius:10px;padding:6px 10px;background:#fff;font-size:12px;display:inline-flex;gap:5px;align-items:center}
+  .pill.blue{background:var(--b50);border-color:#93c5fd;color:var(--b600);font-weight:600}
+
+  /* map */
+  .map{position:absolute;left:0;right:0;top:56px;bottom:0;background:#e9eef3;overflow:hidden}
+  .map svg.base{position:absolute;inset:0;width:100%;height:100%}
+  .pin{position:absolute;transform:translate(-50%,-50%);border-radius:9999px;color:#fff;font:700 11px system-ui;display:grid;place-items:center;border:3px solid #fff;box-shadow:0 1px 4px rgba(0,0,0,.4);width:22px;height:22px;padding:0}
+  .pin.sel{width:30px;height:30px;font-size:13px;border-color:var(--e500);box-shadow:0 0 0 4px rgba(16,185,129,.35),0 1px 4px rgba(0,0,0,.4);z-index:5}
+  .pl{position:absolute;transform:translate(-50%,-50%);width:22px;height:22px;border-radius:7px;background:var(--a500);color:#fff;display:grid;place-items:center;border:2px solid #fff;box-shadow:0 1px 4px rgba(0,0,0,.3);opacity:.92;padding:0;z-index:3}
+  .pl .n{position:absolute;right:-7px;top:-8px;min-width:15px;height:15px;border-radius:8px;background:var(--s900);color:#fff;font:700 9px system-ui;display:grid;place-items:center;border:1.5px solid #fff;padding:0 2px}
+  .pl.hot{width:32px;height:32px;border-radius:10px;background:var(--a600);opacity:1;box-shadow:0 0 0 4px rgba(245,158,11,.35),0 2px 8px rgba(0,0,0,.4);z-index:6}
+  .pl.hot .ic{width:17px;height:17px}
+  .callout{position:absolute;transform:translate(-50%,-100%);margin-top:-24px;background:#fff;border:1px solid var(--s300);border-radius:10px;padding:6px 9px;font-size:12px;box-shadow:0 4px 14px rgba(0,0,0,.25);z-index:9;white-space:nowrap;max-width:230px}
+  .callout b{display:block}.callout small{color:var(--s500);font-size:11px}
+  .callout::after{content:"";position:absolute;left:50%;bottom:-6px;width:10px;height:10px;background:#fff;border-right:1px solid var(--s300);border-bottom:1px solid var(--s300);transform:translateX(-50%) rotate(45deg)}
+  .fab{position:absolute;right:8px;top:8px;width:40px;height:40px;border-radius:12px;border:1px solid var(--s300);background:rgba(255,255,255,.95);display:grid;place-items:center;z-index:12}
+  .layer{position:absolute;left:8px;top:8px;z-index:12;display:inline-flex;align-items:center;gap:6px;height:40px;padding:0 12px 0 8px;border-radius:12px;border:1px solid var(--s300);background:rgba(255,255,255,.95);font-size:12.5px;font-weight:600;color:var(--s700)}
+  .layer .sw{width:20px;height:20px;border-radius:6px;background:var(--a500);color:#fff;display:grid;place-items:center}
+  .layer.off{color:var(--s500)}.layer.off .sw{background:var(--s300)}
+  .layer .c{font-weight:700;color:var(--a700)}.layer.off .c{color:var(--s500)}
+  .attr{position:absolute;left:6px;bottom:4px;font-size:9px;color:var(--s500);background:rgba(255,255,255,.7);padding:0 4px;border-radius:3px;z-index:2}
+
+  /* sheet (level 1 = peek of details) */
+  .sheet{position:absolute;left:0;right:0;bottom:0;height:300px;background:#fff;border-radius:18px 18px 0 0;box-shadow:0 -4px 18px rgba(0,0,0,.18);z-index:20;display:flex;flex-direction:column}
+  .grab{width:44px;height:5px;border-radius:3px;background:var(--s300);margin:7px auto 4px}
+  .hdr{display:flex;align-items:center;gap:6px;padding:4px 10px 8px}
+  .hdr .nav{width:36px;height:36px;border-radius:10px;border:1px solid var(--s300);background:#fff;display:grid;place-items:center}
+  .hdr .t{flex:1;min-width:0}.hdr .t b{display:block;font-size:13.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.hdr .t small{color:var(--s500);font-size:11.5px}
+  .body{overflow-y:auto;padding:0 12px 14px;flex:1}
+  .sec{font-size:10.5px;letter-spacing:.08em;text-transform:uppercase;color:var(--s500);font-weight:700;margin:6px 0}
+  .row{display:flex;gap:9px;align-items:center;padding:8px 6px;border-radius:10px;border:1px solid transparent;width:100%;background:none;text-align:left}
+  .row + .row{border-top-color:var(--s100)}
+  .row.hot{background:var(--a50);border-color:#fcd34d}
+  .row .b{width:30px;height:30px;border-radius:9px;background:var(--a100);color:var(--a700);display:grid;place-items:center;position:relative;flex-shrink:0}
+  .row .b i{position:absolute;right:-5px;top:-6px;min-width:15px;height:15px;border-radius:8px;background:var(--s900);color:#fff;font:700 9px system-ui;display:grid;place-items:center;border:1.5px solid #fff;font-style:normal;padding:0 2px}
+  .row .tx{flex:1;min-width:0}.row .tx b{display:block;font-size:13px}.row .tx small{color:var(--s500);font-size:11.5px}
+  .row .go{width:36px;height:36px;display:grid;place-items:center;color:var(--b600)}
+  .hint{font-size:11.5px;color:var(--s500);padding:2px 6px 8px}
+  .none{color:var(--s500);font-size:12.5px;padding:6px}
+</style>
+</head>
+<body>
+
+<div id="notes">
+  <h1>Phone map: places to visit</h1>
+  <p><i>(Names are shown in English here only because the mock renderer has no CJK font; the app uses your real titles.)</i> Today the phone map draws one pin per stop. The desktop also draws the <b>places</b> of the selected activity (amber squares). This mock brings those to the phone.</p>
+
+  <div class="grp">Scene</div>
+  <div class="st" id="scenes"></div>
+
+  <div class="grp">What changes</div>
+  <ul>
+    <li><b>Amber rounded squares</b> with the place-type icon, numbered 1…n in the block's order. Same colour/shape as desktop, so the two feel like one product.</li>
+    <li><b>Only when one activity is selected</b> (desktop rule): not for transitions, hotels, or the day overview.</li>
+    <li><b>Tap a pin</b> → name callout + the matching row in the sheet highlights. <b>Tap a row</b> → the pin enlarges and the map pans to it. Same hover link the desktop has, made tap-based.</li>
+    <li><b>Places toggle</b> (top-left of the map, shown only when the block has places) so the map can be decluttered. Default on, remembered per phone.</li>
+    <li><b>Fit button</b> and the auto-zoom on selecting a block now include the places, so they are never off-screen.</li>
+    <li>Works <b>offline</b>: places live in the saved copy, so pins draw without tiles like the stop pins do.</li>
+    <li>Places without coordinates are listed in the sheet but have no pin (a small "no pin" note on the row).</li>
+  </ul>
+
+  <div class="grp">Decided</div>
+  <div class="q"><b>Day overview:</b> never shows places (only a single selected activity does).</div>
+  <div class="q"><b>Row tap:</b> the sheet drops to the peek level so the pin stays visible, and the map pans to it.</div>
+  <div class="q"><b>Agent point_at:</b> stops only for now.</div>
+</div>
+
+<div class="phone" id="phone">
+  <div class="top">
+    <div class="name">Tokyo Trip Plan (Dec 5–12)<small>● Saved · synced 08:18</small></div>
+    <span class="pill">View</span><span class="pill blue">Agent</span>
+  </div>
+  <div class="map" id="map"></div>
+  <div class="sheet" id="sheet"></div>
+</div>
+
+<script>
+const ICONS={
+  sight:'<svg class="ic" viewBox="0 0 24 24"><path d="M3 22h18M6 18V11M10 18V11M14 18V11M18 18V11M12 2 3 8h18z"/></svg>',
+  restaurant:'<svg class="ic" viewBox="0 0 24 24"><path d="M3 2v7a3 3 0 0 0 3 3v10M9 2v7M6 2v7M17 22V2c-2 1-4 4-4 8s2 5 4 5"/></svg>',
+  shop:'<svg class="ic" viewBox="0 0 24 24"><path d="M6 2 3 6v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V6l-3-4zM3 6h18M16 10a4 4 0 0 1-8 0"/></svg>',
+  cafe:'<svg class="ic" viewBox="0 0 24 24"><path d="M17 8h1a4 4 0 0 1 0 8h-1M3 8h14v9a4 4 0 0 1-4 4H7a4 4 0 0 1-4-4zM6 2v3M10 2v3M14 2v3"/></svg>',
+  pin:'<svg class="ic" viewBox="0 0 24 24"><path d="M20 10c0 6-8 12-8 12S4 16 4 10a8 8 0 0 1 16 0z"/><circle cx="12" cy="10" r="3"/></svg>'
+};
+const EXT='<svg class="ic" viewBox="0 0 24 24"><path d="M15 3h6v6M10 14 21 3M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/></svg>';
+// positions are % of the map box
+const stops=[
+ {k:'a',n:'1',c:'#f59e0b',x:66,y:10,t:'Conrad Tokyo breakfast'},
+ {k:'b',n:'2',c:'#3b82f6',x:44,y:34,t:'Senso-ji, Imado Shrine & Asakusa lunch',sel:true},
+ {k:'c',n:'3',c:'#8b5cf6',x:90,y:70,t:'Skytree & Sumida Aquarium'}
+];
+const places=[
+ {id:1,type:'sight',x:24,y:47,t:'Kaminarimon',a:'2-3-1 Asakusa'},
+ {id:2,type:'restaurant',x:33,y:42,t:'Kimuraya ningyo-yaki',a:'Nakamise-dori'},
+ {id:3,type:'sight',x:48,y:24,t:'Senso-ji Hall & Pagoda',a:'2-3-1 Asakusa'},
+ {id:4,type:'sight',x:60,y:17,t:'Imado Shrine (lucky cat)',a:'1-5-22 Imado'},
+ {id:5,type:'restaurant',x:50,y:50,t:'Asakusa menchi-katsu',a:'Asakusa',noPin:true}
+];
+const scenes={
+ places:{label:'A · One activity selected (default)',places:true,sel:'b'},
+ off:{label:'B · Same, Places toggle off',places:true,sel:'b',off:true},
+ trans:{label:'C · A transition selected (no places)',places:false,sel:null,trans:true},
+ day:{label:'D · Day overview, nothing selected',places:false,sel:null}
+};
+let scene='places',hot=null;
+
+function draw(){
+  const S=scenes[scene],map=document.getElementById('map');
+  const showPl=S.places&&!S.off;
+  let h=`<svg class="base" viewBox="0 0 100 100" preserveAspectRatio="none">
+   <rect width="100" height="100" fill="#eaeff3"/>
+   <path d="M70 0 C75 25 88 45 100 52 L100 70 C82 62 66 40 58 0Z" fill="#bcd7ea"/>
+   <g fill="#dfe6ec">${[[4,6],[16,8],[28,6],[6,24],[20,28],[34,22],[8,44],[24,46],[38,38],[12,64],[28,70],[44,74],[52,52],[60,66],[70,80],[8,86],[24,90],[54,90]].map(([x,y])=>`<rect x="${x}" y="${y}" width="11" height="${9+((x*y)%5)}" rx=".8"/>`).join('')}</g>
+   <path d="M0 38H60M0 80H100M22 0V100M48 0V100" stroke="#fff" stroke-width="1.4" fill="none"/>
+   <path d="M0 18 L40 38 L66 50" stroke="#f7c9a8" stroke-width="1.6" fill="none"/>
+   <path d="M66 10 L44 34 L90 70" stroke="#94a3b8" stroke-width=".7" stroke-dasharray=".3 1.6" stroke-linecap="round" fill="none"/>
+  </svg>`;
+  if(S.trans) h+=`<svg class="base" viewBox="0 0 100 100" preserveAspectRatio="none"><path d="M66 10 L44 34" stroke="#10b981" stroke-width="1.1" stroke-linecap="round" fill="none"/></svg>`;
+  stops.forEach(s=>{h+=`<button class="pin ${s.sel&&S.sel==='b'?'sel':''}" style="left:${s.x}%;top:${s.y}%;background:${s.c}" aria-label="${s.t}">${s.n}</button>`});
+  if(showPl){
+    places.filter(p=>!p.noPin).forEach(p=>{
+      h+=`<button class="pl ${hot===p.id?'hot':''}" data-p="${p.id}" style="left:${p.x}%;top:${p.y}%" aria-label="${p.t}">${ICONS[p.type]}<span class="n">${p.id}</span></button>`});
+    const hp=places.find(p=>p.id===hot&&!p.noPin);
+    if(hp) h+=`<div class="callout" style="left:${hp.x}%;top:${hp.y}%"><b>${hp.id}. ${hp.t}</b><small>${hp.type} · ${hp.a}</small></div>`;
+  }
+  if(S.places) h+=`<button class="layer ${S.off?'off':''}" id="tg"><span class="sw">${ICONS.pin}</span>Places <span class="c">${places.length}</span></button>`;
+  h+=`<button class="fab" aria-label="Fit"><svg class="ic" viewBox="0 0 24 24" style="width:18px;height:18px"><path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/></svg></button><span class="attr">© OpenStreetMap</span>`;
+  map.innerHTML=h;
+  map.querySelectorAll('.pl').forEach(b=>b.onclick=()=>{hot=hot===+b.dataset.p?null:+b.dataset.p;draw();sheet()});
+  const tg=document.getElementById('tg'); if(tg) tg.onclick=()=>{S.off=!S.off;if(S.off)hot=null;draw();sheet()};
+}
+function sheet(){
+  const S=scenes[scene],el=document.getElementById('sheet');
+  let head,body='';
+  if(S.trans){head=['Convenience store → Conrad Tokyo','Day 1 · 20:45–21:00 · 15m'];body=`<div class="sec">Directions</div><div class="none">Walk 4 min.</div>`}
+  else if(!S.sel){head=['Day 2 overview','3 stops · tap one to see details'];body=`<div class="none">No place pins here: pick a stop to see its places.</div>`}
+  else{
+    head=['Senso-ji, Imado Shrine & Asakusa lunch','Day 2 · 09:15–12:15 · 3h'];
+    body=`<div class="sec">Places to visit here (${places.length})</div>`+(S.off?`<div class="hint">Places hidden on the map · use the Places button to show them.</div>`:`<div class="hint">Tap a place to find it on the map.</div>`)+
+    places.map(p=>`<button class="row ${hot===p.id?'hot':''}" data-r="${p.id}"><span class="b">${ICONS[p.type]}<i>${p.id}</i></span><span class="tx"><b>${p.t}</b><small>${p.type} · ${p.a}${p.noPin?' · no pin (no coordinates)':''}</small></span><span class="go" aria-label="Open in Google Maps">${EXT}</span></button>`).join('');
+  }
+  el.innerHTML=`<div class="grab"></div><div class="hdr"><button class="nav">‹</button><div class="t"><b>${head[0]}</b><small>${head[1]}</small></div><button class="nav">›</button></div><div class="body">${body}</div>`;
+  el.querySelectorAll('.row').forEach(r=>r.onclick=e=>{ if(e.target.closest('.go'))return; const id=+r.dataset.r; hot=hot===id?null:id; if(scenes[scene].off){scenes[scene].off=false} draw();sheet()});
+}
+const list=document.getElementById('scenes');
+Object.entries(scenes).forEach(([k,v])=>{const b=document.createElement('button');b.textContent=v.label;b.className=k===scene?'on':'';b.onclick=()=>{scene=k;hot=null;v.off=k==='off';[...list.children].forEach(c=>c.classList.remove('on'));b.classList.add('on');draw();sheet()};list.appendChild(b)});
+draw();sheet();
+</script>
+</body>
+</html>
