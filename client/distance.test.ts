@@ -22,3 +22,10 @@ test('formatDistance imperial', () => {
   assert.equal(formatDistance(1609.344, 'imperial'), '1.0 mi');
   assert.equal(formatDistance(20000, 'imperial'), '12 mi');
 });
+
+test('formatDistance rolls over at unit boundaries', () => {
+  assert.equal(formatDistance(997, 'metric'), '1.0 km');
+  assert.equal(formatDistance(9970, 'metric'), '10 km');
+  assert.equal(formatDistance(304, 'imperial'), '0.2 mi');
+  assert.equal(formatDistance(1000, 'imperial'), '0.6 mi');
+});

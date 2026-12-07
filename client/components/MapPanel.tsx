@@ -491,7 +491,6 @@ export const MapPanel: React.FC<MapPanelProps> = ({
     }
     return legs;
   }, [selectedWithCoords]);
-  const showLegDistances = legMeters.length > 0;
   const totalMeters = legMeters.reduce((sum, m) => sum + m, 0);
 
   const selectedCoordsKey = useMemo(
@@ -509,6 +508,7 @@ export const MapPanel: React.FC<MapPanelProps> = ({
     if (selectedNodes.length !== transitionExpectedKeys.length) return false;
     return transitionExpectedKeys.every((k, i) => selectedNodes[i] === k);
   }, [activeTransition, transitionExpectedKeys, selectedNodes]);
+  const showLegDistances = legMeters.length > 0 && !isTransitionHighlight;
 
   const getTransitionPinRole = useCallback(
     (order: number, nodeKey: string): 'S' | 'E' => {
@@ -1281,7 +1281,11 @@ export const MapPanel: React.FC<MapPanelProps> = ({
           zIndexOffset: 250,
         }).addTo(group);
 
-        if (showLegDistances) {
+        // Skip the pill when the leg is too short on screen to fit it beside pins and arrow.
+        const legPx = map
+          .latLngToContainerPoint([a.lat!, a.lng!])
+          .distanceTo(map.latLngToContainerPoint([b.lat!, b.lng!]));
+        if (showLegDistances && legPx >= 70) {
           const label = formatDistance(
             haversineMeters([a.lat!, a.lng!], [b.lat!, b.lng!]),
             distanceUnit
@@ -1678,7 +1682,7 @@ export const MapPanel: React.FC<MapPanelProps> = ({
               {orderedSelected.length} selected
             </span>
           )}
-          {showLegDistances && !isTransitionHighlight && (
+          {showLegDistances && (
             <span
               data-testid="route-total-distance"
               className="text-xs px-2 py-0.5 rounded-full bg-slate-100 text-slate-700 border border-slate-200 font-medium tabular-nums shrink-0"

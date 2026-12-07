@@ -12,19 +12,28 @@ export function haversineMeters(a: [number, number], b: [number, number]): numbe
   return 2 * EARTH_RADIUS_M * Math.asin(Math.min(1, Math.sqrt(h)));
 }
 
-export function formatDistance(meters: number, unit: DistanceUnit): string {
-  if (unit === 'imperial') {
-    const feet = meters * 3.28084;
-    if (feet < 1000) return `${Math.round(feet / 10) * 10} ft`;
-    const miles = meters / 1609.344;
-    return `${miles.toFixed(miles < 10 ? 1 : 0)} mi`;
-  }
-  if (meters < 1000) return `${Math.round(meters / 10) * 10} m`;
-  const km = meters / 1000;
-  return `${km.toFixed(km < 10 ? 1 : 0)} km`;
+function roundTo(value: number, decimals: number): number {
+  const f = 10 ** decimals;
+  return Math.round(value * f) / f;
 }
 
-const STORAGE_KEY = 'tripcanvas.distanceUnit';
+function formatLong(value: number, unit: string): string {
+  const r1 = roundTo(value, 1);
+  return r1 < 10 ? `${r1.toFixed(1)} ${unit}` : `${Math.round(value)} ${unit}`;
+}
+
+export function formatDistance(meters: number, unit: DistanceUnit): string {
+  if (unit === 'imperial') {
+    const feet = Math.round((meters * 3.28084) / 10) * 10;
+    if (feet < 1000) return `${feet} ft`;
+    return formatLong(meters / 1609.344, 'mi');
+  }
+  const m = Math.round(meters / 10) * 10;
+  if (m < 1000) return `${m} m`;
+  return formatLong(meters / 1000, 'km');
+}
+
+const STORAGE_KEY = 'tripcanvas_distance_unit';
 
 export function loadDistanceUnit(): DistanceUnit {
   try {
