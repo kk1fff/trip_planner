@@ -37,6 +37,13 @@ import {
   buildGoogleMapsPlaceUrl,
   utcMsToZonedParts,
 } from '../../shared/timezone';
+import {
+  formatDistance,
+  haversineMeters,
+  loadDistanceUnit,
+  saveDistanceUnit,
+  type DistanceUnit,
+} from '../distance';
 import { fetchMapSnapshotMetaApi, uploadMapSnapshotApi } from '../api';
 
 setWorkerUrl(maplibreWorkerUrl);
@@ -464,10 +471,27 @@ export const MapPanel: React.FC<MapPanelProps> = ({
     [selectedNodes, nodeByKey]
   );
 
+  const [distanceUnit, setDistanceUnit] = useState<DistanceUnit>(loadDistanceUnit);
+  const changeDistanceUnit = (u: DistanceUnit) => {
+    setDistanceUnit(u);
+    saveDistanceUnit(u);
+  };
+
   const selectedWithCoords = useMemo(
     () => orderedSelected.filter((n) => n.lat !== null && n.lng !== null),
     [orderedSelected]
   );
+
+  const legMeters = useMemo(() => {
+    const legs: number[] = [];
+    for (let i = 0; i < selectedWithCoords.length - 1; i++) {
+      const a = selectedWithCoords[i];
+      const b = selectedWithCoords[i + 1];
+      legs.push(haversineMeters([a.lat!, a.lng!], [b.lat!, b.lng!]));
+    }
+    return legs;
+  }, [selectedWithCoords]);
+  const totalMeters = legMeters.reduce((sum, m) => sum + m, 0);
 
   const selectedCoordsKey = useMemo(
     () => selectedWithCoords.map((n) => `${n.lat!.toFixed(5)},${n.lng!.toFixed(5)}`).join(';'),
@@ -484,6 +508,7 @@ export const MapPanel: React.FC<MapPanelProps> = ({
     if (selectedNodes.length !== transitionExpectedKeys.length) return false;
     return transitionExpectedKeys.every((k, i) => selectedNodes[i] === k);
   }, [activeTransition, transitionExpectedKeys, selectedNodes]);
+  const showLegDistances = legMeters.length > 0 && !isTransitionHighlight;
 
   const getTransitionPinRole = useCallback(
     (order: number, nodeKey: string): 'S' | 'E' => {
@@ -1255,6 +1280,28 @@ export const MapPanel: React.FC<MapPanelProps> = ({
           keyboard: false,
           zIndexOffset: 250,
         }).addTo(group);
+
+        // Skip the pill when the leg is too short on screen to fit it beside pins and arrow.
+        const legPx = map
+          .latLngToContainerPoint([a.lat!, a.lng!])
+          .distanceTo(map.latLngToContainerPoint([b.lat!, b.lng!]));
+        if (showLegDistances && legPx >= 70) {
+          const label = formatDistance(
+            haversineMeters([a.lat!, a.lng!], [b.lat!, b.lng!]),
+            distanceUnit
+          );
+          const pillIcon = L.divIcon({
+            className: 'trip-pin-icon',
+            html: `<div data-testid="leg-distance" style="transform:translate(-50%,-50%);display:inline-block;white-space:nowrap;padding:1px 7px;border-radius:9999px;background:#fff;border:1px solid #a7f3d0;color:#047857;font:700 11px/18px system-ui,sans-serif;font-variant-numeric:tabular-nums;box-shadow:0 1px 3px rgba(0,0,0,.18);">${label}</div>`,
+            iconSize: [0, 0],
+          });
+          L.marker(curve.latLngs[Math.floor(curve.latLngs.length * 0.4)], {
+            icon: pillIcon,
+            interactive: false,
+            keyboard: false,
+            zIndexOffset: 240,
+          }).addTo(group);
+        }
       }
     }
 
@@ -1348,6 +1395,9 @@ export const MapPanel: React.FC<MapPanelProps> = ({
     isTransitionHighlight,
     getTransitionPinRole,
     scheduleSnapshotSync,
+    distanceUnit,
+    showLegDistances,
+    zoomLevel, // pill visibility depends on on-screen leg length
   ]);
 
   const fitBounds = useCallback(() => {
@@ -1633,9 +1683,48 @@ export const MapPanel: React.FC<MapPanelProps> = ({
               {orderedSelected.length} selected
             </span>
           )}
+          {showLegDistances && (
+            <span
+              data-testid="route-total-distance"
+              className="text-xs px-2 py-0.5 rounded-full bg-slate-100 text-slate-700 border border-slate-200 font-medium tabular-nums shrink-0"
+              title="Straight-line distance between consecutive stops"
+            >
+              Total {formatDistance(totalMeters, distanceUnit)} · {legMeters.length}{' '}
+              {legMeters.length === 1 ? 'leg' : 'legs'}
+            </span>
+          )}
         </div>
 
         <div className="flex flex-wrap items-center gap-1.5 max-w-full">
+          {showLegDistances && (
+            <div
+              className="inline-flex items-center rounded-md border border-slate-200 bg-slate-50 p-0.5 text-[11px]"
+              role="group"
+              aria-label="Distance unit"
+            >
+              {(
+                [
+                  { unit: 'metric', label: 'km', title: 'Kilometres / metres' },
+                  { unit: 'imperial', label: 'mi', title: 'Miles / feet' },
+                ] as const
+              ).map((o) => (
+                <button
+                  key={o.unit}
+                  type="button"
+                  onClick={() => changeDistanceUnit(o.unit)}
+                  title={o.title}
+                  aria-pressed={distanceUnit === o.unit}
+                  className={`px-2 py-0.5 rounded font-semibold cursor-pointer ${
+                    distanceUnit === o.unit
+                      ? 'bg-white text-slate-900 shadow-2xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  {o.label}
+                </button>
+              ))}
+            </div>
+          )}
           {onResizeMapWidthPct && (
             <div
               className="hidden md:inline-flex items-center rounded-md border border-slate-200 bg-slate-50 p-0.5 text-[11px]"
