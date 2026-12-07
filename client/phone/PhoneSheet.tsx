@@ -1,6 +1,8 @@
-import React, { useEffect, useRef } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Check, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, ExternalLink, MapPin, Navigation, X } from 'lucide-react';
 import type { Todo } from '../../shared/types';
+import { PLACE_ICONS } from '../components/BlockPlaces';
+import { hasCoords, loadShowPlaces, placesForNode, saveShowPlaces } from './placePins';
 import { directionsUrl, placeUrl } from './gmaps';
 import type { PhoneNode } from '../../shared/phoneModel.js';
 import { PhoneMap } from './PhoneMap';
@@ -78,7 +80,7 @@ export function MapsLink({ link, className = '' }: { link: { href: string; label
 }
 
 /** Read-only details of one node: where, notes, places, todos. */
-export const PhoneDetails: React.FC<{ node: PhoneNode; todos: Todo[] }> = ({ node, todos }) => {
+export const PhoneDetails: React.FC<{ node: PhoneNode; todos: Todo[]; focusedPlaceId?: string | null; onPlaceTap?: (id: string) => void }> = ({ node, todos, focusedPlaceId = null, onPlaceTap }) => {
   const link = nodeMapsLink(node);
   const b = node.block;
   const h = node.hotel;
@@ -125,19 +127,37 @@ export const PhoneDetails: React.FC<{ node: PhoneNode; todos: Todo[] }> = ({ nod
       )}
 
       {b && b.places.length > 0 && (
-        <Section title="Places to visit here">
-          <ul className="m-0 list-none p-0">
-            {b.places.map((p) => {
+        <Section title={`Places to visit here (${b.places.length})`}>
+          {onPlaceTap && <p className="m-0 mb-1 text-[11.5px] text-slate-500">Tap a place to find it on the map.</p>}
+          <ul className="m-0 list-none p-0" data-testid="phone-places">
+            {b.places.map((p, i) => {
               const pl = placeUrl({ name: p.title, address: p.address, lat: p.lat, lng: p.lng });
+              const Icon = PLACE_ICONS[p.type] ?? MapPin;
+              const pinned = hasCoords(p);
+              const hot = focusedPlaceId === p.id;
               return (
-                <li key={p.id} className="flex gap-2 border-b border-slate-100 py-2 last:border-0">
-                  <span aria-hidden className="grid h-7 w-7 shrink-0 place-items-center rounded-lg bg-blue-50 text-blue-700">
-                    <MapPin className="w-3.5 h-3.5" />
-                  </span>
-                  <span className="min-w-0 flex-1 text-[13px]">
-                    <b className="block">{p.title}</b>
-                    <small className="text-[11.5px] text-slate-500">{[p.type, p.address].filter(Boolean).join(' · ')}</small>
-                  </span>
+                <li
+                  key={p.id}
+                  data-testid="phone-place-row"
+                  data-focused={hot ? 'true' : undefined}
+                  className={`flex items-center gap-1 rounded-[10px] border py-1 pl-1 ${hot ? 'border-amber-300 bg-amber-50' : 'border-transparent border-b-slate-100'}`}
+                >
+                  <button
+                    type="button"
+                    disabled={!pinned || !onPlaceTap}
+                    aria-pressed={pinned && onPlaceTap ? hot : undefined}
+                    onClick={() => onPlaceTap?.(p.id)}
+                    className="flex min-h-10 min-w-0 flex-1 items-center gap-2 border-0 bg-transparent p-1 text-left cursor-pointer disabled:cursor-default"
+                  >
+                    <span aria-hidden className="relative grid h-[30px] w-[30px] shrink-0 place-items-center rounded-[9px] bg-amber-100 text-amber-700">
+                      <Icon className="w-3.5 h-3.5" />
+                      <i className="absolute -right-1.5 -top-1.5 grid h-[15px] min-w-[15px] place-items-center rounded-full border-[1.5px] border-white bg-slate-900 px-0.5 text-[9px] font-bold not-italic text-white">{i + 1}</i>
+                    </span>
+                    <span className="min-w-0 flex-1 text-[13px]">
+                      <b className="block">{p.title || 'Untitled place'}</b>
+                      <small className="text-[11.5px] text-slate-500">{[p.type, p.address, pinned ? '' : 'no pin (no coordinates)'].filter(Boolean).join(' · ')}</small>
+                    </span>
+                  </button>
                   {pl && (
                     <a href={pl} target="_blank" rel="noopener noreferrer" aria-label={`Open ${p.title} in Google Maps`} className="grid h-10 w-10 shrink-0 place-items-center text-blue-700">
                       <ExternalLink className="w-4 h-4" />
@@ -191,6 +211,9 @@ interface Props {
 export const PhoneSheet: React.FC<Props> = ({ level, node, dayNodes, hasPrev, hasNext, offline, onMapView, todos, dispatch, onStep, onSelectKey }) => {
   const y0 = useRef<number | null>(null);
   const detailsRef = useRef<HTMLDivElement | null>(null);
+  const [showPlaces, setShowPlaces] = useState<boolean>(() => loadShowPlaces());
+  const [focusedPlaceId, setFocusedPlaceId] = useState<string | null>(null);
+  const places = placesForNode(node);
 
   // Escape steps back one level, like the ▼ button.
   useEffect(() => {
@@ -206,6 +229,29 @@ export const PhoneSheet: React.FC<Props> = ({ level, node, dayNodes, hasPrev, ha
   useEffect(() => {
     if (detailsRef.current) detailsRef.current.scrollTop = 0;
   }, [node?.key]);
+
+  // A picked place belongs to the selection it was picked in.
+  useEffect(() => setFocusedPlaceId(null), [node?.key]);
+
+  const togglePlaces = () => {
+    const next = !showPlaces;
+    setShowPlaces(next);
+    saveShowPlaces(next);
+    if (!next) setFocusedPlaceId(null);
+  };
+  const pickPlace = (id: string) => setFocusedPlaceId((cur) => (cur === id ? null : id));
+  // A row tap also drops the sheet from details to the map, so the pin is actually visible.
+  const tapPlaceRow = (id: string) => {
+    const p = places.find((x) => x.id === id);
+    if (!p || !hasCoords(p)) return;
+    if (!showPlaces) {
+      setShowPlaces(true);
+      saveShowPlaces(true);
+    }
+    const same = focusedPlaceId === id;
+    pickPlace(id);
+    if (!same && level === 3) dispatch({ type: 'down' });
+  };
 
   const link = node ? nodeMapsLink(node) : null;
   const folded = level === 0 || !node;
@@ -321,7 +367,18 @@ export const PhoneSheet: React.FC<Props> = ({ level, node, dayNodes, hasPrev, ha
           >
             {level >= 2 && (
               <>
-                <PhoneMap dayNodes={dayNodes} selected={node} offline={offline} onSelect={onSelectKey} onViewChange={onMapView} />
+                <PhoneMap
+                  dayNodes={dayNodes}
+                  selected={node}
+                  offline={offline}
+                  onSelect={onSelectKey}
+                  onViewChange={onMapView}
+                  places={places}
+                  showPlaces={showPlaces}
+                  onTogglePlaces={togglePlaces}
+                  focusedPlaceId={focusedPlaceId}
+                  onPlacePick={pickPlace}
+                />
                 {link && (
                   <a
                     href={link.href}
@@ -355,7 +412,7 @@ export const PhoneSheet: React.FC<Props> = ({ level, node, dayNodes, hasPrev, ha
 
           {level === 3 && (
             <div ref={detailsRef} data-testid="phone-details" className="min-h-0 flex-1 overflow-y-auto bg-white px-3.5" style={{ overscrollBehavior: 'contain' }}>
-              <PhoneDetails node={node} todos={todos} />
+              <PhoneDetails node={node} todos={todos} focusedPlaceId={showPlaces ? focusedPlaceId : null} onPlaceTap={tapPlaceRow} />
             </div>
           )}
         </>
