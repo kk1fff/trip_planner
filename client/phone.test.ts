@@ -472,3 +472,32 @@ test('place pins: coordinates check, numbering in block order, remembered toggle
   assert.equal(loadShowPlaces(broken), true);
   assert.doesNotThrow(() => saveShowPlaces(false, broken));
 });
+
+import { DOUBLE_TAP_MS, isSecondTap, zoomFromDrag } from './phone/zoomMath.js';
+import { lineDistance, pickSpot } from './phone/measure.js';
+
+test('one-hand zoom: a second tap is quick and close; dragging down zooms in, clamped', () => {
+  const a = { t: 1000, x: 100, y: 100 };
+  assert.equal(isSecondTap(null, a), false);
+  assert.equal(isSecondTap(a, { t: 1000 + DOUBLE_TAP_MS, x: 110, y: 105 }), true);
+  assert.equal(isSecondTap(a, { t: 1000 + DOUBLE_TAP_MS + 1, x: 100, y: 100 }), false, 'too slow');
+  assert.equal(isSecondTap(a, { t: 1100, x: 160, y: 100 }), false, 'too far');
+  assert.equal(zoomFromDrag(14, 0, 1, 19), 14);
+  assert.equal(zoomFromDrag(14, 90, 1, 19), 15, 'down = in');
+  assert.equal(zoomFromDrag(14, -45, 1, 19), 13.5, 'up = out');
+  assert.equal(zoomFromDrag(14, 9000, 1, 19), 19);
+  assert.equal(zoomFromDrag(14, -9000, 1, 19), 1);
+});
+
+test('measure: first/second pick, third restarts, same pin clears; straight-line text only', () => {
+  const s = (id: string, lat = 0, lng = 0) => ({ id, lat, lng });
+  assert.deepEqual(pickSpot([], s('a')).map((x) => x.id), ['a']);
+  assert.deepEqual(pickSpot([s('a')], s('b')).map((x) => x.id), ['a', 'b']);
+  assert.deepEqual(pickSpot([s('a'), s('b')], s('c')).map((x) => x.id), ['c']);
+  assert.deepEqual(pickSpot([s('a')], s('a')), []);
+  // Kaminarimon -> Senso-ji hall, about 410 m; no minutes, no "walk"
+  const d = lineDistance({ lat: 35.7111, lng: 139.7966 }, { lat: 35.7148, lng: 139.7967 });
+  assert.match(d, /^4\d0 m$/);
+  assert.equal(lineDistance({ lat: 35.7149, lng: 139.7968 }, { lat: 35.7101, lng: 139.8107 }, 'metric'), '1.4 km');
+  assert.equal(lineDistance({ lat: 35.7111, lng: 139.7966 }, { lat: 35.7148, lng: 139.7967 }, 'imperial'), '0.3 mi');
+});
