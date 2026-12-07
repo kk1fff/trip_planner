@@ -233,6 +233,11 @@ export const PhoneSheet: React.FC<Props> = ({ level, node, dayNodes, hasPrev, ha
   // A picked place belongs to the selection it was picked in.
   useEffect(() => setFocusedPlaceId(null), [node?.key]);
 
+  // A picked place that no longer exists (the plan changed under us) is forgotten.
+  useEffect(() => {
+    if (focusedPlaceId && !places.some((p) => p.id === focusedPlaceId && hasCoords(p))) setFocusedPlaceId(null);
+  }, [focusedPlaceId, places]);
+
   const togglePlaces = () => {
     const next = !showPlaces;
     setShowPlaces(next);
@@ -248,9 +253,13 @@ export const PhoneSheet: React.FC<Props> = ({ level, node, dayNodes, hasPrev, ha
       setShowPlaces(true);
       saveShowPlaces(true);
     }
-    const same = focusedPlaceId === id;
-    pickPlace(id);
-    if (!same && level === 3) dispatch({ type: 'down' });
+    if (level === 3) {
+      // From details: always show it on the map (even when it was already the picked one).
+      setFocusedPlaceId(id);
+      dispatch({ type: 'down' });
+    } else {
+      pickPlace(id);
+    }
   };
 
   const link = node ? nodeMapsLink(node) : null;

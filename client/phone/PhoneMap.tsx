@@ -100,7 +100,10 @@ export const PhoneMap: React.FC<Props> = ({ dayNodes, selected, offline, onSelec
 
   const selKey = selected?.key ?? null;
   const pinned = showPlaces ? places.filter(hasCoords) : [];
-  const placesKey = pinned.map((p) => `${p.id}:${p.lat},${p.lng}:${p.type}`).join('|');
+  // Pins are rebuilt when a pinned place's position, type, number or name changes (numbers count unpinned places too).
+  const placesKey = pinned.map((p) => `${p.id}:${p.lat},${p.lng}:${p.type}:${placeNumber(places, p.id)}:${p.title}`).join('|');
+  // The map re-centres only when the places themselves change, not when they are merely hidden or shown.
+  const fitKey = places.filter(hasCoords).map((p) => `${p.id}:${p.lat},${p.lng}`).join('|');
   const dayKey = dayNodes.map((n) => `${n.key}:${n.lat},${n.lng}`).join('|');
 
   const fitDay = (animate: boolean) => {
@@ -151,13 +154,14 @@ export const PhoneMap: React.FC<Props> = ({ dayNodes, selected, offline, onSelec
   const placeMarkers = useRef<Map<string, L.Marker>>(new Map());
   const placeIcon = (pl: { id: string; type: BlockPlace['type'] }, hot: boolean): L.DivIcon => {
     const size = hot ? 32 : 22;
+    const HIT = 44; // the tappable area; the visible square stays small
     const Icon = PLACE_ICONS[pl.type] ?? MapPin;
     const svg = renderToStaticMarkup(<Icon className={hot ? 'w-4 h-4' : 'w-3 h-3'} />);
     const num = placeNumber(places, pl.id); // a number we generate: never user text
     const html =
-      `<div style="position:relative;width:${size}px;height:${size}px;border-radius:${hot ? 10 : 7}px;background:${hot ? '#d97706' : '#f59e0b'};color:#fff;display:flex;align-items:center;justify-content:center;border:2px solid #fff;box-shadow:${hot ? '0 0 0 4px rgba(245,158,11,.35),0 2px 8px rgba(0,0,0,.4)' : '0 1px 4px rgba(0,0,0,.3)'};opacity:${hot ? 1 : 0.92}">${svg}` +
-      `<span style="position:absolute;right:-7px;top:-8px;min-width:15px;height:15px;padding:0 2px;border-radius:8px;background:#0f172a;color:#fff;border:1.5px solid #fff;font:700 9px system-ui;display:flex;align-items:center;justify-content:center">${num}</span></div>`;
-    return L.divIcon({ className: 'trip-pin-icon', html, iconSize: [size, size], iconAnchor: [size / 2, size / 2] });
+      `<div style="width:${HIT}px;height:${HIT}px;display:flex;align-items:center;justify-content:center"><div style="position:relative;width:${size}px;height:${size}px;border-radius:${hot ? 10 : 7}px;background:${hot ? '#d97706' : '#f59e0b'};color:#fff;display:flex;align-items:center;justify-content:center;border:2px solid #fff;box-shadow:${hot ? '0 0 0 4px rgba(245,158,11,.35),0 2px 8px rgba(0,0,0,.4)' : '0 1px 4px rgba(0,0,0,.3)'};opacity:${hot ? 1 : 0.92}">${svg}` +
+      `<span style="position:absolute;right:-7px;top:-8px;min-width:15px;height:15px;padding:0 2px;border-radius:8px;background:#0f172a;color:#fff;border:1.5px solid #fff;font:700 9px system-ui;display:flex;align-items:center;justify-content:center">${num}</span></div></div>`;
+    return L.divIcon({ className: 'trip-pin-icon', html, iconSize: [HIT, HIT], iconAnchor: [HIT / 2, HIT / 2] });
   };
 
   useEffect(() => {
@@ -170,7 +174,7 @@ export const PhoneMap: React.FC<Props> = ({ dayNodes, selected, offline, onSelec
       const marker = L.marker([pl.lat, pl.lng], { icon: placeIcon(pl, false), title: pl.title || 'Untitled place', keyboard: true, zIndexOffset: 100 + num });
       const label = document.createElement('span');
       label.textContent = `${num}. ${pl.title || 'Untitled place'}`;
-      marker.bindTooltip(label, { direction: 'top', offset: [0, -8] });
+      marker.bindTooltip(label, { direction: 'top', offset: [0, -14] });
       marker.on('click', () => onPickRef.current?.(pl.id));
       marker.addTo(group);
       placeMarkers.current.set(pl.id, marker);
@@ -214,7 +218,7 @@ export const PhoneMap: React.FC<Props> = ({ dayNodes, selected, offline, onSelec
     if (target) map.setView([target.lat, target.lng], Math.max(map.getZoom(), 14), { animate: !reduce });
     else fitDay(!reduce);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selKey, dayKey, placesKey]);
+  }, [selKey, dayKey, fitKey]);
 
   // A picked place: pan to it.
   useEffect(() => {
