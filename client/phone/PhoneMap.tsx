@@ -72,13 +72,18 @@ export const PhoneMap: React.FC<Props> = ({ dayNodes, selected, offline, onSelec
   useEffect(() => {
     const el = containerRef.current;
     if (!el) return;
-    const map = L.map(el, { center: [35.6812, 139.7671], zoom: 12, zoomControl: false, attributionControl: false, zoomSnap: 0, doubleClickZoom: false });
-    const detachZoom = attachOneHandZoom(map);
+    const map = L.map(el, { center: [35.6812, 139.7671], zoom: 12, zoomControl: false, attributionControl: false, zoomSnap: 0, doubleClickZoom: false, minZoom: 1, maxZoom: 19 });
+    let zooming = false;
+    const detachZoom = attachOneHandZoom(map, (active) => {
+      zooming = active;
+      if (!active) report();
+    });
     mapRef.current = map;
     layerRef.current = L.layerGroup().addTo(map);
     placesLayerRef.current = L.layerGroup().addTo(map);
     measureLayerRef.current = L.layerGroup().addTo(map);
     const report = () => {
+      if (zooming) return; // a one-hand zoom reports once, when the finger lifts
       const c = map.getCenter();
       const b = map.getBounds();
       onViewRef.current?.({
@@ -249,7 +254,6 @@ export const PhoneMap: React.FC<Props> = ({ dayNodes, selected, offline, onSelec
   }, [focusedPlaceId]);
 
   // Straight lines only: between the two tapped pins, or from you to the selected item. Never routes or times.
-  const unit = useRef(loadDistanceUnit()).current;
   const selLat = selected && hasPos(selected) ? selected.lat : null;
   const selLng = selected && hasPos(selected) ? selected.lng : null;
   useEffect(() => {
@@ -259,7 +263,7 @@ export const PhoneMap: React.FC<Props> = ({ dayNodes, selected, offline, onSelec
     const chip = (a: { lat: number; lng: number }, b: { lat: number; lng: number }) => {
       L.polyline([[a.lat, a.lng], [b.lat, b.lng]], { color: '#ffffff', weight: 8, opacity: 0.9, interactive: false }).addTo(g);
       L.polyline([[a.lat, a.lng], [b.lat, b.lng]], { color: '#0f172a', weight: 3.5, dashArray: '6 6', interactive: false }).addTo(g);
-      const text = lineDistance(a, b, unit); // generated numbers and units: never user text
+      const text = lineDistance(a, b, loadDistanceUnit()); // generated numbers and units: never user text
       L.marker([(a.lat + b.lat) / 2, (a.lng + b.lng) / 2], {
         interactive: false,
         keyboard: false,
@@ -274,7 +278,10 @@ export const PhoneMap: React.FC<Props> = ({ dayNodes, selected, offline, onSelec
       L.circleMarker([youPos.lat, youPos.lng], { radius: 8, color: '#ffffff', weight: 3, fillColor: '#2563eb', fillOpacity: 1, interactive: false }).addTo(g);
       chip(youPos, { lat: selLat, lng: selLng });
     }
-  }, [measureOn, picks, youPos?.lat, youPos?.lng, selLat, selLng, unit]);
+  }, [measureOn, picks, youPos?.lat, youPos?.lng, selLat, selLng]);
+
+  // Picked pins that are no longer on this map (another day or stop) are forgotten.
+  useEffect(() => setPicks([]), [dayKey, placesKey]);
 
   const toggleMeasure = () => {
     setMeasureOn((on) => !on);

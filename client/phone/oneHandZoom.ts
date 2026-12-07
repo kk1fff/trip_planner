@@ -7,15 +7,18 @@ import { TAP_SLOP_PX, isSecondTap, zoomFromDrag, type TapPoint } from './zoomMat
  * One-handed zoom: tap, then touch again and drag (double-tap-and-drag). A double tap without a drag zooms in one
  * level. Needs `zoomSnap: 0` on the map so the zoom can follow the finger. Returns a function that removes it.
  */
-export function attachOneHandZoom(map: L.Map): () => void {
+export function attachOneHandZoom(map: L.Map, onActive?: (active: boolean) => void): () => void {
   const el = map.getContainer();
   let last: TapPoint | null = null;
   let down: TapPoint | null = null;
   let mode: { startY: number; startZoom: number; anchor: L.Point; moved: boolean } | null = null;
 
   const end = () => {
-    if (mode) map.dragging.enable();
-    mode = null;
+    if (mode) {
+      map.dragging.enable();
+      mode = null;
+      onActive?.(false);
+    }
   };
 
   const onStart = (e: TouchEvent) => {
@@ -40,6 +43,7 @@ export function attachOneHandZoom(map: L.Map): () => void {
       last = null;
       down = null;
       map.dragging.disable();
+      onActive?.(true);
       e.preventDefault();
       e.stopImmediatePropagation();
       return;
