@@ -1397,6 +1397,7 @@ export const MapPanel: React.FC<MapPanelProps> = ({
     scheduleSnapshotSync,
     distanceUnit,
     showLegDistances,
+    zoomLevel, // pill visibility depends on on-screen leg length
   ]);
 
   const fitBounds = useCallback(() => {
