@@ -691,7 +691,7 @@ export function PhoneApp({ projectId }: { projectId: string }) {
         <div data-testid="agent-focus-banner" role="status" className="flex shrink-0 items-center gap-2 border-b border-amber-200 bg-amber-50 px-3 py-1.5 text-[12px] text-amber-900">
           <Crosshair className="w-3.5 h-3.5 shrink-0" />
           <span className="min-w-0 flex-1">
-            <b>Claude:</b> {focusLive?.message || 'this is the one I mean.'}
+            <b>Agent:</b> {focusLive?.message || 'this is the one I mean.'}
           </span>
           <button type="button" data-testid="agent-focus-show" onClick={showFocus} className="h-9 shrink-0 rounded-lg border border-amber-300 bg-white px-2.5 text-[11.5px] font-semibold cursor-pointer">
             Show

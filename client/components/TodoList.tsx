@@ -302,7 +302,7 @@ export const TodoRows: React.FC<TodoRowsProps> = ({ todos, blocks, showBlockLink
                       }`}
                     >
                       {t.doneBy === 'agent' ? <Bot className="w-3 h-3" /> : <User className="w-3 h-3" />}
-                      Done by {t.doneBy === 'agent' ? 'Claude' : 'you'}
+                      Done by {t.doneBy === 'agent' ? 'agent' : 'you'}
                     </span>
                     <span>{timeAgo(t.doneAt)}</span>
                   </>
@@ -310,7 +310,7 @@ export const TodoRows: React.FC<TodoRowsProps> = ({ todos, blocks, showBlockLink
                   t.createdBy === 'agent' && (
                     <span className="inline-flex items-center gap-1 px-1.5 py-px rounded-md bg-violet-100 text-violet-800 font-semibold">
                       <Bot className="w-3 h-3" />
-                      Added by Claude
+                      Added by agent
                     </span>
                   )
                 )}

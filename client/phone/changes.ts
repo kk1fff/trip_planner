@@ -1,6 +1,6 @@
 import type { TripBlock } from '../../shared/types';
 
-/** How long an "Updated by Claude" marker stays if nobody taps it. */
+/** How long an "Updated by agent" marker stays if nobody taps it. */
 export const CHANGED_TTL_MS = 24 * 60 * 60 * 1000;
 
 export type ChangedMap = Record<string, number>;
@@ -51,5 +51,5 @@ export function saveChanged(projectId: string, m: ChangedMap): void {
 }
 
 export function changeToast(count: number): string {
-  return count === 1 ? 'Claude updated 1 item' : `Claude updated ${count} items`;
+  return count === 1 ? 'Agent updated 1 item' : `Agent updated ${count} items`;
 }

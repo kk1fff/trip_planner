@@ -141,7 +141,7 @@ export function AgentSheet({ sessionId, projectId, offline, renewed, sees, onClo
         </div>
         <div className="px-3.5 pb-4">
           <p className="m-0 text-[12.5px] text-slate-600">
-            Paste this into Claude (or any agent with the TripCanvas connector). It will see what you’re looking at, what you’ve tapped and where you are in the trip, and can help plan or change it.
+            Paste this into your AI agent (any agent with the TripCanvas connector). It will see what you’re looking at, what you’ve tapped and where you are in the trip, and can help plan or change it.
           </p>
 
           <button
