@@ -424,8 +424,8 @@ test('agentChangedKeys: only blocks an agent wrote that are new or newer than ou
   const next = [b('a', 'agent', '2'), b('b', 'agent', '1'), b('c', 'user', '2'), b('d', 'agent', '1'), b('e', 'user', '1')];
   assert.deepEqual(agentChangedKeys(prev, next), ['blk:a', 'blk:d']);
   assert.deepEqual(agentChangedKeys(prev, prev), []);
-  assert.equal(changeToast(1), 'Claude updated 1 item');
-  assert.equal(changeToast(3), 'Claude updated 3 items');
+  assert.equal(changeToast(1), 'Agent updated 1 item');
+  assert.equal(changeToast(3), 'Agent updated 3 items');
 });
 
 test('mergeChanged: adds, expires after a day, forgets items that no longer exist', () => {

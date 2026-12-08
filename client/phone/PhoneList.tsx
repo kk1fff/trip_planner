@@ -36,7 +36,7 @@ interface Props {
   onTap: (key: string) => void;
   /** Items the agent is pointing at (pulsing outline). */
   focusKeys: Set<string>;
-  /** Items an agent changed since the user last looked ("Updated by Claude"). */
+  /** Items an agent changed since the user last looked ("Updated by agent"). */
   changedKeys: Set<string>;
   scrollRef: React.RefObject<HTMLElement | null>;
   onScroll: () => void;
@@ -138,7 +138,7 @@ export const PhoneList: React.FC<Props> = ({ days, selKey, now, nowMs, tripTz, p
           >
             <ModeIcon mode={b.travelMode} className="w-3.5 h-3.5 shrink-0 text-indigo-600" />
             <span className="min-w-0 truncate">{label}</span>
-            {changed && <span data-testid={`changed-${n.key}`} className="shrink-0 rounded-full bg-violet-100 px-1.5 text-[10px] font-bold text-violet-700">Updated by Claude</span>}
+            {changed && <span data-testid={`changed-${n.key}`} className="shrink-0 rounded-full bg-violet-100 px-1.5 text-[10px] font-bold text-violet-700">Updated by agent</span>}
             {nowInfo && <span className="shrink-0 text-[10px] font-extrabold">· {nowInfo.minutesLeft} min left</span>}
           </button>
         </div>
@@ -209,7 +209,7 @@ export const PhoneList: React.FC<Props> = ({ days, selKey, now, nowMs, tripTz, p
           <span className="mt-1.5 flex flex-wrap gap-1.5">
             {changed && (
               <span data-testid={`changed-${n.key}`} className="inline-flex items-center rounded-full bg-violet-100 px-1.5 py-0.5 text-[10.5px] font-bold text-violet-700">
-                Updated by Claude
+                Updated by agent
               </span>
             )}
             <Chip>{CATEGORY_LABEL[b.category] ?? 'Other'}</Chip>

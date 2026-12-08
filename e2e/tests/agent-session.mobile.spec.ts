@@ -273,7 +273,7 @@ test('point_at: the agent highlights an item; the user or the agent can remove i
   }
 });
 
-test('changed by the agent: a toast and an "Updated by Claude" marker that clears when tapped', async ({ page, api }) => {
+test('changed by the agent: a toast and an "Updated by agent" marker that clears when tapped', async ({ page, api }) => {
   const { id, senso } = await seedTrip(api);
   await openPhone(page, id);
   const sid = await sessionIdFromSheet(page);
@@ -282,7 +282,7 @@ test('changed by the agent: a toast and an "Updated by Claude" marker that clear
   try {
     await expect(page.getByTestId(`changed-blk:${senso.id}`)).toHaveCount(0);
     await mcp.call('augment_block', { blockId: senso.id, notes: 'Arrive before 9 to beat the crowds' });
-    await expect(page.getByTestId('agent-toast')).toContainText('Claude updated 1 item');
+    await expect(page.getByTestId('agent-toast')).toContainText('Agent updated 1 item');
     const chip = page.getByTestId(`changed-blk:${senso.id}`);
     await expect(chip).toBeVisible();
 

@@ -99,7 +99,7 @@ export const TodoPanel: React.FC<{
       <div className="flex-1 min-h-0 overflow-y-auto px-2 py-2" data-testid="todo-panel-list">
         {groups.length === 0 ? (
           <div className="px-3 py-6 text-center text-xs text-slate-400">
-            {todos.length === 0 ? 'No todos yet. Add one below, or ask Claude to.' : filter === 'open' ? 'Nothing left to do 🎉' : 'Nothing here.'}
+            {todos.length === 0 ? 'No todos yet. Add one below, or ask your agent to.' : filter === 'open' ? 'Nothing left to do 🎉' : 'Nothing here.'}
           </div>
         ) : (
           groups.map((g) => (
