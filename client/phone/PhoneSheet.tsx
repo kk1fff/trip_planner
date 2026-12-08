@@ -2,7 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { Check, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, ExternalLink, MapPin, Navigation, X } from 'lucide-react';
 import type { Todo } from '../../shared/types';
 import { PLACE_ICONS } from '../components/BlockPlaces';
-import { lineDistance } from './measure';
+import { lineDistance, transitionEnds } from './measure';
 import { loadDistanceUnit } from '../distance';
 import { hasCoords, loadShowPlaces, placesForNode, saveShowPlaces } from './placePins';
 import { directionsUrl, placeUrl } from './gmaps';
@@ -88,6 +88,7 @@ export const PhoneDetails: React.FC<{ node: PhoneNode; todos: Todo[]; focusedPla
   const h = node.hotel;
   const src = b ?? h;
   const target = src && typeof src.lat === 'number' && typeof src.lng === 'number' ? { lat: src.lat, lng: src.lng } : null;
+  const ends = transitionEnds(node);
   const myTodos = b ? todos.filter((t) => t.blockId === b.id) : [];
   return (
     <div data-testid="phone-details-content">
@@ -113,6 +114,12 @@ export const PhoneDetails: React.FC<{ node: PhoneNode; todos: Todo[]; focusedPla
         <Section title="Route">
           <KV k="From">{node.from?.label ?? '—'}</KV>
           <KV k="To">{node.to?.label ?? '—'}</KV>
+          {ends && (
+            <KV k="Distance">
+              <span data-testid="phone-transition-distance">{lineDistance(ends.from, ends.to, loadDistanceUnit())}</span>{' '}
+              <small className="text-slate-500">straight line</small>
+            </KV>
+          )}
           {link && <KV k="Map"><MapsLink link={link} /></KV>}
         </Section>
       ) : (

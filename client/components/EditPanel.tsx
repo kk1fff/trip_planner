@@ -510,11 +510,11 @@ export const EditPanel: React.FC<EditPanelProps> = ({
 
   const transitionGmapsUrl =
     transitionEndpoints &&
-    transitionEndpoints.from.location &&
-    transitionEndpoints.to.location
+    (transitionEndpoints.from.address || transitionEndpoints.from.location) &&
+    (transitionEndpoints.to.address || transitionEndpoints.to.location)
       ? buildGoogleMapsDirectionsUrl({
-          origin: transitionEndpoints.from.location,
-          destination: transitionEndpoints.to.location,
+          origin: transitionEndpoints.from.address || transitionEndpoints.from.location,
+          destination: transitionEndpoints.to.address || transitionEndpoints.to.location,
           mode: travelMode,
         })
       : null;

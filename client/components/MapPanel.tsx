@@ -509,6 +509,8 @@ export const MapPanel: React.FC<MapPanelProps> = ({
     return transitionExpectedKeys.every((k, i) => selectedNodes[i] === k);
   }, [activeTransition, transitionExpectedKeys, selectedNodes]);
   const showLegDistances = legMeters.length > 0 && !isTransitionHighlight;
+  // The pill on the line shows for a transition too (the Total in the dock does not).
+  const showLegPills = legMeters.length > 0;
 
   const getTransitionPinRole = useCallback(
     (order: number, nodeKey: string): 'S' | 'E' => {
@@ -1285,14 +1287,14 @@ export const MapPanel: React.FC<MapPanelProps> = ({
         const legPx = map
           .latLngToContainerPoint([a.lat!, a.lng!])
           .distanceTo(map.latLngToContainerPoint([b.lat!, b.lng!]));
-        if (showLegDistances && legPx >= 70) {
+        if (showLegPills && legPx >= 70) {
           const label = formatDistance(
             haversineMeters([a.lat!, a.lng!], [b.lat!, b.lng!]),
             distanceUnit
           );
           const pillIcon = L.divIcon({
             className: 'trip-pin-icon',
-            html: `<div data-testid="leg-distance" style="transform:translate(-50%,-50%);display:inline-block;white-space:nowrap;padding:1px 7px;border-radius:9999px;background:#fff;border:1px solid #a7f3d0;color:#047857;font:700 11px/18px system-ui,sans-serif;font-variant-numeric:tabular-nums;box-shadow:0 1px 3px rgba(0,0,0,.18);">${label}</div>`,
+            html: `<div data-testid="leg-distance" style="transform:translate(-50%,-50%);display:inline-block;white-space:nowrap;padding:1px 7px;border-radius:9999px;background:#fff;border:1px solid ${isTransitionHighlight ? '#c7d2fe' : '#a7f3d0'};color:${isTransitionHighlight ? '#4338ca' : '#047857'};font:700 11px/18px system-ui,sans-serif;font-variant-numeric:tabular-nums;box-shadow:0 1px 3px rgba(0,0,0,.18);">${label}</div>`,
             iconSize: [0, 0],
           });
           L.marker(curve.latLngs[Math.floor(curve.latLngs.length * 0.4)], {
@@ -1396,7 +1398,7 @@ export const MapPanel: React.FC<MapPanelProps> = ({
     getTransitionPinRole,
     scheduleSnapshotSync,
     distanceUnit,
-    showLegDistances,
+    showLegPills,
     zoomLevel, // pill visibility depends on on-screen leg length
   ]);
 
