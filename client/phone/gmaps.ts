@@ -13,9 +13,8 @@ function hasCoords(p: MapPoint): p is MapPoint & { lat: number; lng: number } {
   return typeof p.lat === 'number' && typeof p.lng === 'number' && Number.isFinite(p.lat) && Number.isFinite(p.lng);
 }
 
-/** Coordinates when set, otherwise "name, address". '' when the point says nothing. */
+/** "name, address" (Google finds the place from its name and street address); the coordinates only when there is neither. '' when the point says nothing. */
 export function pointQuery(p: MapPoint): string {
-  if (hasCoords(p)) return `${p.lat},${p.lng}`;
   const seen = new Set<string>();
   const parts: string[] = [];
   for (const raw of [p.name, p.address]) {
@@ -25,7 +24,8 @@ export function pointQuery(p: MapPoint): string {
       parts.push(s);
     }
   }
-  return parts.join(', ');
+  if (parts.length > 0) return parts.join(', ');
+  return hasCoords(p) ? `${p.lat},${p.lng}` : '';
 }
 
 /** Open one place in Google Maps; null when there is nothing to look up. */

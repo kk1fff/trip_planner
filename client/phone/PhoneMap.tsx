@@ -7,7 +7,7 @@ import { PLACE_ICONS } from '../components/BlockPlaces';
 import { hasCoords, placeNumber } from './placePins';
 import { attachBaseLayer, type BaseLayer } from './baseMap';
 import { attachOneHandZoom } from './oneHandZoom';
-import { lineDistance, pickSpot, type Spot } from './measure';
+import { lineDistance, pickSpot, transitionEnds, type Spot } from './measure';
 import { loadDistanceUnit } from '../distance';
 import type { PhoneNode } from '../../shared/phoneModel.js';
 import type { MapView } from './presence';
@@ -66,6 +66,7 @@ export const PhoneMap: React.FC<Props> = ({ dayNodes, selected, offline, onSelec
   const placesLayerRef = useRef<L.LayerGroup | null>(null);
   const onPickRef = useRef(onPlacePick);
   onPickRef.current = onPlacePick;
+  const refitTransitionRef = useRef<() => void>(() => {});
   const onViewRef = useRef(onViewChange);
   onViewRef.current = onViewChange;
 
@@ -93,7 +94,17 @@ export const PhoneMap: React.FC<Props> = ({ dayNodes, selected, offline, onSelec
       });
     };
     map.on('moveend', report);
-    const ro = new ResizeObserver(() => map.invalidateSize({ animate: false }));
+    // The sheet changing height resizes the map: keep a selected transition's two ends in view.
+    let lastW = 0, lastH = 0;
+    const ro = new ResizeObserver(() => {
+      map.invalidateSize({ animate: false });
+      const sz = map.getSize();
+      const changed = sz.x !== lastW || sz.y !== lastH;
+      lastW = sz.x;
+      lastH = sz.y;
+      // Only a real size change, and never under the user's fingers (one-hand zoom, measuring).
+      if (changed && !zooming && !measureOnRef.current) refitTransitionRef.current();
+    });
     ro.observe(el);
     return () => {
       detachZoom();
@@ -226,11 +237,31 @@ export const PhoneMap: React.FC<Props> = ({ dayNodes, selected, offline, onSelec
     return true;
   };
 
+  // A selected transition: both ends in the visible map (never zoomed past street level).
+  const fitTransition = (animate: boolean): boolean => {
+    const map = mapRef.current;
+    const ends = transitionEnds(selected);
+    if (!map || !ends) return false;
+    const size = map.getSize();
+    if (size.x <= 96 || size.y <= 96) return false; // hidden or too small for the padding: no valid zoom
+    map.fitBounds(L.latLngBounds([ends.from.lat, ends.from.lng], [ends.to.lat, ends.to.lng]), { padding: [48, 48], maxZoom: 16, animate });
+    return true;
+  };
+  const trKey = (() => {
+    const e = transitionEnds(selected);
+    return e ? `${e.from.lat},${e.from.lng}>${e.to.lat},${e.to.lng}` : '';
+  })();
+  refitTransitionRef.current = () => {
+    fitTransition(false);
+  };
+
   // Centre on the selected item (or the day's route when the item has no position).
+  // Deliberately not keyed on trKey: a live edit of the same transition by someone else must not move the user's view.
   useEffect(() => {
     const map = mapRef.current;
     if (!map) return;
     const reduce = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    if (fitTransition(!reduce)) return;
     if (fitSelection(!reduce)) return;
     let target: { lat: number; lng: number } | null = null;
     if (selected && hasPos(selected)) target = selected;
@@ -260,9 +291,11 @@ export const PhoneMap: React.FC<Props> = ({ dayNodes, selected, offline, onSelec
     const g = measureLayerRef.current;
     if (!g) return;
     g.clearLayers();
-    const chip = (a: { lat: number; lng: number }, b: { lat: number; lng: number }) => {
-      L.polyline([[a.lat, a.lng], [b.lat, b.lng]], { color: '#ffffff', weight: 8, opacity: 0.9, interactive: false }).addTo(g);
-      L.polyline([[a.lat, a.lng], [b.lat, b.lng]], { color: '#0f172a', weight: 3.5, dashArray: '6 6', interactive: false }).addTo(g);
+    const chip = (a: { lat: number; lng: number }, b: { lat: number; lng: number }, drawLine = true) => {
+      if (drawLine) {
+        L.polyline([[a.lat, a.lng], [b.lat, b.lng]], { color: '#ffffff', weight: 8, opacity: 0.9, interactive: false }).addTo(g);
+        L.polyline([[a.lat, a.lng], [b.lat, b.lng]], { color: '#0f172a', weight: 3.5, dashArray: '6 6', interactive: false }).addTo(g);
+      }
       const text = lineDistance(a, b, loadDistanceUnit()); // generated numbers and units: never user text
       L.marker([(a.lat + b.lat) / 2, (a.lng + b.lng) / 2], {
         interactive: false,
@@ -274,11 +307,15 @@ export const PhoneMap: React.FC<Props> = ({ dayNodes, selected, offline, onSelec
     if (measureOn) {
       for (const sp of picks) L.circleMarker([sp.lat, sp.lng], { radius: 17, color: '#0f172a', weight: 3, fillOpacity: 0, interactive: false }).addTo(g);
       if (picks.length === 2) chip(picks[0], picks[1]);
+    } else if (trKey) {
+      // The transition's own line is already drawn: add its straight-line length.
+      const e = transitionEnds(selected)!;
+      chip(e.from, e.to, false);
     } else if (youPos && selLat !== null && selLng !== null) {
       L.circleMarker([youPos.lat, youPos.lng], { radius: 8, color: '#ffffff', weight: 3, fillColor: '#2563eb', fillOpacity: 1, interactive: false }).addTo(g);
       chip(youPos, { lat: selLat, lng: selLng });
     }
-  }, [measureOn, picks, youPos?.lat, youPos?.lng, selLat, selLng]);
+  }, [measureOn, picks, youPos?.lat, youPos?.lng, selLat, selLng, trKey]);
 
   // Picked pins that are no longer on this map (another day or stop) are forgotten.
   useEffect(() => setPicks([]), [dayKey, placesKey]);

@@ -1,3 +1,4 @@
+import type { PhoneNode } from '../../shared/phoneModel.js';
 import { formatDistance, haversineMeters, type DistanceUnit } from '../distance';
 
 export interface Spot {
@@ -20,4 +21,13 @@ export function pickSpot(picks: Spot[], tapped: Spot): Spot[] {
 /** Straight-line distance only (routes and times are Google Maps' job). */
 export function lineDistance(a: { lat: number; lng: number }, b: { lat: number; lng: number }, unit: DistanceUnit = 'metric'): string {
   return formatDistance(haversineMeters([a.lat, a.lng], [b.lat, b.lng]), unit);
+}
+
+const isPos = (p: { lat: number | null; lng: number | null } | null | undefined): p is { lat: number; lng: number } =>
+  !!p && typeof p.lat === 'number' && typeof p.lng === 'number' && Number.isFinite(p.lat) && Number.isFinite(p.lng);
+
+/** The two ends of a transition, when both have coordinates (else null: nothing to draw or measure). */
+export function transitionEnds(n: PhoneNode | null): { from: { lat: number; lng: number }; to: { lat: number; lng: number } } | null {
+  if (!n || n.kind !== 'transition' || !isPos(n.from) || !isPos(n.to)) return null;
+  return { from: { lat: n.from.lat, lng: n.from.lng }, to: { lat: n.to.lat, lng: n.to.lng } };
 }

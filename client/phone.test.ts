@@ -167,8 +167,10 @@ test('timezone notice follows DST at the moment of "now"', () => {
 });
 
 // ---------- Google Maps links ----------
-test('placeUrl: coordinates win; otherwise name + address; encoded', () => {
-  assert.equal(placeUrl({ name: 'Senso-ji', address: 'Asakusa', lat: 35.7147, lng: 139.7966 }), 'https://www.google.com/maps/search/?api=1&query=35.7147%2C139.7966');
+test('placeUrl: name + address; coordinates only when there is neither; encoded', () => {
+  assert.equal(placeUrl({ name: 'Senso-ji', address: 'Asakusa', lat: 35.7147, lng: 139.7966 }), 'https://www.google.com/maps/search/?api=1&query=Senso-ji%2C%20Asakusa');
+  assert.equal(placeUrl({ name: 'Senso-ji', lat: 35.7147, lng: 139.7966 }), 'https://www.google.com/maps/search/?api=1&query=Senso-ji');
+  assert.equal(placeUrl({ lat: 35.7147, lng: 139.7966 }), 'https://www.google.com/maps/search/?api=1&query=35.7147%2C139.7966');
   assert.equal(placeUrl({ name: 'Café & Bar', address: '1-2-3 Ginza' }), 'https://www.google.com/maps/search/?api=1&query=Caf%C3%A9%20%26%20Bar%2C%201-2-3%20Ginza');
   assert.equal(placeUrl({ name: 'Same', address: 'Same' }), 'https://www.google.com/maps/search/?api=1&query=Same');
   assert.equal(placeUrl({ lat: 1, lng: null, name: 'X' }), 'https://www.google.com/maps/search/?api=1&query=X');
@@ -179,7 +181,7 @@ test('placeUrl: coordinates win; otherwise name + address; encoded', () => {
 
 test('directionsUrl: origin, destination and the transition travel mode', () => {
   assert.equal(
-    directionsUrl({ lat: 35.1, lng: 139.2 }, { name: 'Skytree', address: 'Oshiage' }, 'walking'),
+    directionsUrl({ lat: 35.1, lng: 139.2 }, { name: 'Skytree', address: 'Oshiage', lat: 35.7, lng: 139.8 }, 'walking'),
     'https://www.google.com/maps/dir/?api=1&origin=35.1%2C139.2&destination=Skytree%2C%20Oshiage&travelmode=walking'
   );
   assert.match(directionsUrl({ name: 'A' }, { name: 'B' }, 'bicycling')!, /travelmode=bicycling$/);
@@ -474,7 +476,7 @@ test('place pins: coordinates check, numbering in block order, remembered toggle
 });
 
 import { DOUBLE_TAP_MS, isSecondTap, zoomFromDrag } from './phone/zoomMath.js';
-import { lineDistance, pickSpot } from './phone/measure.js';
+import { lineDistance, pickSpot, transitionEnds } from './phone/measure.js';
 
 test('one-hand zoom: a second tap is quick and close; dragging down zooms in, clamped', () => {
   const a = { t: 1000, x: 100, y: 100 };
@@ -500,4 +502,15 @@ test('measure: first/second pick, third restarts, same pin clears; straight-line
   assert.match(d, /^4\d0 m$/);
   assert.equal(lineDistance({ lat: 35.7149, lng: 139.7968 }, { lat: 35.7101, lng: 139.8107 }, 'metric'), '1.4 km');
   assert.equal(lineDistance({ lat: 35.7111, lng: 139.7966 }, { lat: 35.7148, lng: 139.7967 }, 'imperial'), '0.3 mi');
+});
+
+test('transitionEnds: both ends or nothing', () => {
+  const n = (over: object) => ({ kind: 'transition', from: { lat: 1, lng: 2 }, to: { lat: 3, lng: 4 }, ...over }) as never;
+  assert.deepEqual(transitionEnds(n({})), { from: { lat: 1, lng: 2 }, to: { lat: 3, lng: 4 } });
+  assert.deepEqual(transitionEnds(n({ from: { lat: 0, lng: 0 } }))?.from, { lat: 0, lng: 0 }, 'zero is a coordinate');
+  assert.equal(transitionEnds(n({ to: { lat: null, lng: 4 } })), null);
+  assert.equal(transitionEnds(n({ from: null })), null);
+  assert.equal(transitionEnds(n({ kind: 'activity' })), null);
+  assert.equal(transitionEnds(n({ from: { lat: NaN, lng: 2 } })), null, 'non-finite is not a coordinate');
+  assert.equal(transitionEnds(null), null);
 });

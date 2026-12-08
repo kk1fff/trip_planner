@@ -90,8 +90,8 @@ test('phone view: select -> peek -> map -> details, stepping back one level at a
   const vh = page.viewportSize()!.height;
   await expect.poll(async () => (await sheet.boundingBox())!.height / vh).toBeGreaterThan(0.5); // ~56% once the animation settles
   await expect.poll(async () => (await sheet.boundingBox())!.height / vh).toBeLessThan(0.62);
-  // Google Maps link uses the saved coordinates
-  await expect(page.getByTestId('gmaps-btn')).toHaveAttribute('href', 'https://www.google.com/maps/search/?api=1&query=35.714765%2C139.796655');
+  // Google Maps link searches by name + address
+  await expect(page.getByTestId('gmaps-btn')).toHaveAttribute('href', 'https://www.google.com/maps/search/?api=1&query=Senso-ji%2C%202-3-1%20Asakusa');
   await expect(page.getByTestId('gmaps-btn')).toHaveAttribute('target', '_blank');
   await expect(page).toHaveScreenshot('phone-map.png', { mask: [page.getByTestId('sync-line'), page.getByTestId('phone-map')] });
 
@@ -102,7 +102,7 @@ test('phone view: select -> peek -> map -> details, stepping back one level at a
   await expect(det).toContainText('Quiet before 10:30.');
   await expect(det).toContainText('Save e-ticket offline');
   await expect(det.getByRole('checkbox')).toHaveCount(0); // read-only todos
-  await expect(det.getByRole('link', { name: /Open in Google Maps/ })).toHaveAttribute('href', /query=35\.714765%2C139\.796655/);
+  await expect(det.getByRole('link', { name: /Open in Google Maps/ })).toHaveAttribute('href', /query=Senso-ji%2C%202-3-1%20Asakusa/);
   await expect(page.getByTestId('now-btn')).toBeHidden();
   await expect(page).toHaveScreenshot('phone-details.png', { mask: [page.getByTestId('sync-line'), page.getByTestId('phone-map')] });
 
@@ -135,8 +135,8 @@ test('phone view: tapping the selected item again folds everything; prev/next an
   await expect(link).toContainText('Directions');
   const href = (await link.getAttribute('href'))!;
   expect(href).toContain('https://www.google.com/maps/dir/?api=1');
-  expect(href).toContain('origin=35.714765%2C139.796655');
-  expect(href).toContain('destination=35.710063%2C139.8107');
+  expect(href).toContain('origin=Asakusa%2C%202-3-1%20Asakusa');
+  expect(href).toContain('destination=Tokyo%20Skytree%2C%201-1-2%20Oshiage');
   expect(href.endsWith('travelmode=walking')).toBe(true);
   await page.getByTestId('sheet-prev').click();
   await expect(page.getByTestId('sheet-title')).toContainText('Senso-ji');
