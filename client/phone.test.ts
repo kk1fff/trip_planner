@@ -511,5 +511,6 @@ test('transitionEnds: both ends or nothing', () => {
   assert.equal(transitionEnds(n({ to: { lat: null, lng: 4 } })), null);
   assert.equal(transitionEnds(n({ from: null })), null);
   assert.equal(transitionEnds(n({ kind: 'activity' })), null);
+  assert.equal(transitionEnds(n({ from: { lat: NaN, lng: 2 } })), null, 'non-finite is not a coordinate');
   assert.equal(transitionEnds(null), null);
 });

@@ -95,9 +95,15 @@ export const PhoneMap: React.FC<Props> = ({ dayNodes, selected, offline, onSelec
     };
     map.on('moveend', report);
     // The sheet changing height resizes the map: keep a selected transition's two ends in view.
+    let lastW = 0, lastH = 0;
     const ro = new ResizeObserver(() => {
       map.invalidateSize({ animate: false });
-      refitTransitionRef.current();
+      const sz = map.getSize();
+      const changed = sz.x !== lastW || sz.y !== lastH;
+      lastW = sz.x;
+      lastH = sz.y;
+      // Only a real size change, and never under the user's fingers (one-hand zoom, measuring).
+      if (changed && !zooming && !measureOnRef.current) refitTransitionRef.current();
     });
     ro.observe(el);
     return () => {
@@ -236,6 +242,8 @@ export const PhoneMap: React.FC<Props> = ({ dayNodes, selected, offline, onSelec
     const map = mapRef.current;
     const ends = transitionEnds(selected);
     if (!map || !ends) return false;
+    const size = map.getSize();
+    if (size.x <= 96 || size.y <= 96) return false; // hidden or too small for the padding: no valid zoom
     map.fitBounds(L.latLngBounds([ends.from.lat, ends.from.lng], [ends.to.lat, ends.to.lng]), { padding: [48, 48], maxZoom: 16, animate });
     return true;
   };
@@ -248,6 +256,7 @@ export const PhoneMap: React.FC<Props> = ({ dayNodes, selected, offline, onSelec
   };
 
   // Centre on the selected item (or the day's route when the item has no position).
+  // Deliberately not keyed on trKey: a live edit of the same transition by someone else must not move the user's view.
   useEffect(() => {
     const map = mapRef.current;
     if (!map) return;

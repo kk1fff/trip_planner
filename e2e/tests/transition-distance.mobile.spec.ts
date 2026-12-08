@@ -39,10 +39,10 @@ test('transition: both ends are in view, with a straight-line chip and a Distanc
   await expect(chip).toBeVisible();
   const text = (await chip.textContent())!;
   expect(text).toContain('straight line');
-  expect(text).toMatch(/^1\.\d km|^\d(\.\d)? mi/);
+  expect(text).toMatch(/^(1\.\d km|\d(\.\d)? mi)(straight line)?$/);
   expect(text).not.toMatch(/min|walk/i);
   await page.getByTestId('sheet-up').click(); // details
-  await expect(page.getByTestId('phone-transition-distance')).toHaveText(/^1\.\d km|^\d(\.\d)? mi/);
+  await expect(page.getByTestId('phone-transition-distance')).toHaveText(/^(1\.\d km|\d(\.\d)? mi)(straight line)?$/);
 });
 
 test('transition: a long leg zooms out so both ends still fit', async ({ page, api }) => {
