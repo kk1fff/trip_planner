@@ -3,9 +3,9 @@ import { test, expect, openProject, seedBlocks } from './fixtures';
 test('ordered multi-select: numbered badges, route line, reverse, clear, and the Google Maps launcher', async ({ page, api }) => {
   const p = await api.createProject({ name: 'Route' });
   await seedBlocks(api, p.id, [
-    { topic: 'Senso-ji', date: '2026-04-01', start: '09:00', end: '10:00', lat: 35.714765, lng: 139.796655 },
-    { topic: 'Tokyo Tower', date: '2026-04-01', start: '12:00', end: '13:00', lat: 35.658581, lng: 139.745438 },
-    { topic: 'Shibuya Crossing', date: '2026-04-01', start: '15:00', end: '16:00', lat: 35.659482, lng: 139.700464 },
+    { topic: 'Senso-ji', date: '2026-04-01', start: '09:00', end: '10:00', lat: 35.714765, lng: 139.796655, location: 'Senso-ji Temple', address: '2-3-1 Asakusa' },
+    { topic: 'Tokyo Tower', date: '2026-04-01', start: '12:00', end: '13:00', lat: 35.658581, lng: 139.745438, location: 'Tokyo Tower', address: '4-2-8 Shibakoen' },
+    { topic: 'Shibuya Crossing', date: '2026-04-01', start: '15:00', end: '16:00', lat: 35.659482, lng: 139.700464, location: 'Shibuya Scramble', address: '2-2-1 Dogenzaka' },
   ]);
   await openProject(page, p.id);
   await expect(page.locator('.leaflet-marker-icon').first()).toBeVisible();
@@ -40,9 +40,9 @@ test('ordered multi-select: numbered badges, route line, reverse, clear, and the
   await expect(gmaps).toHaveAttribute('target', '_blank');
   const u = new URL((await gmaps.getAttribute('href'))!);
   expect(u.origin + u.pathname).toBe('https://www.google.com/maps/dir/');
-  expect(u.searchParams.get('origin')).toContain('Tokyo Tower');
-  expect(u.searchParams.get('destination')).toContain('Shibuya Crossing');
-  expect(u.searchParams.get('waypoints')).toContain('Senso-ji');
+  expect(u.searchParams.get('origin')).toBe('Tokyo Tower, 4-2-8 Shibakoen');
+  expect(u.searchParams.get('destination')).toBe('Shibuya Scramble, 2-2-1 Dogenzaka'); // place + address, not the title
+  expect(u.searchParams.get('waypoints')).toBe('Senso-ji Temple, 2-3-1 Asakusa');
   expect(u.searchParams.get('travelmode')).toBe('transit');
 
   // clearing empties the selection

@@ -13,6 +13,8 @@ import {
   addDaysIso,
   buildGoogleMapsDirectionsUrl,
   buildGoogleMapsPlaceUrl,
+  mapsPlaceQuery,
+  endpointMapsQuery,
   formatMinutes,
   normalizeTimezone,
   parseTimeToMinutes,
@@ -100,10 +102,10 @@ function formatBlockForAgent(
   if (block.kind === 'transition') {
     const { from, to } = resolveTransitionEndpoints(project, blocks, hotels, block);
     const gmapsUrl =
-      from.location && to.location
+      endpointMapsQuery(from) && endpointMapsQuery(to)
         ? buildGoogleMapsDirectionsUrl({
-            origin: from.location,
-            destination: to.location,
+            origin: endpointMapsQuery(from),
+            destination: endpointMapsQuery(to),
             mode: block.travelMode,
           })
         : null;
@@ -129,10 +131,7 @@ function formatBlockForAgent(
     };
   }
 
-  const placeQuery =
-    block.address ||
-    block.location ||
-    (block.lat !== null && block.lng !== null ? `${block.lat},${block.lng}` : '');
+  const placeQuery = mapsPlaceQuery(block);
 
   return {
     id: block.id,
@@ -482,14 +481,10 @@ export function createTripPlannerMcpServer(
         .map((n) => {
           if (!n) return '';
           if (n.type === 'block' && 'block' in n && n.block) {
-            return (
-              ('address' in n.block && n.block.address) ||
-              ('location' in n.block && n.block.location) ||
-              n.block.topic
-            );
+            return mapsPlaceQuery(n.block);
           }
           if ('hotel' in n && n.hotel) {
-            return n.hotel.address || n.hotel.location || n.hotel.name;
+            return mapsPlaceQuery(n.hotel);
           }
           return '';
         })

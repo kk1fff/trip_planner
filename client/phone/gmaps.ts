@@ -1,4 +1,5 @@
 import type { TravelMode } from '../../shared/types';
+import { mapsPlaceQuery } from '../../shared/timezone';
 
 const BASE = 'https://www.google.com/maps';
 
@@ -9,23 +10,9 @@ export interface MapPoint {
   lng?: number | null;
 }
 
-function hasCoords(p: MapPoint): p is MapPoint & { lat: number; lng: number } {
-  return typeof p.lat === 'number' && typeof p.lng === 'number' && Number.isFinite(p.lat) && Number.isFinite(p.lng);
-}
-
-/** "name, address" (Google finds the place from its name and street address); the coordinates only when there is neither. '' when the point says nothing. */
+/** Place + address (never a title); the coordinates only when there is neither. '' when the point says nothing. */
 export function pointQuery(p: MapPoint): string {
-  const seen = new Set<string>();
-  const parts: string[] = [];
-  for (const raw of [p.name, p.address]) {
-    const s = (raw ?? '').trim();
-    if (s && !seen.has(s)) {
-      seen.add(s);
-      parts.push(s);
-    }
-  }
-  if (parts.length > 0) return parts.join(', ');
-  return hasCoords(p) ? `${p.lat},${p.lng}` : '';
+  return mapsPlaceQuery({ location: p.name, address: p.address, lat: p.lat, lng: p.lng });
 }
 
 /** Open one place in Google Maps; null when there is nothing to look up. */

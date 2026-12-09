@@ -21,15 +21,15 @@ export const SHEET_HEIGHT: Record<SheetLevel, string> = { 0: '0px', 1: `${BAR_PX
 export function nodeMapsLink(n: PhoneNode): { href: string; label: string } | null {
   if (n.kind === 'transition' && n.block && n.from && n.to) {
     const href = directionsUrl(
-      { name: n.from.location || n.from.label, address: n.from.address, lat: n.from.lat, lng: n.from.lng },
-      { name: n.to.location || n.to.label, address: n.to.address, lat: n.to.lat, lng: n.to.lng },
+      { name: n.from.place, address: n.from.address, lat: n.from.lat, lng: n.from.lng },
+      { name: n.to.place, address: n.to.address, lat: n.to.lat, lng: n.to.lng },
       n.block.travelMode
     );
     return href ? { href, label: 'Directions' } : null;
   }
   const src = n.hotel ?? n.block;
   if (!src) return null;
-  const href = placeUrl({ name: n.title, address: src.address, lat: src.lat, lng: src.lng });
+  const href = placeUrl({ name: src.location, address: src.address, lat: src.lat, lng: src.lng });
   return href ? { href, label: 'Google Maps' } : null;
 }
 

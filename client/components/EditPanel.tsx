@@ -15,6 +15,8 @@ import {
   addDaysIso,
   buildGoogleMapsDirectionsUrl,
   buildGoogleMapsPlaceUrl,
+  mapsPlaceQuery,
+  endpointMapsQuery,
   diffDaysIso,
   formatMinutes,
   formatNiceDate,
@@ -510,11 +512,11 @@ export const EditPanel: React.FC<EditPanelProps> = ({
 
   const transitionGmapsUrl =
     transitionEndpoints &&
-    (transitionEndpoints.from.address || transitionEndpoints.from.location) &&
-    (transitionEndpoints.to.address || transitionEndpoints.to.location)
+    endpointMapsQuery(transitionEndpoints.from) &&
+    endpointMapsQuery(transitionEndpoints.to)
       ? buildGoogleMapsDirectionsUrl({
-          origin: transitionEndpoints.from.address || transitionEndpoints.from.location,
-          destination: transitionEndpoints.to.address || transitionEndpoints.to.location,
+          origin: endpointMapsQuery(transitionEndpoints.from),
+          destination: endpointMapsQuery(transitionEndpoints.to),
           mode: travelMode,
         })
       : null;
@@ -886,7 +888,7 @@ export const EditPanel: React.FC<EditPanelProps> = ({
                   </button>
                   {location.trim() && (
                     <a
-                      href={buildGoogleMapsPlaceUrl(address || location)}
+                      href={buildGoogleMapsPlaceUrl(mapsPlaceQuery({ location, address }))}
                       target="_blank"
                       rel="noopener noreferrer"
                       title="Open place in Google Maps"

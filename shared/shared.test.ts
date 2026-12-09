@@ -5,6 +5,8 @@ import {
   assertIsoDate,
   buildGoogleMapsDirectionsUrl,
   buildGoogleMapsPlaceUrl,
+  mapsPlaceQuery,
+  endpointMapsQuery,
   diffDaysIso,
   formatMinutes,
   formatNiceDate,
@@ -149,4 +151,22 @@ test('parsePlacesJson tolerates corrupt storage', () => {
   assert.deepEqual(parsePlacesJson('{not json'), []);
   assert.deepEqual(parsePlacesJson('"string"'), []);
   assert.equal(parsePlacesJson(JSON.stringify([{ id: 'z', title: 'Z' }]))[0].id, 'z');
+});
+
+test('mapsPlaceQuery: place + address only (never a title); coordinates only when neither', () => {
+  assert.equal(mapsPlaceQuery({ location: 'Azabudai Hills', address: '1-3-1 Azabudai, Minato-ku, Tokyo 106-0041, Japan' }), 'Azabudai Hills, 1-3-1 Azabudai, Minato-ku, Tokyo 106-0041, Japan');
+  assert.equal(mapsPlaceQuery({ location: 'Azabudai Hills' }), 'Azabudai Hills');
+  assert.equal(mapsPlaceQuery({ address: ' 1-3-1 Azabudai ' }), '1-3-1 Azabudai');
+  assert.equal(mapsPlaceQuery({ location: 'Same', address: 'Same' }), 'Same');
+  assert.equal(mapsPlaceQuery({ location: '', address: '', lat: 35.1, lng: 139.2 }), '35.1,139.2');
+  assert.equal(mapsPlaceQuery({ lat: 0, lng: 0 }), '0,0');
+  assert.equal(mapsPlaceQuery({ lat: NaN, lng: 1 }), '');
+  assert.equal(mapsPlaceQuery({ topic: 'Title only', location: '', address: null } as never), '');
+});
+
+test('endpointMapsQuery: a transition endpoint never leaks the stop title', () => {
+  const ep = { label: 'Tokyo Skytree', location: 'Tokyo Skytree', place: '', address: '1-1-2 Oshiage', lat: 1, lng: 2 };
+  assert.equal(endpointMapsQuery(ep), '1-1-2 Oshiage');
+  assert.equal(endpointMapsQuery({ ...ep, place: 'Skytree Town' }), 'Skytree Town, 1-1-2 Oshiage');
+  assert.equal(endpointMapsQuery({ ...ep, address: '' }), '1,2');
 });
