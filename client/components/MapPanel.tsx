@@ -36,6 +36,7 @@ import {
   buildGoogleMapsDirectionsUrl,
   buildGoogleMapsPlaceUrl,
   mapsPlaceQuery,
+  hotelPlace,
   utcMsToZonedParts,
 } from '../../shared/timezone';
 import {
@@ -441,7 +442,7 @@ export const MapPanel: React.FC<MapPanelProps> = ({
         type: h.slot === 'start' ? 'startHotel' : 'endHotel',
         title: `${h.name} (${h.slot === 'start' ? 'Start' : 'End'})`,
         location: h.address || h.location || h.name,
-        mapsQuery: mapsPlaceQuery(h),
+        mapsQuery: mapsPlaceQuery({ ...h, location: hotelPlace(h) }),
         dateStr: h.localDate,
         lat: h.lat,
         lng: h.lng,

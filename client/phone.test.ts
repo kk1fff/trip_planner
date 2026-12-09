@@ -4,6 +4,7 @@ import { zonedLocalToUtcMs } from '../shared/timezone.js';
 import type { DayHotel, Project, TripBlock } from '../shared/types.js';
 import { buildPhoneDays } from '../shared/phoneModel.js';
 import { computeNowPosition, isTripInProgress, timezoneNotice } from '../shared/tripNow.js';
+import { nodeMapsLink } from './phone/gmaps.js';
 import { directionsUrl, placeUrl, pointQuery } from './phone/gmaps.js';
 import { FOLDED, downControl, normalizeSheet, sheetReducer, swipeAction, type SheetState } from './phone/sheet.js';
 import { forgetTrip, loadTrip, loadView, saveTrip, saveView, type KV } from './phone/snapshotStore.js';
@@ -513,4 +514,16 @@ test('transitionEnds: both ends or nothing', () => {
   assert.equal(transitionEnds(n({ kind: 'activity' })), null);
   assert.equal(transitionEnds(n({ from: { lat: NaN, lng: 2 } })), null, 'non-finite is not a coordinate');
   assert.equal(transitionEnds(null), null);
+});
+
+test('nodeMapsLink: place + address only; never a title (activity, hotel, transition)', () => {
+  const q = (n: object) => decodeURIComponent((nodeMapsLink(n as never)?.href ?? '').split(/query=|destination=/)[1] ?? '');
+  assert.equal(q({ kind: 'activity', title: 'Senso-ji', block: { location: 'Asakusa', address: '2-3-1 Asakusa', lat: 1, lng: 2 } }), 'Asakusa, 2-3-1 Asakusa');
+  assert.equal(q({ kind: 'activity', title: 'Senso-ji', block: { location: '', address: '', lat: 1, lng: 2 } }), '1,2', 'title only: coordinates, not the title');
+  assert.equal(nodeMapsLink({ kind: 'activity', title: 'Senso-ji', block: { location: '', address: '', lat: null, lng: null } } as never), null);
+  assert.equal(q({ kind: 'hotel-start', title: 'Hotel Gracery', hotel: { name: 'Hotel Gracery', location: 'Hotel Gracery', address: '1-19-1 Kabukicho', lat: 1, lng: 2 } }), '1-19-1 Kabukicho');
+  const ep = (place: string, address: string) => ({ label: 'Some Title', location: 'Some Title', place, address, lat: 1, lng: 2 });
+  const href = nodeMapsLink({ kind: 'transition', block: { travelMode: 'walking' }, from: ep('', '1-1 A'), to: ep('Skytree Town', '2-2 B') } as never)!.href;
+  assert.match(decodeURIComponent(href), /origin=1-1 A&destination=Skytree Town, 2-2 B&/);
+  assert.doesNotMatch(href, /Some/);
 });

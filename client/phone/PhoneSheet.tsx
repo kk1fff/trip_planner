@@ -5,7 +5,7 @@ import { PLACE_ICONS } from '../components/BlockPlaces';
 import { lineDistance, transitionEnds } from './measure';
 import { loadDistanceUnit } from '../distance';
 import { hasCoords, loadShowPlaces, placesForNode, saveShowPlaces } from './placePins';
-import { directionsUrl, placeUrl } from './gmaps';
+import { nodeMapsLink, placeUrl } from './gmaps';
 import type { PhoneNode } from '../../shared/phoneModel.js';
 import { PhoneMap } from './PhoneMap';
 import type { MapView } from './presence';
@@ -17,21 +17,7 @@ export const BAR_PX = 60;
 /** CSS height of the sheet at each level (relative to the phone screen). */
 export const SHEET_HEIGHT: Record<SheetLevel, string> = { 0: '0px', 1: `${BAR_PX}px`, 2: '56%', 3: '92%' };
 
-/** The Google Maps link for a node: directions for a transition, a place search otherwise. */
-export function nodeMapsLink(n: PhoneNode): { href: string; label: string } | null {
-  if (n.kind === 'transition' && n.block && n.from && n.to) {
-    const href = directionsUrl(
-      { name: n.from.place, address: n.from.address, lat: n.from.lat, lng: n.from.lng },
-      { name: n.to.place, address: n.to.address, lat: n.to.lat, lng: n.to.lng },
-      n.block.travelMode
-    );
-    return href ? { href, label: 'Directions' } : null;
-  }
-  const src = n.hotel ?? n.block;
-  if (!src) return null;
-  const href = placeUrl({ name: src.location, address: src.address, lat: src.lat, lng: src.lng });
-  return href ? { href, label: 'Google Maps' } : null;
-}
+
 
 function subtitle(n: PhoneNode): string {
   if (n.kind === 'transition' && n.block) {

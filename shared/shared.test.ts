@@ -7,6 +7,7 @@ import {
   buildGoogleMapsPlaceUrl,
   mapsPlaceQuery,
   endpointMapsQuery,
+  hotelPlace,
   diffDaysIso,
   formatMinutes,
   formatNiceDate,
@@ -169,4 +170,12 @@ test('endpointMapsQuery: a transition endpoint never leaks the stop title', () =
   assert.equal(endpointMapsQuery(ep), '1-1-2 Oshiage');
   assert.equal(endpointMapsQuery({ ...ep, place: 'Skytree Town' }), 'Skytree Town, 1-1-2 Oshiage');
   assert.equal(endpointMapsQuery({ ...ep, address: '' }), '1,2');
+});
+
+test('hotelPlace: a Place equal to the hotel name is the save-time default, not a place', () => {
+  assert.equal(hotelPlace({ name: 'Hotel Gracery', location: 'Hotel Gracery' }), '');
+  assert.equal(hotelPlace({ name: 'Hotel Gracery', location: ' Hotel Gracery ' }), '');
+  assert.equal(hotelPlace({ name: 'Hotel Gracery', location: 'Shinjuku Toho Building' }), 'Shinjuku Toho Building');
+  assert.equal(hotelPlace({ name: 'Hotel Gracery', location: '' }), '');
+  assert.equal(hotelPlace({ name: 'Hotel Gracery' }), '');
 });

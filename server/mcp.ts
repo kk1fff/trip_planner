@@ -14,6 +14,7 @@ import {
   buildGoogleMapsDirectionsUrl,
   buildGoogleMapsPlaceUrl,
   mapsPlaceQuery,
+  hotelPlace,
   endpointMapsQuery,
   formatMinutes,
   normalizeTimezone,
@@ -484,7 +485,7 @@ export function createTripPlannerMcpServer(
             return mapsPlaceQuery(n.block);
           }
           if ('hotel' in n && n.hotel) {
-            return mapsPlaceQuery(n.hotel);
+            return mapsPlaceQuery({ ...n.hotel, location: hotelPlace(n.hotel) });
           }
           return '';
         })

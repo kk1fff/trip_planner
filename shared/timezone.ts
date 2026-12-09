@@ -372,7 +372,7 @@ export function resolveTransitionEndpoints(
       ? {
           label: startHotel.name,
           location: startHotel.location || startHotel.name,
-          place: startHotel.location,
+          place: hotelPlace(startHotel),
           address: startHotel.address,
           lat: startHotel.lat,
           lng: startHotel.lng,
@@ -404,7 +404,7 @@ export function resolveTransitionEndpoints(
       ? {
           label: endHotel.name,
           location: endHotel.location || endHotel.name,
-          place: endHotel.location,
+          place: hotelPlace(endHotel),
           address: endHotel.address,
           lat: endHotel.lat,
           lng: endHotel.lng,
@@ -465,4 +465,13 @@ export function mapsPlaceQuery(p: { location?: string | null; address?: string |
 /** The Google Maps query for a resolved transition endpoint: its Place and Address, never its title. */
 export function endpointMapsQuery(e: { place: string; address: string; lat: number | null; lng: number | null }): string {
   return mapsPlaceQuery({ location: e.place, address: e.address, lat: e.lat, lng: e.lng });
+}
+
+/**
+ * A hotel's own Place field. Saving a hotel fills Place with its name when left blank (and stored rows keep that),
+ * so a Place equal to the name means "none": the name is a title and is never sent to Google Maps.
+ */
+export function hotelPlace(h: { name: string; location?: string | null }): string {
+  const loc = (h.location ?? '').trim();
+  return loc && loc !== h.name.trim() ? loc : '';
 }

@@ -1,5 +1,6 @@
 import type { TravelMode } from '../../shared/types';
-import { mapsPlaceQuery } from '../../shared/timezone';
+import type { PhoneNode } from '../../shared/phoneModel.js';
+import { hotelPlace, mapsPlaceQuery } from '../../shared/timezone';
 
 const BASE = 'https://www.google.com/maps';
 
@@ -30,4 +31,21 @@ export function directionsUrl(from: MapPoint, to: MapPoint, mode: TravelMode): s
   const origin = pointQuery(from);
   const travel = MODES.has(mode) ? mode : 'transit';
   return `${BASE}/dir/?api=1${origin ? `&origin=${encodeURIComponent(origin)}` : ''}&destination=${encodeURIComponent(dest)}&travelmode=${travel}`;
+}
+
+/** The Google Maps link for a node: directions for a transition, a place search otherwise. */
+export function nodeMapsLink(n: PhoneNode): { href: string; label: string } | null {
+  if (n.kind === 'transition' && n.block && n.from && n.to) {
+    const href = directionsUrl(
+      { name: n.from.place, address: n.from.address, lat: n.from.lat, lng: n.from.lng },
+      { name: n.to.place, address: n.to.address, lat: n.to.lat, lng: n.to.lng },
+      n.block.travelMode
+    );
+    return href ? { href, label: 'Directions' } : null;
+  }
+  const src = n.hotel ?? n.block;
+  if (!src) return null;
+  const place = n.hotel ? hotelPlace(n.hotel) : n.block!.location;
+  const href = placeUrl({ name: place, address: src.address, lat: src.lat, lng: src.lng });
+  return href ? { href, label: 'Google Maps' } : null;
 }
