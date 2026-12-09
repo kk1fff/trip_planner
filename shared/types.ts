@@ -229,7 +229,10 @@ export interface AppSnapshot {
 
 export interface ResolvedEndpoint {
   label: string;
+  /** For display: the stop's place, falling back to its title. */
   location: string;
+  /** The stop's own Place field only (no title fallback): what Google Maps may be given. */
+  place: string;
   address: string;
   lat: number | null;
   lng: number | null;

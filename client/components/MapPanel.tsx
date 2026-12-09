@@ -35,6 +35,8 @@ import type {
 import {
   buildGoogleMapsDirectionsUrl,
   buildGoogleMapsPlaceUrl,
+  mapsPlaceQuery,
+  hotelPlace,
   utcMsToZonedParts,
 } from '../../shared/timezone';
 import {
@@ -157,6 +159,8 @@ export interface MapNode {
   type: 'block' | 'startHotel' | 'endHotel';
   title: string;
   location: string;
+  /** What Google Maps gets: place + address only (no title). */
+  mapsQuery: string;
   dateStr: string;
   lat: number | null;
   lng: number | null;
@@ -438,6 +442,7 @@ export const MapPanel: React.FC<MapPanelProps> = ({
         type: h.slot === 'start' ? 'startHotel' : 'endHotel',
         title: `${h.name} (${h.slot === 'start' ? 'Start' : 'End'})`,
         location: h.address || h.location || h.name,
+        mapsQuery: mapsPlaceQuery({ ...h, location: hotelPlace(h) }),
         dateStr: h.localDate,
         lat: h.lat,
         lng: h.lng,
@@ -455,6 +460,7 @@ export const MapPanel: React.FC<MapPanelProps> = ({
         type: 'block',
         title: b.topic,
         location: b.address || b.location || b.topic,
+        mapsQuery: mapsPlaceQuery(b),
         dateStr,
         lat: b.lat,
         lng: b.lng,
@@ -1587,7 +1593,7 @@ export const MapPanel: React.FC<MapPanelProps> = ({
   };
 
   const googleMapsUrl = useMemo(() => {
-    const locs = orderedSelected.map((n) => n.location).filter(Boolean);
+    const locs = orderedSelected.map((n) => n.mapsQuery).filter(Boolean);
     if (locs.length === 0) return null;
     if (locs.length === 1) return buildGoogleMapsPlaceUrl(locs[0]);
     return buildGoogleMapsDirectionsUrl({
