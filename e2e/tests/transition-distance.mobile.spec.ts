@@ -1,4 +1,4 @@
-import { test, expect, seedBlocks, type Api } from './fixtures';
+import { test, expect, seedBlocks, type Api, expectChipFits } from './fixtures';
 import type { Page } from '@playwright/test';
 
 async function seed(api: Api, far = false) {
@@ -37,6 +37,7 @@ test('transition: both ends are in view, with a straight-line chip and a Distanc
   await expect.poll(() => insideMap(page, 'Skytree')).toBe(true);
   const chip = page.getByTestId('phone-dist-chip');
   await expect(chip).toBeVisible();
+  await expectChipFits(chip);
   const text = (await chip.textContent())!;
   expect(text).toContain('straight line');
   expect(text).toMatch(/^(1\.\d km|\d(\.\d)? mi)(straight line)?$/);

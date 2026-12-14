@@ -1,4 +1,4 @@
-import { test, expect, seedBlocks, type Api } from './fixtures';
+import { test, expect, seedBlocks, type Api, expectChipFits } from './fixtures';
 import type { Page } from '@playwright/test';
 
 const D1 = '2026-04-01';
@@ -41,6 +41,7 @@ test('measure: two tapped pins show a straight-line distance only; a third tap r
   const chip = page.getByTestId('phone-dist-chip');
   await expect(chip).toBeVisible();
   await expect(chip).toContainText('straight line');
+  await expectChipFits(chip);
   const text = (await chip.textContent())!;
   expect(text).toMatch(/^\d+ m/); // ~190 m between those two
   expect(text).not.toMatch(/min|walk/i);
@@ -83,6 +84,7 @@ test('from you: with location shared, a straight line and distance to the select
 
   const chip = page.getByTestId('phone-dist-chip');
   await expect(chip).toBeVisible();
+  await expectChipFits(chip);
   await expect(chip).toContainText('km'); // Skytree-ish -> Senso-ji, about 1.4 km
   await expect(chip).not.toContainText(/min|walk/i);
 

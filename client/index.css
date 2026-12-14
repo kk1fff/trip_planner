@@ -467,6 +467,8 @@ body.todo-dnd { user-select: none; -webkit-user-select: none; cursor: grabbing; 
 .phone-dist-icon { background: none; border: 0; }
 .phone-dist-chip {
   transform: translate(-50%, -50%);
+  /* Leaflet gives a 0x0 icon a 0-width holder: size to the text instead of shrinking to it. */
+  width: max-content;
   white-space: nowrap;
   text-align: center;
   background: #0f172a;

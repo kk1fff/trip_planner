@@ -1,4 +1,4 @@
-import { test as base, expect, type APIRequestContext, type Page } from '@playwright/test';
+import { test as base, expect, type APIRequestContext, type Page, type Locator } from '@playwright/test';
 import zlib from 'node:zlib';
 
 /** A flat 256x256 grey PNG, used for every map tile so screenshots are deterministic. */
@@ -226,4 +226,19 @@ export async function newIsolatedContext(browser: Browser, opts: { storageState?
       expect(offOrigin, 'the app must not call third-party hosts directly').toEqual([]);
     },
   };
+}
+
+/** A phone distance chip's box must contain its own text (a 0-width Leaflet icon holder once squeezed it to ~20px). */
+export async function expectChipFits(chip: Locator) {
+  const m = await chip.evaluate((el) => {
+    const r = el.getBoundingClientRect();
+    const small = el.querySelector('small')!.getBoundingClientRect();
+    const range = document.createRange();
+    range.selectNodeContents(el.firstChild!);
+    const t = range.getBoundingClientRect();
+    return { overflow: el.scrollWidth - el.clientWidth, left: Math.min(small.left, t.left) - r.left, right: r.right - Math.max(small.right, t.right) };
+  });
+  expect(m.overflow).toBeLessThanOrEqual(1);
+  expect(m.left).toBeGreaterThanOrEqual(0);
+  expect(m.right).toBeGreaterThanOrEqual(0);
 }
