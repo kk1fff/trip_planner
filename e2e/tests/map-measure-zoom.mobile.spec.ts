@@ -25,6 +25,23 @@ async function openMap(page: Page, id: string) {
   await expect(page.getByTestId('phone-map-canvas')).toBeVisible();
 }
 
+
+/** The chip's box must contain its own text (a 0-width Leaflet icon holder once squeezed it to ~20px). */
+async function expectChipFits(chip: import('@playwright/test').Locator) {
+  const m = await chip.evaluate((el) => {
+    const r = el.getBoundingClientRect();
+    const small = el.querySelector('small')!.getBoundingClientRect();
+    const range = document.createRange();
+    range.selectNodeContents(el.firstChild!);
+    const t = range.getBoundingClientRect();
+    return { w: r.width, overflow: el.scrollWidth - el.clientWidth, smallW: small.width, textW: t.width, left: Math.min(small.left, t.left) - r.left, right: r.right - Math.max(small.right, t.right) };
+  });
+  expect(m.overflow).toBeLessThanOrEqual(1);
+  expect(m.w).toBeGreaterThan(m.smallW); // wider than "straight line" alone (plus padding)
+  expect(m.left).toBeGreaterThanOrEqual(0);
+  expect(m.right).toBeGreaterThanOrEqual(0);
+}
+
 const pin = (page: Page, title: string) => page.locator(`.leaflet-marker-icon[title="${title}"]`);
 
 test('measure: two tapped pins show a straight-line distance only; a third tap restarts; off clears', async ({ page, api }) => {
@@ -41,6 +58,7 @@ test('measure: two tapped pins show a straight-line distance only; a third tap r
   const chip = page.getByTestId('phone-dist-chip');
   await expect(chip).toBeVisible();
   await expect(chip).toContainText('straight line');
+  await expectChipFits(chip);
   const text = (await chip.textContent())!;
   expect(text).toMatch(/^\d+ m/); // ~190 m between those two
   expect(text).not.toMatch(/min|walk/i);
@@ -83,6 +101,7 @@ test('from you: with location shared, a straight line and distance to the select
 
   const chip = page.getByTestId('phone-dist-chip');
   await expect(chip).toBeVisible();
+  await expectChipFits(chip);
   await expect(chip).toContainText('km'); // Skytree-ish -> Senso-ji, about 1.4 km
   await expect(chip).not.toContainText(/min|walk/i);
 

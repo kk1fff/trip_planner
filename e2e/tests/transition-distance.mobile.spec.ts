@@ -20,6 +20,23 @@ async function openTransition(page: Page, id: string) {
   await expect(page.getByTestId('phone-map-canvas')).toBeVisible();
 }
 
+
+/** The chip's box must contain its own text (a 0-width Leaflet icon holder once squeezed it to ~20px). */
+async function expectChipFits(chip: import('@playwright/test').Locator) {
+  const m = await chip.evaluate((el) => {
+    const r = el.getBoundingClientRect();
+    const small = el.querySelector('small')!.getBoundingClientRect();
+    const range = document.createRange();
+    range.selectNodeContents(el.firstChild!);
+    const t = range.getBoundingClientRect();
+    return { w: r.width, overflow: el.scrollWidth - el.clientWidth, smallW: small.width, textW: t.width, left: Math.min(small.left, t.left) - r.left, right: r.right - Math.max(small.right, t.right) };
+  });
+  expect(m.overflow).toBeLessThanOrEqual(1);
+  expect(m.w).toBeGreaterThan(m.smallW); // wider than "straight line" alone (plus padding)
+  expect(m.left).toBeGreaterThanOrEqual(0);
+  expect(m.right).toBeGreaterThanOrEqual(0);
+}
+
 const pin = (page: Page, title: string) => page.locator(`.leaflet-marker-icon[title="${title}"]`);
 
 async function insideMap(page: Page, title: string) {
@@ -37,6 +54,7 @@ test('transition: both ends are in view, with a straight-line chip and a Distanc
   await expect.poll(() => insideMap(page, 'Skytree')).toBe(true);
   const chip = page.getByTestId('phone-dist-chip');
   await expect(chip).toBeVisible();
+  await expectChipFits(chip);
   const text = (await chip.textContent())!;
   expect(text).toContain('straight line');
   expect(text).toMatch(/^(1\.\d km|\d(\.\d)? mi)(straight line)?$/);
