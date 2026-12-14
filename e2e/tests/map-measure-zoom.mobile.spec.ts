@@ -1,4 +1,4 @@
-import { test, expect, seedBlocks, type Api } from './fixtures';
+import { test, expect, seedBlocks, type Api, expectChipFits } from './fixtures';
 import type { Page } from '@playwright/test';
 
 const D1 = '2026-04-01';
@@ -23,23 +23,6 @@ async function openMap(page: Page, id: string) {
   await page.getByLabel(/^Asakusa walk,/).click();
   await page.getByTestId('sheet-title').click();
   await expect(page.getByTestId('phone-map-canvas')).toBeVisible();
-}
-
-
-/** The chip's box must contain its own text (a 0-width Leaflet icon holder once squeezed it to ~20px). */
-async function expectChipFits(chip: import('@playwright/test').Locator) {
-  const m = await chip.evaluate((el) => {
-    const r = el.getBoundingClientRect();
-    const small = el.querySelector('small')!.getBoundingClientRect();
-    const range = document.createRange();
-    range.selectNodeContents(el.firstChild!);
-    const t = range.getBoundingClientRect();
-    return { w: r.width, overflow: el.scrollWidth - el.clientWidth, smallW: small.width, textW: t.width, left: Math.min(small.left, t.left) - r.left, right: r.right - Math.max(small.right, t.right) };
-  });
-  expect(m.overflow).toBeLessThanOrEqual(1);
-  expect(m.w).toBeGreaterThan(m.smallW); // wider than "straight line" alone (plus padding)
-  expect(m.left).toBeGreaterThanOrEqual(0);
-  expect(m.right).toBeGreaterThanOrEqual(0);
 }
 
 const pin = (page: Page, title: string) => page.locator(`.leaflet-marker-icon[title="${title}"]`);
